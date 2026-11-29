@@ -1664,7 +1664,13 @@ impl FerriteApp {
         let line = rope.char_to_line(doc.buffer.selection().head);
         let text = rope.to_string();
         let path = doc.path.clone();
-        let Some(at) = test_at(&path, &text, line, &root) else {
+        // pytest는 테스트 구성의 작업 폴더(`backend/`)에서 돈다. 디버그도 그 폴더를 노드 ID의 기준·작업 폴더로 띄워야
+        // 테스트 창으로 돌릴 때와 같은 설정 파일·import 경로를 쓴다.
+        let dir = match TestLang::of(&path) {
+            Some(lang @ TestLang::Python) => self.tests.test_dir(&root, lang),
+            _ => root.clone(),
+        };
+        let Some(at) = test_at(&path, &text, line, &dir) else {
             self.status =
                 "이 파일에서 테스트(@Test 메서드, test 함수, TestX)를 찾지 못했습니다".into();
             return;
@@ -1677,7 +1683,7 @@ impl FerriteApp {
             self.tests.debug_at(ctx, &root, &path, &text, line);
             return;
         }
-        match debug_config(&at, &path, &root) {
+        match debug_config(&at, &path, &dir) {
             Some(config) => self.start_debug(&config, ctx),
             None => self.status = "이 테스트를 디버거로 띄우지 못했습니다".into(),
         }

@@ -2558,7 +2558,7 @@
     - `test_at::debug_config`: 커서의 테스트(`test_at`)를 띄우는 디버그 구성. Python은 debugpy `launch`로 `module = "pytest"`, `args = [노드 ID]`(`tests/test_calc.py::TestCalc::test_sub`, 묶음 전체면 파일·클래스까지), `cwd`는 프로젝트 루트. 디버그 대상 Python은 어댑터가 사용자의 것으로 채운다(`complete_arguments`). Go는 delve `mode = "test"`, `program`은 그 패키지 폴더, `args = ["-test.run", "^TestX$"]`(패키지 전체면 없음). Java·Kotlin은 아직 없다.
     - `실행 > 커서의 테스트 디버그`, 단축키 `Ctrl+Shift+F9`(`run.debugTestAtCursor`). 디버그 중이면 막고, Java·Kotlin이면 "디버그 5005"로 띄운 뒤 붙으라고 알린다.
   - 검증: 단위 시험(노드 ID·클래스·묶음 전체, Go 인자·패키지 전체, Java는 None). 실제 어댑터(`adapters` 시험, CI 3개 OS. 로컬에는 debugpy·pytest·Go가 없다): debugpy로 커서의 `test_add`를 pytest로 띄워 테스트가 부르는 `add`의 `return` 줄 중단점에서 멈춰 a=41·b=1·total=42를 읽는다. delve test 모드로 커서의 `TestAdd`를 띄워 같은 값을 읽는다(같은 패키지의 다른 테스트는 거른다). `adapters.yml`에 pytest 설치를 더했다. 앱 화면(Windows): 메뉴와 단축키가 보이고 Java 파일에서는 안내가 나온다.
-  - 확인하지 못한 것: 앱 화면에서 실제로 멈추기(로컬에 도구가 없다), 테스트 구성의 작업 폴더가 루트가 아닌 pytest. Java·Kotlin은 아래 항목에서 했다.
+  - 확인하지 못한 것: 앱 화면에서 실제로 멈추기(로컬에 도구가 없다), 테스트 구성의 작업 폴더가 루트가 아닌 pytest(뒤에 백로그 "pytest 작업 폴더"(2026-11-30)에서 고쳤다). Java·Kotlin은 아래 항목에서 했다.
 
 - [x] 커서의 테스트 디버그 — Java·Kotlin(2026-11-24) — 중간
   - 까닭: 위 항목은 Python·Go만 했다. Java·Kotlin은 "디버그 5005" 실행 구성을 띄운 뒤 손으로 붙어야 했고, 그 구성은 테스트 하나만 고르지 못했다.
@@ -2688,6 +2688,13 @@
   - 검증: 단위 시험(두 도구의 명령). 실제 도구(로컬 Windows cmd, JDK 21, JUnit 4.13.2): `test_tools`의 `maven_·gradle_셸_글자가_든_실행_이름도_실패만_다시`에서 `"`·`|`·`%OS%`·`$HOME`·`!`·괄호가 든 여섯 실패만 다시 돌았다(통과한 `echo[ok]`는 돌지 않았다). 예전 코드로는 두 도구 모두 `%OS%`·`say "hi"`가 빠졌다. sh는 CI(`full`의 Linux·macOS)가 본다.
   - 한계: Gradle의 `*`는 같은 꼴의 다른 실행도 고를 수 있다(`echo[*HOME]`). 줄바꿈이 든 이름은 다루지 않는다.
   - 확인하지 못한 것: 실제 앱 창.
+- [x] pytest 작업 폴더(2026-11-30) — 작음
+  - 까닭: 테스트 창은 pytest를 테스트 구성의 작업 폴더(`.ferrite/run.toml`의 `cwd = "backend"`)에서 돌리고 결과의 디버그도 그 폴더로 띄우지만, 커서의 테스트 디버그만 프로젝트 루트로 띄웠다. 묶음·노드 ID(`backend/tests/test_api.py::test_add`)와 작업 폴더가 테스트 창과 달라 그 폴더의 패키지(`from app.calc import add`)를 가져오지 못하거나 다른 설정 파일을 읽었다.
+  - 고침
+    - `TestPanel::test_dir`: 그 언어의 테스트 구성(고른 것이 맞으면 그것, 아니면 맞는 첫 것. 커서의 테스트 돌리기와 같은 `config_for`)의 작업 폴더, 없으면 루트.
+    - 커서의 테스트 디버그(`debug_test_at_cursor`): Python은 그 폴더로 `test_at`·`debug_config`를 부른다(노드 ID `tests/test_api.py::test_add`, `cwd`는 `backend/`). Go는 `go.mod`로 패키지를 찾아 그대로다.
+  - 검증: 단위 시험(테스트 창의 사용자 구성 작업 폴더, `backend/` 기준 묶음·노드 ID·`cwd`). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): `backend/`의 패키지를 가져오는 테스트를 그 폴더 기준 구성으로 띄워 `backend/app/calc.py`의 중단점 변수를 읽는다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다.
+  - 확인하지 못한 것: 실제 앱 창, 디버그 대상 Python을 그 폴더의 가상환경(`backend/.venv`)으로 고르기(어댑터는 PATH의 Python을 쓴다).
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.
 

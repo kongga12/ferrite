@@ -799,6 +799,17 @@ class CalcTest {
         // 묶음 전체는 파일까지.
         let whole = debug_config(&python("tests.test_calc", ""), file, dir).unwrap();
         assert_eq!(whole.arguments["args"], json!(["tests/test_calc.py"]));
+        // 테스트 구성의 작업 폴더(`backend/`) 기준: 묶음·노드 ID·작업 폴더가 모두 그 폴더의 것이다.
+        let backend = Path::new("/p/backend");
+        let file = Path::new("/p/backend/tests/test_api.py");
+        let at = test_at(file, "def test_add():\n    pass\n", 1, backend).unwrap();
+        assert_eq!(at.suite, "tests.test_api");
+        let config = debug_config(&at, file, backend).unwrap();
+        assert_eq!(
+            config.arguments["args"],
+            json!(["tests/test_api.py::test_add"])
+        );
+        assert_eq!(config.arguments["cwd"], json!(backend));
         let go = TestAt {
             lang: TestLang::Go,
             suite: "example.com/board/calc".to_owned(),
