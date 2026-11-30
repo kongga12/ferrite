@@ -2709,6 +2709,15 @@
   - 검증: 단위 시험(`venv/`면 그 Python, `.venv`가 더 있으면 `.venv`). 실제(로컬 Windows): 만든 가상 환경에서 앱과 같은 `cmd /d /s /c`로 `.venv\Scripts\python main.py`를 돌려 `sys.executable`이 그 가상 환경의 것이다.
   - 한계: 루트의 가상 환경만 본다(사용자 구성의 `cwd` 아래 가상 환경은 `.ferrite/run.toml`의 명령에 적는다).
   - 확인하지 못한 것: 실제 앱 창, Linux·macOS 셸(`sh -l -c`의 상대 경로라 같게 돈다고 본다).
+- [x] 가상 환경 이름 넓히기(2026-11-30) — 작음
+  - 까닭: 디버그 대상·노트북 커널·실행 구성이 `.venv`·`venv`라는 이름의 가상 환경만 알아보아, `python -m venv env` 등 다른 이름으로 만든 환경은 PATH의 Python으로 돌았다.
+  - 고침
+    - `run::venv_in(dir)`: 그 폴더 바로 아래 가상 환경의 이름. `.venv`·`venv`(그 안에 Python이 있으면)를 먼저, 없으면 `pyvenv.cfg`와 Python이 있는 다른 폴더를 이름 차례로 고른다. `run::venv_python_of`가 그 안의 Python 경로.
+    - 실행 구성(`venv_python`)과 `ferrite_dap::adapters::python_for`(디버그 대상·노트북 커널)가 이것을 함께 쓴다. `ferrite-dap`은 `ferrite-core`를 일반 의존성으로 쓴다(ferrite-lsp가 이미 쓰는 크레이트라 더 빌드할 것은 없다).
+    - 위 "실행 구성의 가상 환경"의 doc 주석이 `wrapper`의 주석 사이에 끼어 있던 것을 바로잡았다.
+  - 검증: 단위 시험(`env/`·`zz-old/`의 `pyvenv.cfg`면 이름 차례로 `env`, `pyvenv.cfg` 없는 폴더는 아님, `venv`가 생기면 그것, 실행 구성 `env\Scripts\python -m pytest`). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): 가상 환경을 `backend/backend-env`로 만들어 중단점의 `sys.executable`이 그 환경의 것인지 본다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다. 로컬 Windows의 `python -m venv`가 `pyvenv.cfg`·`Scripts\python.exe`를 만드는 것은 보았다.
+  - 한계: `VIRTUAL_ENV`·`CONDA_PREFIX`는 보지 않는다(활성화한 셸에서 띄우면 PATH 맨 앞이 그 Python이라 이미 그것을 쓴다). conda 환경 폴더는 `pyvenv.cfg`가 없어 알아보지 않는다. 파일 찾기(`files::walk`)는 `.venv`만 건너뛴다.
+  - 확인하지 못한 것: 실제 앱 창.
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.
 

@@ -682,12 +682,7 @@ mod tests {
     #[test]
     fn 노트북_위_폴더의_가상_환경을_먼저_쓴다() {
         let dir = std::env::temp_dir().join(format!("ferrite-venv-{}", std::process::id()));
-        let exe = if cfg!(windows) {
-            "Scripts/python.exe"
-        } else {
-            "bin/python"
-        };
-        let python = dir.join(".venv").join(exe);
+        let python = ferrite_core::run::venv_python_of(&dir.join(".venv"));
         std::fs::create_dir_all(python.parent().unwrap()).unwrap();
         std::fs::write(&python, "").unwrap();
         let notebook = dir.join("분석").join("a.ipynb");
