@@ -7,11 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# 가상 환경 고르기를 실행 구성과 같이 쓴다(ferrite-lsp가 이미 쓰는 크레이트다).
+ferrite-core.workspace = true
 # 메시지 틀(Content-Length)과 콘솔 창 숨기기는 LSP 클라이언트와 같다.
 ferrite-lsp.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-
-[dev-dependencies]
-# 실제 어댑터 시험이 앱과 같은 자동 디버그 구성을 쓴다(ferrite-lsp가 이미 쓰는 크레이트다).
-ferrite-core.workspace = true

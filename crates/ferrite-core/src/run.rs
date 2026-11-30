@@ -405,25 +405,46 @@ fn composer_scripts(json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 프로젝트에 들어 있는 래퍼 스크립트(mvnw, gradlew)가 있으면 그것, 없으면 설치된 도구.
-/// Windows는 `cmd`가 작업 폴더의 `.cmd`·`.bat`를 먼저 찾으므로 이름만 쓴다.
-/// 루트의 가상 환경(`.venv`, `venv`)의 Python(루트 기준 경로), 없으면 PATH의 Python. 디버그 대상
-/// (`ferrite_dap::adapters::python_for`)과 같은 Python으로 돌린다.
-fn venv_python(root: &Path) -> String {
-    let (bin, exe, sep) = if cfg!(windows) {
-        ("Scripts", "python.exe", "\\")
-    } else {
-        ("bin", "python", "/")
-    };
-    [".venv", "venv"]
+/// `dir` 바로 아래 가상 환경 폴더의 이름. `.venv`·`venv`를 먼저 보고, 없으면 `pyvenv.cfg`가 있는 다른
+/// 폴더(`env`·`.env-3.12` 등, 이름 차례)를 본다. 그 안에 Python이 있어야 한다. 실행 구성과 디버그 대상
+/// (`ferrite_dap::adapters::python_for`)·노트북 커널이 같은 가상 환경을 고르도록 함께 쓴다.
+pub fn venv_in(dir: &Path) -> Option<String> {
+    let has_python = |name: &str| venv_python_of(&dir.join(name)).is_file();
+    if let Some(name) = [".venv", "venv"].into_iter().find(|n| has_python(n)) {
+        return Some(name.to_owned());
+    }
+    let mut others: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
-        .find(|env| root.join(env).join(bin).join(exe).is_file())
-        .map_or_else(
-            || (if cfg!(windows) { "python" } else { "python3" }).to_owned(),
-            |env| format!("{env}{sep}{bin}{sep}python"),
-        )
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("pyvenv.cfg").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| has_python(n))
+        .collect();
+    others.sort();
+    others.into_iter().next()
 }
 
+/// 가상 환경 폴더 안의 Python(Windows `Scripts\python.exe`, 그 밖 `bin/python`).
+pub fn venv_python_of(env: &Path) -> PathBuf {
+    if cfg!(windows) {
+        env.join("Scripts").join("python.exe")
+    } else {
+        env.join("bin").join("python")
+    }
+}
+
+/// 루트의 가상 환경(`venv_in`)의 Python(루트 기준 경로), 없으면 PATH의 Python.
+fn venv_python(root: &Path) -> String {
+    match venv_in(root) {
+        Some(env) if cfg!(windows) => format!("{env}\\Scripts\\python"),
+        Some(env) => format!("{env}/bin/python"),
+        None => (if cfg!(windows) { "python" } else { "python3" }).to_owned(),
+    }
+}
+
+/// 프로젝트에 들어 있는 래퍼 스크립트(mvnw, gradlew)가 있으면 그것, 없으면 설치된 도구.
+/// Windows는 `cmd`가 작업 폴더의 `.cmd`·`.bat`를 먼저 찾으므로 이름만 쓴다.
 fn wrapper(root: &Path, script: &str, tool: &str) -> String {
     if cfg!(windows) {
         if ["cmd", "bat"]
@@ -557,6 +578,49 @@ mod tests {
         std::fs::write(file, "").unwrap();
         let configs = detect(&dir);
         assert!(names(&configs).contains(&format!(".{python} -m pytest").as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pyvenv_cfg가_있는_다른_이름의_폴더도_가상_환경으로_본다() {
+        let python = |env: &str| {
+            let exe = if cfg!(windows) {
+                "Scripts/python.exe"
+            } else {
+                "bin/python"
+            };
+            format!("{env}/{exe}")
+        };
+        let env_python = python("env");
+        let older_python = python("zz-old");
+        let plain_python = python("tools");
+        let dir = project(
+            "venv-names",
+            &[
+                ("env/pyvenv.cfg", "home = /usr/bin"),
+                (env_python.as_str(), ""),
+                ("zz-old/pyvenv.cfg", ""),
+                (older_python.as_str(), ""),
+                // pyvenv.cfg가 없는 폴더는 Python이 있어도 가상 환경이 아니다.
+                (plain_python.as_str(), ""),
+            ],
+        );
+        assert_eq!(venv_in(&dir).as_deref(), Some("env"));
+        let pytest = if cfg!(windows) {
+            "env\\Scripts\\python -m pytest"
+        } else {
+            "env/bin/python -m pytest"
+        };
+        std::fs::write(dir.join("pytest.ini"), "").unwrap();
+        std::fs::write(dir.join("requirements.txt"), "").unwrap();
+        assert!(names(&detect(&dir)).contains(&pytest));
+        // `.venv`·`venv`는 pyvenv.cfg 없이도 먼저 고른다.
+        let file = dir.join(python("venv"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        assert_eq!(venv_in(&dir).as_deref(), Some("venv"));
+        // 가상 환경이 없는 폴더.
+        assert_eq!(venv_in(&dir.join("tools")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -148,20 +148,14 @@ pub fn hint(name: &str, stderr: &str) -> Option<&'static str> {
         .then_some("debugpy가 없습니다. 도구 > 언어 서버에서 debugpy를 설치하세요")
 }
 
-/// `start` 폴더나 그 위 폴더의 가상 환경(`.venv`, `venv`)의 Python, 없으면 PATH의 Python. 디버그 대상(debugpy)과
+/// `start` 폴더나 그 위 폴더의 가상 환경(`run::venv_in`)의 Python, 없으면 PATH의 Python. 디버그 대상(debugpy)과
 /// 노트북 커널이 쓴다.
 pub fn python_for(start: Option<&Path>) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        "Scripts/python.exe"
-    } else {
-        "bin/python"
-    };
+    use ferrite_core::run::{venv_in, venv_python_of};
     start
         .into_iter()
         .flat_map(Path::ancestors)
-        .flat_map(|dir| [dir.join(".venv"), dir.join("venv")])
-        .map(|env| env.join(exe))
-        .find(|python| python.is_file())
+        .find_map(|dir| venv_in(dir).map(|env| venv_python_of(&dir.join(env))))
         .or_else(python)
 }
 
@@ -221,12 +215,7 @@ mod tests {
     fn debugpy는_작업_폴더나_위_폴더의_가상_환경_python을_쓴다() {
         let dir = std::env::temp_dir().join(format!("ferrite-debug-venv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let exe = if cfg!(windows) {
-            "Scripts/python.exe"
-        } else {
-            "bin/python"
-        };
-        let python = dir.join("backend").join(".venv").join(exe);
+        let python = ferrite_core::run::venv_python_of(&dir.join("backend").join(".venv"));
         std::fs::create_dir_all(python.parent().unwrap()).unwrap();
         std::fs::write(&python, "").unwrap();
         // 작업 폴더(pytest 테스트 디버그의 `cwd`)와 그 아래 폴더의 프로그램(현재 파일 디버그의 `program`).
