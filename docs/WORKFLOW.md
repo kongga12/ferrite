@@ -2718,6 +2718,14 @@
   - 검증: 단위 시험(`env/`·`zz-old/`의 `pyvenv.cfg`면 이름 차례로 `env`, `pyvenv.cfg` 없는 폴더는 아님, `venv`가 생기면 그것, 실행 구성 `env\Scripts\python -m pytest`). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): 가상 환경을 `backend/backend-env`로 만들어 중단점의 `sys.executable`이 그 환경의 것인지 본다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다. 로컬 Windows의 `python -m venv`가 `pyvenv.cfg`·`Scripts\python.exe`를 만드는 것은 보았다.
   - 한계: `VIRTUAL_ENV`·`CONDA_PREFIX`는 보지 않는다(활성화한 셸에서 띄우면 PATH 맨 앞이 그 Python이라 이미 그것을 쓴다). conda 환경 폴더는 `pyvenv.cfg`가 없어 알아보지 않는다. 파일 찾기(`files::walk`)는 `.venv`만 건너뛴다.
   - 확인하지 못한 것: 실제 앱 창.
+- [x] 하위 폴더의 Python 프로젝트(2026-11-30) — 작음
+  - 까닭: 실행 구성은 루트의 Python 프로젝트만 알아보아, 웹 화면과 나눈 `backend/`·`api/`의 pytest·`manage.py`는 `.ferrite/run.toml`에 손으로 적어야 했다.
+  - 고침
+    - `run::subdir_python`: 한 단계 아래 폴더 가운데 Python 프로젝트 표시 파일(`pyproject.toml`·`setup.py`·`requirements.txt`)이 있는 것마다 루트와 같은 명령(`main.py`·`app.py`·`manage.py runserver`·`-m pytest`, `python_commands`로 나눴다)을 그 폴더를 작업 폴더로, 이름 끝에 `(backend)`를 붙여 더한다. Python은 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`..\.venv\Scripts\python`), 없으면 PATH. 숨은 폴더·`node_modules`, 표시 파일 없이 `main.py`만 있는 폴더는 보지 않는다. 폴더 이름 차례로 루트 구성 뒤에 둔다.
+    - 테스트 창의 `config_for`(커서의 테스트 돌리기·디버그의 `test_dir`): 작업 폴더가 그 파일을 품은 테스트 구성 가운데 가장 깊은 것(같은 깊이면 고른 구성)을 먼저 쓴다. 하위 프로젝트가 둘이면 파일이 든 쪽의 구성으로 돈다.
+  - 검증: 단위 시험(`backend/`·`api/`의 구성과 작업 폴더, 그 폴더·루트의 가상 환경, 보지 않는 폴더. 앱: 하위 구성 둘에서 파일마다 그 폴더). 실제 도구(`test_tools`의 `pytest_하위_폴더_프로젝트를…`): 자동 구성으로 `backend/`에서 루트 `.venv`의 Python으로 pytest를 돌려 `app`을 가져오고 `sys.executable`이 그 가상 환경인지 본다. 로컬 PC에는 pytest가 없어 CI(`full`, 3개 OS)가 처음 본다. 로컬 Windows에서 `backend/`에서 `cmd /d /s /c`로 `..\.venv\Scripts\python main.py`가 루트 가상 환경으로 도는 것은 보았다.
+  - 한계: 한 단계 아래만 본다(`services/api/`는 `.ferrite/run.toml`). Go·Maven 등 다른 언어의 하위 폴더 프로젝트는 그대로다.
+  - 확인하지 못한 것: 실제 앱 창.
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.
 

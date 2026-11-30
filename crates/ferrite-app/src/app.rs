@@ -1667,7 +1667,7 @@ impl FerriteApp {
         // pytest는 테스트 구성의 작업 폴더(`backend/`)에서 돈다. 디버그도 그 폴더를 노드 ID의 기준·작업 폴더로 띄워야
         // 테스트 창으로 돌릴 때와 같은 설정 파일·import 경로를 쓴다.
         let dir = match TestLang::of(&path) {
-            Some(lang @ TestLang::Python) => self.tests.test_dir(&root, lang),
+            Some(lang @ TestLang::Python) => self.tests.test_dir(&root, &path, lang),
             _ => root.clone(),
         };
         let Some(at) = test_at(&path, &text, line, &dir) else {

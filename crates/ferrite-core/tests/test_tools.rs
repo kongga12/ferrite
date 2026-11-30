@@ -3029,6 +3029,58 @@ fn pytest_junitxml_보고서와_실패만_다시() {
 
 #[test]
 #[ignore = "pytest가 필요하다"]
+fn pytest_하위_폴더_프로젝트를_그_폴더에서_루트의_가상_환경으로_돌린다() {
+    if !require("python -m pytest --version") {
+        return;
+    }
+    // 루트는 Python 프로젝트가 아니고 `backend/`가 그렇다. 가상 환경은 루트에 있다(pytest는 시스템 것을 쓰게
+    // `--system-site-packages`로 만들어 받지 않는다).
+    let root = temp_dir("pytest-subdir");
+    let backend = root.join("backend");
+    std::fs::create_dir_all(backend.join("app")).unwrap();
+    std::fs::create_dir_all(backend.join("tests")).unwrap();
+    assert!(run(&root, "python -m venv --system-site-packages .venv").0);
+    std::fs::write(backend.join("requirements.txt"), "").unwrap();
+    std::fs::write(backend.join("pytest.ini"), "[pytest]\n").unwrap();
+    std::fs::write(backend.join("app/__init__.py"), "").unwrap();
+    std::fs::write(
+        backend.join("app/calc.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    // 작업 폴더가 `backend/`여야 `app`을 가져오고, 루트 가상 환경의 Python으로 돌아야 한다.
+    std::fs::write(
+        backend.join("tests/test_api.py"),
+        "import sys\n\nfrom app.calc import add\n\n\ndef test_add():\n    assert add(41, 1) == 42\n\n\ndef test_venv():\n    assert \".venv\" in sys.executable, sys.executable\n",
+    )
+    .unwrap();
+    let config = ferrite_core::run::detect(&root)
+        .into_iter()
+        .find(|c| c.name.ends_with("-m pytest (backend)"))
+        .expect("backend의 pytest 구성");
+    let dir = config.working_directory(&root);
+    assert_eq!(dir, backend);
+    let report = root.join("reports");
+    std::fs::create_dir_all(&report).unwrap();
+    let since = SystemTime::now();
+    run(
+        &dir,
+        &test_report::with_report(Tool::Pytest, &config.command, &report),
+    );
+    let cases = junit(Tool::Pytest, &dir, &report, since);
+    assert_eq!(
+        outcomes(&cases),
+        [
+            ("test_add".to_owned(), Outcome::Passed),
+            ("test_venv".to_owned(), Outcome::Passed),
+        ],
+        "{cases:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "pytest가 필요하다"]
 fn pytest가_한_파일을_모으지_못해도_다른_파일은_돌고_그_파일의_실패는_앞_결과로_남는다() {
     if !require("python -m pytest --version") {
         return;
