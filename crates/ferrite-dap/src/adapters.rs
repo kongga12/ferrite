@@ -104,8 +104,20 @@ pub fn complete_arguments(name: &str, arguments: &mut Value) {
         return;
     };
     let (key, program) = match name {
-        // 디버그 대상은 사용자의 Python으로 띄운다. 설치한 debugpy 가상환경에는 프로젝트 패키지가 없다.
-        "debugpy" => ("python", python()),
+        // 디버그 대상은 사용자의 Python으로 띄운다. 설치한 debugpy 가상환경에는 프로젝트 패키지가 없다. 작업 폴더
+        // (`cwd`, 없으면 `program`의 폴더)나 그 위의 가상 환경을 먼저 본다(패키지·pytest가 거기에만 있는 프로젝트).
+        "debugpy" => {
+            let start = map
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| {
+                    map.get("program")
+                        .and_then(Value::as_str)
+                        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+                });
+            ("python", python_for(start.as_deref()))
+        }
         "php-debug" => ("runtimeExecutable", find_program("php")),
         _ => return,
     };
@@ -134,6 +146,23 @@ pub fn evaluates_while_running(name: &str) -> bool {
 pub fn hint(name: &str, stderr: &str) -> Option<&'static str> {
     (name == "debugpy" && stderr.contains("No module named debugpy"))
         .then_some("debugpy가 없습니다. 도구 > 언어 서버에서 debugpy를 설치하세요")
+}
+
+/// `start` 폴더나 그 위 폴더의 가상 환경(`.venv`, `venv`)의 Python, 없으면 PATH의 Python. 디버그 대상(debugpy)과
+/// 노트북 커널이 쓴다.
+pub fn python_for(start: Option<&Path>) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    };
+    start
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .flat_map(|dir| [dir.join(".venv"), dir.join("venv")])
+        .map(|env| env.join(exe))
+        .find(|python| python.is_file())
+        .or_else(python)
 }
 
 fn python() -> Option<PathBuf> {
@@ -186,5 +215,31 @@ mod tests {
         let mut arguments = json!({ "program": "main.go" });
         complete_arguments("delve", &mut arguments);
         assert_eq!(arguments, json!({ "program": "main.go" }));
+    }
+
+    #[test]
+    fn debugpy는_작업_폴더나_위_폴더의_가상_환경_python을_쓴다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-debug-venv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = if cfg!(windows) {
+            "Scripts/python.exe"
+        } else {
+            "bin/python"
+        };
+        let python = dir.join("backend").join(".venv").join(exe);
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "").unwrap();
+        // 작업 폴더(pytest 테스트 디버그의 `cwd`)와 그 아래 폴더의 프로그램(현재 파일 디버그의 `program`).
+        let mut arguments = json!({ "module": "pytest", "cwd": dir.join("backend") });
+        complete_arguments("debugpy", &mut arguments);
+        assert_eq!(arguments["python"], json!(python));
+        let mut arguments = json!({ "program": dir.join("backend/app/main.py") });
+        complete_arguments("debugpy", &mut arguments);
+        assert_eq!(arguments["python"], json!(python));
+        // 가상 환경 밖이면 PATH의 Python(없을 수도 있다).
+        let mut arguments = json!({ "cwd": dir.join("frontend") });
+        complete_arguments("debugpy", &mut arguments);
+        assert_ne!(arguments.get("python"), Some(&json!(python)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

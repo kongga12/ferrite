@@ -392,10 +392,18 @@ fn debugpy로_커서와_묶음의_pytest_테스트를_디버그한다() {
     std::fs::create_dir_all(backend.join("tests")).unwrap();
     std::fs::write(backend.join("pytest.ini"), "[pytest]\n").unwrap();
     std::fs::write(backend.join("app/__init__.py"), "").unwrap();
+    // 그 폴더의 가상 환경(`backend/.venv`)으로 띄운다(`complete_arguments`가 `cwd`에서 찾는다). pytest는 시스템
+    // 것을 쓰게 `--system-site-packages`로 만들어 받지 않는다.
+    let venv = Command::new(python)
+        .args(["-m", "venv", "--system-site-packages"])
+        .arg(backend.join(".venv"))
+        .status()
+        .expect("python -m venv");
+    assert!(venv.success(), "가상 환경을 만들지 못했다");
     let calc = backend.join("app/calc.py");
     std::fs::write(
         &calc,
-        "def add(a, b):\n    total = a + b\n    return total\n",
+        "import sys\n\n\ndef add(a, b):\n    total = a + b\n    exe = sys.executable\n    return total\n",
     )
     .unwrap();
     let test = backend.join("tests/test_api.py");
@@ -407,9 +415,14 @@ fn debugpy로_커서와_묶음의_pytest_테스트를_디버그한다() {
     let arguments = test_debug_arguments(&test, "# 커서", &backend);
     assert_eq!(arguments["args"], json!(["tests/test_api.py::test_add"]));
     assert_eq!(arguments["cwd"], json!(backend));
-    assert_locals(&locals_at_breakpoint(
-        &adapter, "debugpy", arguments, &calc, 3,
-    ));
+    let locals = locals_at_breakpoint(&adapter, "debugpy", arguments, &calc, 7);
+    assert_locals(&locals);
+    let exe = locals
+        .iter()
+        .find(|(n, _)| n == "exe")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    assert!(exe.contains(".venv"), "가상 환경의 Python이 아니다: {exe}");
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }

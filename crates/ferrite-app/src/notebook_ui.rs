@@ -545,27 +545,7 @@ fn cell_index(queue: &VecDeque<(u64, u64)>, keys: &[u64], id: u64) -> Option<usi
 
 /// 노트북 위 폴더의 가상 환경(.venv, venv)의 Python, 없으면 PATH의 Python.
 fn python_for(notebook: &Path) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        "Scripts/python.exe"
-    } else {
-        "bin/python"
-    };
-    let names: &[&str] = if cfg!(windows) {
-        &["python", "python3"]
-    } else {
-        &["python3", "python"]
-    };
-    notebook
-        .ancestors()
-        .skip(1)
-        .flat_map(|dir| [dir.join(".venv"), dir.join("venv")])
-        .map(|env| env.join(exe))
-        .find(|python| python.is_file())
-        .or_else(|| {
-            names
-                .iter()
-                .find_map(|name| ferrite_lsp::client::find_program(name))
-        })
+    ferrite_dap::adapters::python_for(notebook.parent())
 }
 
 /// 출력 하나. 그림 > 글 > HTML 요약 순으로 고른다.
