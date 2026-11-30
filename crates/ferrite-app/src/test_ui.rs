@@ -713,10 +713,13 @@ impl TestPanel {
         ready
     }
 
-    /// `lang` 테스트를 돌릴 테스트 구성: 고른 구성이 맞으면 그것, 아니면 맞는 첫 구성.
+    /// `path`의 `lang` 테스트를 돌릴 테스트 구성. 작업 폴더가 `path`를 품은 구성 가운데 가장 깊은 것(하위 폴더의
+    /// Python 프로젝트 `backend/`·`api/`가 따로 구성을 가진다. 같은 깊이면 고른 구성), 없으면 고른 구성이 맞으면
+    /// 그것, 아니면 맞는 첫 구성.
     fn config_for(
         &mut self,
         root: &Path,
+        path: &Path,
         lang: ferrite_core::test_at::TestLang,
     ) -> Option<RunConfig> {
         use ferrite_core::test_at::TestLang;
@@ -728,9 +731,19 @@ impl TestPanel {
         if self.root.as_deref() != Some(root) || self.configs.is_empty() {
             self.refresh(root);
         }
+        let fitting = |c: &&RunConfig| Tool::of(&c.command).is_some_and(fits);
         self.configs
-            .get(self.chosen)
-            .filter(|c| Tool::of(&c.command).is_some_and(fits))
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| fitting(c))
+            .filter_map(|(i, c)| {
+                let dir = c.working_directory(root);
+                path.starts_with(&dir)
+                    .then(|| ((dir.components().count(), i == self.chosen), c))
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, c)| c)
+            .or_else(|| self.configs.get(self.chosen).filter(fitting))
             .or_else(|| {
                 self.configs
                     .iter()
@@ -739,10 +752,15 @@ impl TestPanel {
             .cloned()
     }
 
-    /// `lang` 테스트를 돌리는 폴더: 그 테스트 구성의 작업 폴더, 구성이 없으면 `root`. 커서의 테스트 디버그(pytest)가
-    /// 테스트 창으로 돌릴 때와 같은 폴더(노드 ID의 기준, 작업 폴더)로 띄우게 한다.
-    pub fn test_dir(&mut self, root: &Path, lang: ferrite_core::test_at::TestLang) -> PathBuf {
-        self.config_for(root, lang)
+    /// `path`의 `lang` 테스트를 돌리는 폴더: 그 테스트 구성의 작업 폴더, 구성이 없으면 `root`. 커서의 테스트
+    /// 디버그(pytest)가 테스트 창으로 돌릴 때와 같은 폴더(노드 ID의 기준, 작업 폴더)로 띄우게 한다.
+    pub fn test_dir(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        lang: ferrite_core::test_at::TestLang,
+    ) -> PathBuf {
+        self.config_for(root, path, lang)
             .map_or_else(|| root.to_path_buf(), |c| c.working_directory(root))
     }
 
@@ -767,7 +785,7 @@ impl TestPanel {
         if debug {
             jdwp_free()?;
         }
-        let config = self.config_for(root, lang).ok_or(
+        let config = self.config_for(root, path, lang).ok_or(
             "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test)이 없습니다",
         )?;
         let tool = Tool::of(&config.command).ok_or("테스트 구성이 아닙니다")?;
@@ -1206,12 +1224,29 @@ mod tests {
         )
         .unwrap();
         let mut panel = TestPanel::default();
+        let test = root.join("backend/tests/test_api.py");
         assert_eq!(
-            panel.test_dir(&root, TestLang::Python),
+            panel.test_dir(&root, &test, TestLang::Python),
             root.join("backend")
         );
         // 맞는 테스트 구성이 없으면 루트.
-        assert_eq!(panel.test_dir(&root, TestLang::Go), root);
+        assert_eq!(panel.test_dir(&root, &test, TestLang::Go), root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 사용자 구성 없이 자동으로 만든 하위 폴더 구성이 둘이면, 그 파일을 품은 폴더의 구성.
+        for dir in ["api", "backend"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("requirements.txt"), "").unwrap();
+            std::fs::write(root.join(dir).join("pytest.ini"), "").unwrap();
+        }
+        let mut panel = TestPanel::default();
+        for dir in ["api", "backend"] {
+            let test = root.join(dir).join("tests/test_api.py");
+            assert_eq!(
+                panel.test_dir(&root, &test, TestLang::Python),
+                root.join(dir)
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

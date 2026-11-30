@@ -340,25 +340,7 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
             .map(String::from),
         );
     }
-    let python_project = ["pyproject.toml", "setup.py", "requirements.txt"]
-        .into_iter()
-        .any(&has);
-    let python = venv_python(root);
-    for entry in ["main.py", "app.py"] {
-        if has(entry) {
-            commands.push(format!("{python} {entry}"));
-        }
-    }
-    if has("manage.py") {
-        commands.push(format!("{python} manage.py runserver"));
-    }
-    if python_project
-        && (has("pytest.ini")
-            || root.join("tests").is_dir()
-            || read("pyproject.toml").contains("pytest"))
-    {
-        commands.push(format!("{python} -m pytest"));
-    }
+    commands.extend(python_commands(root, &venv_python(root)));
     if has("composer.json") {
         commands.push("composer install".into());
         commands.extend(
@@ -384,7 +366,71 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
             .map_or(configs.len(), |i| i + 1);
         configs.insert(at, debug);
     }
+    configs.extend(subdir_python(root));
     configs
+}
+
+/// 한 폴더의 Python 실행·테스트 명령(`python`은 그 폴더에서 돌릴 Python).
+fn python_commands(dir: &Path, python: &str) -> Vec<String> {
+    let has = |name: &str| dir.join(name).is_file();
+    let mut commands = Vec::new();
+    for entry in ["main.py", "app.py"] {
+        if has(entry) {
+            commands.push(format!("{python} {entry}"));
+        }
+    }
+    if has("manage.py") {
+        commands.push(format!("{python} manage.py runserver"));
+    }
+    let project = python_project(dir);
+    let pyproject = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
+    if project && (has("pytest.ini") || dir.join("tests").is_dir() || pyproject.contains("pytest"))
+    {
+        commands.push(format!("{python} -m pytest"));
+    }
+    commands
+}
+
+/// Python 프로젝트 표시 파일이 있는지.
+fn python_project(dir: &Path) -> bool {
+    ["pyproject.toml", "setup.py", "requirements.txt"]
+        .into_iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+/// 한 단계 아래 폴더의 Python 프로젝트(`backend/`에 `pyproject.toml` 등 표시 파일이 있어야 한다. `main.py`만
+/// 있는 폴더는 잡음이라 보지 않는다). 그 폴더를 작업 폴더로 돌리고 이름 끝에 폴더를 붙인다. Python은 그 폴더의
+/// 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면 PATH. 숨은 폴더·`node_modules`는 보지 않는다.
+fn subdir_python(root: &Path) -> Vec<RunConfig> {
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+        .filter(|(name, path)| {
+            !name.starts_with('.') && name != "node_modules" && python_project(path)
+        })
+        .collect();
+    dirs.sort();
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    dirs.into_iter()
+        .flat_map(|(name, dir)| {
+            let python = match (venv_in(&dir), venv_in(root)) {
+                (None, Some(_)) => format!("..{sep}{}", venv_python(root)),
+                _ => venv_python(&dir),
+            };
+            python_commands(&dir, &python)
+                .into_iter()
+                .map(move |command| RunConfig {
+                    name: format!("{command} ({name})"),
+                    command,
+                    cwd: Some(PathBuf::from(&name)),
+                    env: BTreeMap::new(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// composer.json의 스크립트 이름. 다른 단계 앞뒤에 저절로 도는 것(`pre-`·`post-`)은 뺀다.
@@ -621,6 +667,77 @@ mod tests {
         assert_eq!(venv_in(&dir).as_deref(), Some("venv"));
         // 가상 환경이 없는 폴더.
         assert_eq!(venv_in(&dir.join("tools")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 하위_폴더의_python_프로젝트는_그_폴더에서_돌린다() {
+        let (exe, sep) = if cfg!(windows) {
+            ("Scripts/python.exe", "\\")
+        } else {
+            ("bin/python", "/")
+        };
+        let path_python = if cfg!(windows) { "python" } else { "python3" };
+        let api_venv = format!("api/.venv/{exe}");
+        let root_venv = format!(".venv/{exe}");
+        let dir = project(
+            "subdir-python",
+            &[
+                // 루트는 Python 프로젝트가 아니다(웹 화면).
+                ("package.json", "{}"),
+                ("backend/requirements.txt", ""),
+                ("backend/pytest.ini", ""),
+                ("backend/manage.py", ""),
+                ("api/pyproject.toml", "[tool.pytest.ini_options]"),
+                (api_venv.as_str(), ""),
+                // Python 프로젝트가 아닌 폴더, 숨은 폴더, node_modules는 보지 않는다.
+                ("frontend/main.py", ""),
+                (".hidden/requirements.txt", ""),
+                (".hidden/pytest.ini", ""),
+                ("node_modules/x/requirements.txt", ""),
+            ],
+        );
+        let configs = detect(&dir);
+        let backend: Vec<_> = configs
+            .iter()
+            .filter(|c| c.cwd.as_deref() == Some(Path::new("backend")))
+            .map(|c| (c.name.as_str(), c.command.as_str()))
+            .collect();
+        let runserver = format!("{path_python} manage.py runserver");
+        let pytest = format!("{path_python} -m pytest");
+        assert_eq!(
+            backend,
+            [
+                (
+                    format!("{runserver} (backend)").as_str(),
+                    runserver.as_str()
+                ),
+                (format!("{pytest} (backend)").as_str(), pytest.as_str()),
+            ]
+        );
+        // 그 폴더의 가상 환경. api가 backend보다 이름 차례로 앞이다.
+        let api_pytest = format!(
+            ".venv{sep}{}{sep}python -m pytest",
+            &exe[..exe.find('/').unwrap()]
+        );
+        let api = configs.iter().find(|c| c.name.ends_with("(api)")).unwrap();
+        assert_eq!(api.command, api_pytest);
+        assert_eq!(api.cwd.as_deref(), Some(Path::new("api")));
+        assert!(
+            !configs
+                .iter()
+                .any(|c| c.name.contains("frontend") || c.name.contains("hidden"))
+        );
+        // 그 폴더에 가상 환경이 없으면 루트의 가상 환경.
+        let file = dir.join(root_venv);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        let configs = detect(&dir);
+        let backend = configs
+            .iter()
+            .find(|c| c.name.ends_with("-m pytest (backend)"))
+            .unwrap();
+        assert_eq!(backend.command, format!("..{sep}{}", api_pytest));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
