@@ -2703,6 +2703,12 @@
   - 검증: 단위 시험(작업 폴더·그 아래 프로그램의 가상 환경, 가상 환경 밖은 PATH, 노트북). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): `backend/.venv`(`--system-site-packages`)를 만들고 `backend/` 기준 구성으로 띄워 중단점의 `sys.executable`이 그 가상 환경의 것인지 본다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다.
   - 한계: 가상 환경 이름은 `.venv`·`venv`만 본다(`env`·conda·poetry의 밖 폴더 환경은 디버그 구성의 `python`으로 적는다).
   - 확인하지 못한 것: 실제 앱 창.
+- [x] 실행 구성의 가상 환경(2026-11-30) — 작음
+  - 까닭: 위 "디버그의 가상 환경"으로 디버그 대상은 프로젝트의 `.venv`·`venv` Python을 쓰지만, 자동으로 만드는 실행 구성(`python main.py`·`python app.py`·`python manage.py runserver`·`python -m pytest`)은 PATH의 Python이었다. 테스트 창과 디버그가 다른 Python으로 돌아, 가상 환경에만 깐 패키지·pytest는 테스트 창에서만 깨졌다.
+  - 고침(`run::venv_python`): 루트의 `.venv`·`venv`에 Python이 있으면 그것을 루트 기준 경로로 적는다(Windows `.venv\Scripts\python`, 그 밖 `.venv/bin/python`). 둘 다 있으면 디버그 대상과 같이 `.venv`. 없으면 예전대로 `python`(Windows)·`python3`.
+  - 검증: 단위 시험(`venv/`면 그 Python, `.venv`가 더 있으면 `.venv`). 실제(로컬 Windows): 만든 가상 환경에서 앱과 같은 `cmd /d /s /c`로 `.venv\Scripts\python main.py`를 돌려 `sys.executable`이 그 가상 환경의 것이다.
+  - 한계: 루트의 가상 환경만 본다(사용자 구성의 `cwd` 아래 가상 환경은 `.ferrite/run.toml`의 명령에 적는다).
+  - 확인하지 못한 것: 실제 앱 창, Linux·macOS 셸(`sh -l -c`의 상대 경로라 같게 돈다고 본다).
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.
 

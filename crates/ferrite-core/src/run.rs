@@ -343,7 +343,7 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
     let python_project = ["pyproject.toml", "setup.py", "requirements.txt"]
         .into_iter()
         .any(&has);
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    let python = venv_python(root);
     for entry in ["main.py", "app.py"] {
         if has(entry) {
             commands.push(format!("{python} {entry}"));
@@ -407,6 +407,23 @@ fn composer_scripts(json: &str) -> Vec<String> {
 
 /// 프로젝트에 들어 있는 래퍼 스크립트(mvnw, gradlew)가 있으면 그것, 없으면 설치된 도구.
 /// Windows는 `cmd`가 작업 폴더의 `.cmd`·`.bat`를 먼저 찾으므로 이름만 쓴다.
+/// 루트의 가상 환경(`.venv`, `venv`)의 Python(루트 기준 경로), 없으면 PATH의 Python. 디버그 대상
+/// (`ferrite_dap::adapters::python_for`)과 같은 Python으로 돌린다.
+fn venv_python(root: &Path) -> String {
+    let (bin, exe, sep) = if cfg!(windows) {
+        ("Scripts", "python.exe", "\\")
+    } else {
+        ("bin", "python", "/")
+    };
+    [".venv", "venv"]
+        .into_iter()
+        .find(|env| root.join(env).join(bin).join(exe).is_file())
+        .map_or_else(
+            || (if cfg!(windows) { "python" } else { "python3" }).to_owned(),
+            |env| format!("{env}{sep}{bin}{sep}python"),
+        )
+}
+
 fn wrapper(root: &Path, script: &str, tool: &str) -> String {
     if cfg!(windows) {
         if ["cmd", "bat"]
@@ -512,6 +529,34 @@ mod tests {
         assert!(names.contains(&"composer run-script test"));
         assert!(names.contains(&"composer run-script lint"));
         assert!(!names.iter().any(|n| n.contains("post-install")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn python_구성은_루트의_가상_환경_python으로_돌린다() {
+        let (exe, python) = if cfg!(windows) {
+            ("Scripts/python.exe", "venv\\Scripts\\python")
+        } else {
+            ("bin/python", "venv/bin/python")
+        };
+        let dir = project(
+            "venv",
+            &[
+                ("pyproject.toml", "[tool.pytest.ini_options]"),
+                ("manage.py", ""),
+                (&format!("venv/{exe}"), ""),
+            ],
+        );
+        let configs = detect(&dir);
+        let found = names(&configs);
+        assert!(found.contains(&format!("{python} manage.py runserver").as_str()));
+        assert!(found.contains(&format!("{python} -m pytest").as_str()));
+        // 둘이 있으면 디버그 대상과 같이 `.venv`를 먼저 쓴다.
+        let file = dir.join(".venv").join(exe);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        let configs = detect(&dir);
+        assert!(names(&configs).contains(&format!(".{python} -m pytest").as_str()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
