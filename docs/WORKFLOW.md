@@ -2694,7 +2694,15 @@
     - `TestPanel::test_dir`: 그 언어의 테스트 구성(고른 것이 맞으면 그것, 아니면 맞는 첫 것. 커서의 테스트 돌리기와 같은 `config_for`)의 작업 폴더, 없으면 루트.
     - 커서의 테스트 디버그(`debug_test_at_cursor`): Python은 그 폴더로 `test_at`·`debug_config`를 부른다(노드 ID `tests/test_api.py::test_add`, `cwd`는 `backend/`). Go는 `go.mod`로 패키지를 찾아 그대로다.
   - 검증: 단위 시험(테스트 창의 사용자 구성 작업 폴더, `backend/` 기준 묶음·노드 ID·`cwd`). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): `backend/`의 패키지를 가져오는 테스트를 그 폴더 기준 구성으로 띄워 `backend/app/calc.py`의 중단점 변수를 읽는다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다.
-  - 확인하지 못한 것: 실제 앱 창, 디버그 대상 Python을 그 폴더의 가상환경(`backend/.venv`)으로 고르기(어댑터는 PATH의 Python을 쓴다).
+  - 확인하지 못한 것: 실제 앱 창, 디버그 대상 Python을 그 폴더의 가상환경(`backend/.venv`)으로 고르기(어댑터는 PATH의 Python을 쓴다. 뒤에 백로그 "디버그의 가상 환경"(2026-11-30)에서 고쳤다).
+- [x] 디버그의 가상 환경(2026-11-30) — 작음
+  - 까닭: debugpy로 띄우는 Python(디버그 대상)은 늘 PATH의 것이었다. 패키지·pytest를 프로젝트의 가상 환경에만 깐 프로젝트는 import가 깨지거나 pytest가 없었다. 노트북 커널은 이미 노트북 위 폴더의 `.venv`·`venv`를 먼저 썼다.
+  - 고침(`ferrite_dap::adapters`)
+    - `python_for(start)`: `start` 폴더나 그 위 폴더의 `.venv`·`venv`의 Python(Windows `Scripts/python.exe`, 그 밖 `bin/python`), 없으면 PATH의 Python. 노트북 커널도 이것을 쓴다(같던 코드를 옮겼다).
+    - `complete_arguments`(debugpy): 사용자가 `python`을 적지 않았으면 작업 폴더(`cwd`, pytest 테스트 디버그는 테스트 구성의 작업 폴더), 없으면 `program`의 폴더에서 찾는다.
+  - 검증: 단위 시험(작업 폴더·그 아래 프로그램의 가상 환경, 가상 환경 밖은 PATH, 노트북). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): `backend/.venv`(`--system-site-packages`)를 만들고 `backend/` 기준 구성으로 띄워 중단점의 `sys.executable`이 그 가상 환경의 것인지 본다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다.
+  - 한계: 가상 환경 이름은 `.venv`·`venv`만 본다(`env`·conda·poetry의 밖 폴더 환경은 디버그 구성의 `python`으로 적는다).
+  - 확인하지 못한 것: 실제 앱 창.
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.
 
