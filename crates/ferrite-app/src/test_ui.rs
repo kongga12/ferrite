@@ -713,6 +713,39 @@ impl TestPanel {
         ready
     }
 
+    /// `lang` 테스트를 돌릴 테스트 구성: 고른 구성이 맞으면 그것, 아니면 맞는 첫 구성.
+    fn config_for(
+        &mut self,
+        root: &Path,
+        lang: ferrite_core::test_at::TestLang,
+    ) -> Option<RunConfig> {
+        use ferrite_core::test_at::TestLang;
+        let fits = |tool: Tool| match lang {
+            TestLang::Jvm => matches!(tool, Tool::Maven | Tool::Gradle),
+            TestLang::Python => tool == Tool::Pytest,
+            TestLang::Go => tool == Tool::Go,
+        };
+        if self.root.as_deref() != Some(root) || self.configs.is_empty() {
+            self.refresh(root);
+        }
+        self.configs
+            .get(self.chosen)
+            .filter(|c| Tool::of(&c.command).is_some_and(fits))
+            .or_else(|| {
+                self.configs
+                    .iter()
+                    .find(|c| Tool::of(&c.command).is_some_and(fits))
+            })
+            .cloned()
+    }
+
+    /// `lang` 테스트를 돌리는 폴더: 그 테스트 구성의 작업 폴더, 구성이 없으면 `root`. 커서의 테스트 디버그(pytest)가
+    /// 테스트 창으로 돌릴 때와 같은 폴더(노드 ID의 기준, 작업 폴더)로 띄우게 한다.
+    pub fn test_dir(&mut self, root: &Path, lang: ferrite_core::test_at::TestLang) -> PathBuf {
+        self.config_for(root, lang)
+            .map_or_else(|| root.to_path_buf(), |c| c.working_directory(root))
+    }
+
     fn try_run_at(
         &mut self,
         ctx: &egui::Context,
@@ -734,25 +767,9 @@ impl TestPanel {
         if debug {
             jdwp_free()?;
         }
-        let fits = |tool: Tool| match lang {
-            TestLang::Jvm => matches!(tool, Tool::Maven | Tool::Gradle),
-            TestLang::Python => tool == Tool::Pytest,
-            TestLang::Go => tool == Tool::Go,
-        };
-        if self.root.as_deref() != Some(root) || self.configs.is_empty() {
-            self.refresh(root);
-        }
-        let config = self
-            .configs
-            .get(self.chosen)
-            .filter(|c| Tool::of(&c.command).is_some_and(fits))
-            .or_else(|| {
-                self.configs
-                    .iter()
-                    .find(|c| Tool::of(&c.command).is_some_and(fits))
-            })
-            .cloned()
-            .ok_or("이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test)이 없습니다")?;
+        let config = self.config_for(root, lang).ok_or(
+            "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test)이 없습니다",
+        )?;
         let tool = Tool::of(&config.command).ok_or("테스트 구성이 아닙니다")?;
         let dir = config.working_directory(root);
         let found = test_at(path, text, line, &dir)
@@ -1175,6 +1192,27 @@ mod tests {
         let mut kept = cases[1].clone();
         kept.previous = true;
         assert_eq!(runner_tag(&kept), "  (통합)  (앞 결과)");
+    }
+
+    #[test]
+    fn 커서의_테스트_디버그는_테스트_구성의_작업_폴더로_띄운다() {
+        use ferrite_core::test_at::TestLang;
+        let root = std::env::temp_dir().join(format!("ferrite-test-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".ferrite")).unwrap();
+        std::fs::write(
+            root.join(ferrite_core::run::CUSTOM_FILE),
+            "[[run]]\nname = \"백엔드 테스트\"\ncommand = \"python -m pytest\"\ncwd = \"backend\"\n",
+        )
+        .unwrap();
+        let mut panel = TestPanel::default();
+        assert_eq!(
+            panel.test_dir(&root, TestLang::Python),
+            root.join("backend")
+        );
+        // 맞는 테스트 구성이 없으면 루트.
+        assert_eq!(panel.test_dir(&root, TestLang::Go), root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

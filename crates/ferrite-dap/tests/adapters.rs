@@ -385,6 +385,31 @@ fn debugpy로_커서와_묶음의_pytest_테스트를_디버그한다() {
     assert_locals(&locals_at_breakpoint(
         &adapter, "debugpy", arguments, &source, 3,
     ));
+    // 테스트 구성의 작업 폴더가 `backend/`면(앱은 커서의 테스트 디버그도 그 폴더로 띄운다) 노드 ID가 그 폴더
+    // 기준이고 거기서 돈다. 테스트는 그 폴더의 패키지(`app`)를 가져오므로 루트에서 띄우면 import가 깨진다.
+    let backend = project.join("backend");
+    std::fs::create_dir_all(backend.join("app")).unwrap();
+    std::fs::create_dir_all(backend.join("tests")).unwrap();
+    std::fs::write(backend.join("pytest.ini"), "[pytest]\n").unwrap();
+    std::fs::write(backend.join("app/__init__.py"), "").unwrap();
+    let calc = backend.join("app/calc.py");
+    std::fs::write(
+        &calc,
+        "def add(a, b):\n    total = a + b\n    return total\n",
+    )
+    .unwrap();
+    let test = backend.join("tests/test_api.py");
+    std::fs::write(
+        &test,
+        "from app.calc import add\n\n\ndef test_add():\n    assert add(41, 1) == 42  # 커서\n    import time\n    time.sleep(4)\n",
+    )
+    .unwrap();
+    let arguments = test_debug_arguments(&test, "# 커서", &backend);
+    assert_eq!(arguments["args"], json!(["tests/test_api.py::test_add"]));
+    assert_eq!(arguments["cwd"], json!(backend));
+    assert_locals(&locals_at_breakpoint(
+        &adapter, "debugpy", arguments, &calc, 3,
+    ));
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
