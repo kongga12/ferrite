@@ -263,6 +263,45 @@ fn debugpy를_설치해_python을_디버그한다() {
     assert_locals(&locals_at_breakpoint(
         &adapter, "debugpy", arguments, &source, 3,
     ));
+
+    // 하위 폴더 프로젝트(`backend/`)의 파일은 F5의 자동 구성(Python: 현재 파일)이 그 폴더를 작업 폴더로
+    // 띄우고(상대 경로 파일을 읽는다), 그 폴더의 가상 환경(`.venv`·`venv`가 아닌 이름, pyvenv.cfg로 알아본다)
+    // Python을 쓴다.
+    let backend = project.join("backend");
+    std::fs::create_dir_all(backend.join("app")).unwrap();
+    std::fs::write(backend.join("requirements.txt"), "").unwrap();
+    std::fs::write(backend.join("greeting.txt"), "hello\n").unwrap();
+    let venv = Command::new(python)
+        .args(["-m", "venv"])
+        .arg(backend.join("backend-env"))
+        .status()
+        .expect("python -m venv");
+    assert!(venv.success(), "가상 환경을 만들지 못했다");
+    let main = backend.join("app").join("main.py");
+    std::fs::write(
+        &main,
+        "import os\nimport sys\n\n\ndef add(a, b):\n    total = a + b\n    cwd = os.path.basename(os.getcwd())\n    note = open(\"greeting.txt\").read().strip()\n    exe = sys.executable\n    return total\n\n\ny = add(41, 1)\nimport time\ntime.sleep(4)\n",
+    )
+    .unwrap();
+    let config = &ferrite_core::debug_config::detect(Some(&main), &project)[0];
+    assert_eq!(config.name, "Python: 현재 파일");
+    let arguments = config.resolved_arguments(&project, Some(&main)).unwrap();
+    let locals = locals_at_breakpoint(&adapter, "debugpy", arguments, &main, 10);
+    assert_locals(&locals);
+    let value = |name: &str| {
+        locals
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("{name} 없음: {locals:?}"))
+    };
+    assert_eq!(value("cwd"), "'backend'", "작업 폴더");
+    assert_eq!(value("note"), "'hello'", "작업 폴더의 상대 경로 파일");
+    assert!(
+        value("exe").contains("backend-env"),
+        "그 폴더의 가상 환경 Python이 아니다: {}",
+        value("exe")
+    );
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
