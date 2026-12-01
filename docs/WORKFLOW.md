@@ -2755,6 +2755,11 @@
   - 한계: 세 단계 아래(`a/b/c/`)는 `.ferrite/run.toml`로 적는다.
   - CI 흔들림(코드와 무관): 첫 수동 `ci.yml`(실행 46573889451)의 `full (windows-latest)`에서 Gradle 실제 도구 시험 셋(JUnit 4 Enclosed·Parameterized·셸 글자)이 Maven Central의 429(Too Many Requests)로 `junit:junit:4.13.2`를 받지 못해 "보고서가 없음"으로 깨졌다. Gradle 홈 캐시(setup-gradle, main의 주간 예약 실행만 저장)는 옛 키로 읽혔는데도 받으러 갔고, 받기 재시도 설정(6번, 2초부터)으로도 막지 못했다. 실패한 작업만 다시 돌렸다. 다시 나면 main의 Gradle 홈 캐시에 `junit:junit:4.13.2`가 들었는지부터 본다.
   - 확인하지 못한 것: 실제 앱 창.
+- [x] 실행 구성 묶어 보기(2026-12-01) — 작음
+  - 까닭: 하위 폴더 프로젝트·npm 스크립트로 자동 구성이 늘어, 실행 고르기 창(Ctrl+F5)의 "자동 감지" 아래에 여러 폴더의 구성이 이름 끝 `(backend)`로만 갈린 채 길게 섞였다.
+  - 고침(`picker.rs`): `Choice::group`(실행 구성은 작업 폴더, 디버그 구성은 없음). 자동 구성은 폴더가 바뀔 때마다 `backend/` 머리를 달고 그 아래를 들여 쓴다. 머리가 폴더를 보이므로 이름 끝의 ` (backend)`는 빼고 보인다(고른 구성 기억·실행 탭 이름은 전체 이름 그대로). 흐린 설명(명령 줄)이 보이는 이름과 같으면 감춘다. 사용자 구성은 묶지 않는다.
+  - 검증: 앱 시험(`실행_구성을_골라_터미널_탭에서…`에 `frontend/package.json`을 더해 `frontend/` 머리와 `npm run dev` 이름이 보이고 `npm run dev (frontend)`는 보이지 않는다). 앱 시험 108개 통과.
+  - 확인하지 못한 것: 실제 앱 창의 모양(들여쓰기·머리 글씨). 시험은 접근성 이름만 본다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
