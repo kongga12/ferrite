@@ -8,6 +8,10 @@ pub trait Choice: Clone {
     fn name(&self) -> &str;
     /// 이름 옆에 흐리게 보일 설명(명령 줄, 어댑터 등). 이름과 같으면 보이지 않는다.
     fn detail(&self) -> String;
+    /// 자동 구성을 묶어 보일 머리(하위 폴더 프로젝트의 작업 폴더). 없으면 묶지 않는다.
+    fn group(&self) -> Option<String> {
+        None
+    }
 }
 
 impl Choice for ferrite_core::run::RunConfig {
@@ -17,6 +21,12 @@ impl Choice for ferrite_core::run::RunConfig {
 
     fn detail(&self) -> String {
         self.command.clone()
+    }
+
+    fn group(&self) -> Option<String> {
+        self.cwd
+            .as_ref()
+            .map(|cwd| cwd.to_string_lossy().replace('\\', "/"))
     }
 }
 
@@ -124,6 +134,7 @@ impl<T: Choice> Picker<T> {
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
+                        let mut previous_group = None;
                         for (i, item) in self.items.iter().enumerate() {
                             if i == 0 && self.custom > 0 {
                                 ui.weak("사용자 구성");
@@ -131,11 +142,24 @@ impl<T: Choice> Picker<T> {
                             if i == self.custom {
                                 ui.weak("자동 감지");
                             }
+                            // 자동 구성은 하위 폴더 프로젝트마다 머리를 달고, 이름 끝의 `(폴더)`는 머리가 보이므로 뺀다.
+                            let group = (i >= self.custom).then(|| item.group()).flatten();
+                            if group.is_some() && group != previous_group {
+                                ui.weak(format!("{}/", group.as_deref().unwrap_or_default()));
+                            }
+                            let name = group
+                                .as_ref()
+                                .and_then(|g| item.name().strip_suffix(&format!(" ({g})")))
+                                .unwrap_or(item.name());
+                            previous_group = group.clone();
                             let row = ui
                                 .horizontal(|ui| {
-                                    let row = ui.selectable_label(i == self.selected, item.name());
+                                    if group.is_some() {
+                                        ui.add_space(12.0);
+                                    }
+                                    let row = ui.selectable_label(i == self.selected, name);
                                     let detail = item.detail();
-                                    if detail != item.name() {
+                                    if detail != name {
                                         ui.weak(detail);
                                     }
                                     row

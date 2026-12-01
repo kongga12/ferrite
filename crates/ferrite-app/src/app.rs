@@ -6052,17 +6052,27 @@ mod tests {
             "<project><artifactId>tomcat7-maven-plugin</artifactId></project>",
         )
         .unwrap();
+        fs::create_dir_all(dir.join("frontend")).unwrap();
+        fs::write(
+            dir.join("frontend/package.json"),
+            r#"{"scripts": {"dev": "vite"}}"#,
+        )
+        .unwrap();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1200.0, 800.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
         harness.run_ok();
 
-        // 사용자 구성이 먼저, 그다음 자동 감지 구성. Enter로 고른 구성을 돌린다.
+        // 사용자 구성이 먼저, 그다음 자동 감지 구성. 하위 폴더 프로젝트는 폴더 머리 아래에 이름 끝의 폴더 없이
+        // 보인다. Enter로 고른 구성을 돌린다.
         harness.key_press_modifiers(Modifiers::CTRL, Key::F5);
         harness.run_ok();
         harness.get_by_label("사용자 구성");
         harness.get_by_label("자동 감지");
         harness.get_by_label("mvn tomcat7:run (디버그 5005)");
+        harness.get_by_label("frontend/");
+        harness.get_by_label("npm run dev");
+        assert!(harness.query_by_label("npm run dev (frontend)").is_none());
         harness.key_press(Key::Enter);
         wait_for_terminal(&mut harness, |text| {
             text.lines().any(|line| line.trim() == "run-ok")
