@@ -2724,7 +2724,15 @@
     - `run::subdir_python`: 한 단계 아래 폴더 가운데 Python 프로젝트 표시 파일(`pyproject.toml`·`setup.py`·`requirements.txt`)이 있는 것마다 루트와 같은 명령(`main.py`·`app.py`·`manage.py runserver`·`-m pytest`, `python_commands`로 나눴다)을 그 폴더를 작업 폴더로, 이름 끝에 `(backend)`를 붙여 더한다. Python은 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`..\.venv\Scripts\python`), 없으면 PATH. 숨은 폴더·`node_modules`, 표시 파일 없이 `main.py`만 있는 폴더는 보지 않는다. 폴더 이름 차례로 루트 구성 뒤에 둔다.
     - 테스트 창의 `config_for`(커서의 테스트 돌리기·디버그의 `test_dir`): 작업 폴더가 그 파일을 품은 테스트 구성 가운데 가장 깊은 것(같은 깊이면 고른 구성)을 먼저 쓴다. 하위 프로젝트가 둘이면 파일이 든 쪽의 구성으로 돈다.
   - 검증: 단위 시험(`backend/`·`api/`의 구성과 작업 폴더, 그 폴더·루트의 가상 환경, 보지 않는 폴더. 앱: 하위 구성 둘에서 파일마다 그 폴더). 실제 도구(`test_tools`의 `pytest_하위_폴더_프로젝트를…`): 자동 구성으로 `backend/`에서 루트 `.venv`의 Python으로 pytest를 돌려 `app`을 가져오고 `sys.executable`이 그 가상 환경인지 본다. 로컬 PC에는 pytest가 없어 CI(`full`, 3개 OS)가 처음 본다. 로컬 Windows에서 `backend/`에서 `cmd /d /s /c`로 `..\.venv\Scripts\python main.py`가 루트 가상 환경으로 도는 것은 보았다.
-  - 한계: 한 단계 아래만 본다(`services/api/`는 `.ferrite/run.toml`). Go·Maven 등 다른 언어의 하위 폴더 프로젝트는 그대로다.
+  - 한계: 한 단계 아래만 본다(`services/api/`는 `.ferrite/run.toml`). Go·Maven 등 다른 언어의 하위 폴더 프로젝트는 그대로다(뒤에 백로그 "하위 폴더의 Go·Maven 프로젝트"(2026-12-01)에서 더했다).
+  - 확인하지 못한 것: 실제 앱 창.
+- [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
+  - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
+  - 고침(`run.rs`)
+    - `detect`를 폴더 하나의 `detect_in`으로 나눴다. `subdir_configs`가 한 단계 아래 폴더마다 이것을 불러 그 폴더를 작업 폴더로, 이름 끝에 `(backend)`를 붙여 더한다(`subdir_python`을 바꿨다).
+    - 하위 폴더에서는 Maven·Go·Python만 본다. 루트가 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go 모듈의 하위 패키지는 루트 구성이 돌린다). Maven의 디버그 실행(`tomcat7:run`의 `MAVEN_OPTS` 등)·래퍼(`mvnw`)도 그 폴더 기준이다.
+  - 검증: 단위 시험(하위 Maven의 실행·디버그·package·test, 하위 Go, 하위 Rust·Gradle은 안 봄, 루트와 같은 도구의 하위 폴더는 안 봄). 실제 도구(`test_tools`): `maven_하위_폴더_프로젝트를…`은 자동 구성으로 `backend/`에서 Maven을 돌려 루트에서 보고서를 찾고 실패한 테스트의 파일·줄을 잇는다(로컬 Windows, Maven 오프라인). `go_하위_폴더_모듈을…`은 로컬 PC에 Go가 없어 CI(`full`, 3개 OS)가 처음 본다.
+  - 한계: 한 단계 아래만 본다. Gradle·Cargo·CMake·composer는 하위 폴더에서 보지 않는다(Gradle은 루트의 설정 파일이 하위 프로젝트를 묶는 관례라 섞이기 쉽다).
   - 확인하지 못한 것: 실제 앱 창.
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.

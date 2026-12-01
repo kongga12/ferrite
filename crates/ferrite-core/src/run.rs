@@ -244,21 +244,33 @@ fn parse_custom(text: &str) -> Result<CustomFile, String> {
     Ok(file)
 }
 
-/// 프로젝트 루트의 표지 파일을 보고 구성을 만든다. 하위 폴더는 보지 않는다(필요하면 사용자 구성의 `cwd`).
+/// 프로젝트 루트의 표지 파일을 보고 구성을 만든다. 한 단계 아래 폴더의 Maven·Go·Python 프로젝트도 본다
+/// (`subdir_configs`). 더 깊은 폴더는 사용자 구성의 `cwd`로 적는다.
 pub fn detect(root: &Path) -> Vec<RunConfig> {
+    let mut configs = detect_in(root, &venv_python(root), None);
+    configs.extend(subdir_configs(root));
+    configs
+}
+
+/// `root` 폴더 하나의 구성(`python`은 그 폴더에서 돌릴 Python). `top`이 있으면 `root`는 그 아래 폴더라
+/// Maven·Go·Python만 보고, `top`이 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go 모듈의
+/// 하위 패키지는 루트 구성이 돌린다). Python은 표시 파일이 있어야 한다.
+fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
+    let whole = top.is_none();
+    let top_has = |name: &str| top.is_some_and(|t| t.join(name).is_file());
     let has = |name: &str| root.join(name).is_file();
     let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
     let mut commands: Vec<String> = Vec::new();
     // 디버거가 붙을 수 있게 띄우는 실행. 같은 명령의 보통 실행 바로 뒤에 둔다.
     let mut debug_runs: Vec<RunConfig> = Vec::new();
 
-    if has("Cargo.toml") {
+    if whole && has("Cargo.toml") {
         commands.extend(["cargo run", "cargo test", "cargo build"].map(String::from));
     }
-    if has("go.mod") {
+    if has("go.mod") && !top_has("go.mod") {
         commands.extend(["go run .", "go test ./...", "go build ./..."].map(String::from));
     }
-    if has("pom.xml") {
+    if has("pom.xml") && !top_has("pom.xml") {
         let mvn = wrapper(root, "mvnw", "mvn");
         let pom = read("pom.xml");
         // egov 웹 프로젝트는 대개 tomcat7 플러그인, egov 4.x 이후 Boot 템플릿은 spring-boot 플러그인을 쓴다.
@@ -299,10 +311,11 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
     const GRADLE_BUILDS: [&str; 2] = ["build.gradle", "build.gradle.kts"];
     // 하위 프로젝트로 나눈 빌드(`gradle init`의 꼴)는 루트에 설정 파일만 두고 빌드 파일은 `app/` 등에
     // 둔다. 루트에서 돌린 작업은 그 작업이 있는 하위 프로젝트에서 다 돈다.
-    if GRADLE_BUILDS
-        .into_iter()
-        .chain(["settings.gradle", "settings.gradle.kts"])
-        .any(&has)
+    if whole
+        && GRADLE_BUILDS
+            .into_iter()
+            .chain(["settings.gradle", "settings.gradle.kts"])
+            .any(&has)
     {
         let gradle = wrapper(root, "gradlew", "gradle");
         // 루트와 한 단계 아래 폴더의 빌드 파일.
@@ -329,7 +342,7 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
         }
         commands.extend(["build", "test"].map(|task| format!("{gradle} {task}")));
     }
-    if has("CMakeLists.txt") {
+    if whole && has("CMakeLists.txt") {
         commands.extend(
             [
                 "cmake -S . -B build",
@@ -340,8 +353,10 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
             .map(String::from),
         );
     }
-    commands.extend(python_commands(root, &venv_python(root)));
-    if has("composer.json") {
+    if whole || python_project(root) {
+        commands.extend(python_commands(root, python));
+    }
+    if whole && has("composer.json") {
         commands.push("composer install".into());
         commands.extend(
             composer_scripts(&read("composer.json"))
@@ -366,7 +381,6 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
             .map_or(configs.len(), |i| i + 1);
         configs.insert(at, debug);
     }
-    configs.extend(subdir_python(root));
     configs
 }
 
@@ -398,19 +412,18 @@ fn python_project(dir: &Path) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
-/// 한 단계 아래 폴더의 Python 프로젝트(`backend/`에 `pyproject.toml` 등 표시 파일이 있어야 한다. `main.py`만
-/// 있는 폴더는 잡음이라 보지 않는다). 그 폴더를 작업 폴더로 돌리고 이름 끝에 폴더를 붙인다. Python은 그 폴더의
-/// 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면 PATH. 숨은 폴더·`node_modules`는 보지 않는다.
-fn subdir_python(root: &Path) -> Vec<RunConfig> {
+/// 한 단계 아래 폴더의 Maven·Go·Python 프로젝트(`detect_in`, 화면과 나눈 `backend/` 등). 그 폴더를 작업 폴더로
+/// 돌리고 이름 끝에 폴더를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만 있는 폴더는
+/// 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면 PATH로 돈다.
+/// 숨은 폴더·`node_modules`는 보지 않는다.
+fn subdir_configs(root: &Path) -> Vec<RunConfig> {
     let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .filter(|(name, path)| {
-            !name.starts_with('.') && name != "node_modules" && python_project(path)
-        })
+        .filter(|(name, _)| !name.starts_with('.') && name != "node_modules")
         .collect();
     dirs.sort();
     let sep = if cfg!(windows) { "\\" } else { "/" };
@@ -420,13 +433,12 @@ fn subdir_python(root: &Path) -> Vec<RunConfig> {
                 (None, Some(_)) => format!("..{sep}{}", venv_python(root)),
                 _ => venv_python(&dir),
             };
-            python_commands(&dir, &python)
+            detect_in(&dir, &python, Some(root))
                 .into_iter()
-                .map(move |command| RunConfig {
-                    name: format!("{command} ({name})"),
-                    command,
+                .map(move |config| RunConfig {
+                    name: format!("{} ({name})", config.name),
                     cwd: Some(PathBuf::from(&name)),
-                    env: BTreeMap::new(),
+                    ..config
                 })
                 .collect::<Vec<_>>()
         })
@@ -738,6 +750,75 @@ mod tests {
             .find(|c| c.name.ends_with("-m pytest (backend)"))
             .unwrap();
         assert_eq!(backend.command, format!("..{sep}{}", api_pytest));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 하위_폴더의_maven_go_프로젝트는_그_폴더에서_돌린다() {
+        let dir = project(
+            "subdir-jvm-go",
+            &[
+                // 화면(루트)과 나눈 egov 백엔드·Go 서버. 루트의 Gradle은 하위 폴더로 내려가지 않는다.
+                ("package.json", "{}"),
+                ("backend/pom.xml", "<plugin>tomcat7-maven-plugin</plugin>"),
+                ("server/go.mod", "module example.com/server\n"),
+                ("server/sub/build.gradle", ""),
+                ("tool/Cargo.toml", "[package]"),
+            ],
+        );
+        let configs = detect(&dir);
+        let at = |cwd: &str| -> Vec<&str> {
+            configs
+                .iter()
+                .filter(|c| c.cwd.as_deref() == Some(Path::new(cwd)))
+                .map(|c| c.name.as_str())
+                .collect()
+        };
+        let debug = format!("mvn tomcat7:run (디버그 {JDWP_PORT}) (backend)");
+        assert_eq!(
+            at("backend"),
+            [
+                "mvn tomcat7:run (backend)",
+                debug.as_str(),
+                "mvn package (backend)",
+                "mvn test (backend)",
+            ]
+        );
+        let tomcat = configs.iter().find(|c| c.name == debug).unwrap();
+        assert_eq!(tomcat.command, "mvn tomcat7:run");
+        assert!(tomcat.env["MAVEN_OPTS"].contains("jdwp"));
+        assert_eq!(
+            at("server"),
+            [
+                "go run . (server)",
+                "go test ./... (server)",
+                "go build ./... (server)"
+            ]
+        );
+        // Rust·Gradle 등 그 밖의 도구는 하위 폴더에서 보지 않는다.
+        assert!(at("tool").is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 루트와_같은_도구의_하위_폴더는_루트_구성이_돌린다() {
+        let dir = project(
+            "subdir-modules",
+            &[
+                // 다중 모듈 Maven의 모듈과 Go 모듈의 하위 패키지.
+                ("pom.xml", "<modules><module>core</module></modules>"),
+                ("core/pom.xml", ""),
+                ("go.mod", "module example.com/app\n"),
+                ("cmd/go.mod", "module example.com/app/cmd\n"),
+            ],
+        );
+        let configs = detect(&dir);
+        assert!(
+            configs.iter().all(|c| c.cwd.is_none()),
+            "{:?}",
+            names(&configs)
+        );
+        assert!(names(&configs).contains(&"mvn test"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -3079,6 +3079,131 @@ fn pytest_하위_폴더_프로젝트를_그_폴더에서_루트의_가상_환경
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 화면(루트)과 나눈 하위 폴더 프로젝트의 자동 구성 하나(이름이 `… (폴더)`로 끝난다).
+fn subdir_config(root: &Path, name: &str) -> ferrite_core::run::RunConfig {
+    ferrite_core::run::detect(root)
+        .into_iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("{name} 구성"))
+}
+
+#[test]
+#[ignore = "Maven으로 JUnit 5 테스트를 돌린다(의존성을 받는다). Java 17 이상과 mvn이 필요하다"]
+fn maven_하위_폴더_프로젝트를_그_폴더에서_돌린다() {
+    if !require("mvn -v") {
+        return;
+    }
+    let root = temp_dir("maven-subdir");
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let backend = root.join("backend");
+    let java = backend.join("src/test/java/com/example/board");
+    std::fs::create_dir_all(&java).unwrap();
+    std::fs::write(
+        backend.join("pom.xml"),
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>board</artifactId>
+  <version>1.0</version>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.12.2</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.4</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        java.join("CalcTest.java"),
+        "package com.example.board;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass CalcTest {\n    @Test\n    void adds() {\n        assertEquals(3, 1 + 2);\n    }\n\n    @Test\n    void addsWrong() {\n        assertEquals(4, 1 + 2);\n    }\n}\n",
+    )
+    .unwrap();
+    let config = subdir_config(&root, "mvn test (backend)");
+    let dir = config.working_directory(&root);
+    assert_eq!(dir, backend);
+    let report = root.join("reports");
+    let since = SystemTime::now();
+    run(
+        &dir,
+        &test_report::with_report(Tool::Maven, &config.command, &report),
+    );
+    // 테스트 창처럼 프로젝트 루트에서 보고서를 찾는다.
+    let cases = junit(Tool::Maven, &root, &report, since);
+    assert_eq!(
+        outcomes(&cases),
+        [
+            ("adds".to_owned(), Outcome::Passed),
+            ("addsWrong".to_owned(), Outcome::Failed),
+        ]
+    );
+    let wrong = cases.iter().find(|c| c.name == "addsWrong").unwrap();
+    let (path, line) = test_line(&root, &dir, wrong);
+    assert_eq!(path, java.join("CalcTest.java"));
+    assert_eq!(line, 15);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "Go가 필요하다"]
+fn go_하위_폴더_모듈을_그_폴더에서_돌린다() {
+    if !require("go version") {
+        return;
+    }
+    let root = temp_dir("go-subdir");
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let server = root.join("server");
+    std::fs::create_dir_all(server.join("calc")).unwrap();
+    std::fs::write(
+        server.join("go.mod"),
+        "module example.com/server\n\ngo 1.21\n",
+    )
+    .unwrap();
+    std::fs::write(
+        server.join("calc/calc.go"),
+        "package calc\n\nfunc Add(a, b int) int { return a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        server.join("calc/calc_test.go"),
+        "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"add\")\n\t}\n}\n\nfunc TestWrong(t *testing.T) {\n\tif got := Add(1, 2); got != 4 {\n\t\tt.Errorf(\"got %d, want 4\", got)\n\t}\n}\n",
+    )
+    .unwrap();
+    let config = subdir_config(&root, "go test ./... (server)");
+    let dir = config.working_directory(&root);
+    assert_eq!(dir, server);
+    let (_, stdout) = run(
+        &dir,
+        &test_report::with_report(Tool::Go, &config.command, &dir),
+    );
+    let cases = test_report::parse_go_json(&stdout);
+    assert_eq!(
+        outcomes(&cases),
+        [
+            ("TestAdd".to_owned(), Outcome::Passed),
+            ("TestWrong".to_owned(), Outcome::Failed),
+        ]
+    );
+    let wrong = cases.iter().find(|c| c.name == "TestWrong").unwrap();
+    assert_eq!(wrong.suite, "example.com/server/calc");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 #[ignore = "pytest가 필요하다"]
 fn pytest가_한_파일을_모으지_못해도_다른_파일은_돌고_그_파일의_실패는_앞_결과로_남는다() {
