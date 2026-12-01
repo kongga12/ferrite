@@ -1,0 +1,41 @@
+name: 예약 실행 알림
+
+# 주간 예약 실행(CI·디버그 어댑터·언어 서버)이 실패·취소되면 이슈로 알린다. 예약 실행은 아무도 보지 않아
+# 2026-11-08·11-15 실패와 11-29 취소(그 때문에 main 캐시가 낡았다)를 모르고 지나갔다.
+# workflow_run은 기본 가지(main)에 있는 이 파일로만 돈다. 수동 실행은 지난 실행 번호로 알림을 미리 본다.
+on:
+  workflow_run:
+    workflows: [CI, 디버그 어댑터 실제 설치, 언어 서버 실제 설치]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 알릴 실행 번호
+        required: true
+      dry_run:
+        description: 이슈를 만들지 않고 내용만 찍는다
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  issues: write
+
+jobs:
+  notify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'schedule' &&
+       contains(fromJSON('["failure", "cancelled", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+      - name: 이슈로 알리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: bash .github/scripts/scheduled_alert.sh

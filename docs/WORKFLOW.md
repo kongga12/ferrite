@@ -2770,6 +2770,14 @@
   - 고침(`ci.yml` 두 곳, `package.yml`, `servers.yml`): `apt-get update` 전에 `sources.list.d`에서 `packages.microsoft.com`을 적은 목록만 지우고, `-o Acquire::Retries=3`으로 받는다. 파일 이름은 러너 이미지마다 달라 내용으로 고른다. 그런 파일이 없으면 `grep`이 1로 끝나 GitHub 셸(`bash -eo pipefail`)이 단계를 멈추므로 `|| true`로 감쌌다.
   - 검증: 로컬에서 `bash -eo pipefail`로 흉내 냈다(Microsoft 목록이 있으면 그것만 고르고, 없어도 단계가 이어진다. 지우는 대신 출력해 보았다). 이 PR의 CI가 바뀐 단계를 실제 러너에서 돈다.
   - 한계: Ubuntu 저장소 자체가 막히면 그대로 깨진다(재시도 3번만 한다).
+- [x] 예약 실행 결과 알림(2026-12-01) — 작음
+  - 까닭: 주간 예약 실행(CI·디버그 어댑터·언어 서버)은 아무도 보지 않아, 2026-11-08·11-15 실패와 11-29 취소(그 때문에 main 캐시가 낡았다, 위 "main 캐시를 새로 저장하는 예약 실행")를 모르고 지나갔다.
+  - 고침
+    - `.github/workflows/scheduled-alert.yml`: 세 워크플로가 끝나면(`workflow_run`) 예약 실행이고 실패·취소·시간 초과·시작 실패일 때만 돈다. 이슈 쓰기 권한만 받는다.
+    - `.github/scripts/scheduled_alert.sh`: 제목 "예약 실행 실패: <워크플로>"로 이슈를 연다. 같은 제목의 열린 이슈가 있으면 거기에 댓글을 단다(실패가 이어져도 쌓이지 않게). 본문은 시각·결과·실행 주소·커밋·끝나지 못한 작업. JSON은 `gh --jq`로 읽어 따로 jq가 없어도 된다. `DRY_RUN=true`면 만들 내용만 찍는다.
+    - 수동 실행(`workflow_dispatch`)은 지난 실행 번호로 알림을 미리 본다(기본 `dry_run`).
+  - 검증: 로컬(Windows git bash, gh)에서 지난 실패 실행(43767925331, 작업 둘 실패)과 취소 실행(46323270780, full 셋 취소)으로 미리 보기를 찍고, 같은 제목 이슈 찾기가 비어 나오는 것을 보았다. `workflow_run`은 main에 있는 파일로만 돌아 머지 전에는 실제로 돌릴 수 없다.
+  - 한계: 다음 예약 실패가 나야 실제 이슈가 열린다. 성공해도 이슈를 닫지 않는다(사람이 닫는다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
