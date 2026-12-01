@@ -149,12 +149,14 @@ pub fn hint(name: &str, stderr: &str) -> Option<&'static str> {
 }
 
 /// `start` 폴더나 그 위 폴더의 가상 환경(`run::venv_in`)의 Python, 없으면 PATH의 Python. 디버그 대상(debugpy)과
-/// 노트북 커널이 쓴다.
+/// 노트북 커널이 쓴다. `start`는 `${workspaceFolder}/backend`를 바꾼 꼴처럼 구분자가 섞여도 되고, 돌려주는
+/// 경로는 플랫폼 구분자로 다시 적는다.
 pub fn python_for(start: Option<&Path>) -> Option<PathBuf> {
     use ferrite_core::run::{venv_in, venv_python_of};
+    let start: Option<PathBuf> = start.map(|s| s.components().collect());
     start
-        .into_iter()
-        .flat_map(Path::ancestors)
+        .iter()
+        .flat_map(|s| s.ancestors())
         .find_map(|dir| venv_in(dir).map(|env| venv_python_of(&dir.join(env))))
         .or_else(python)
 }
@@ -220,6 +222,10 @@ mod tests {
         std::fs::write(&python, "").unwrap();
         // 작업 폴더(pytest 테스트 디버그의 `cwd`)와 그 아래 폴더의 프로그램(현재 파일 디버그의 `program`).
         let mut arguments = json!({ "module": "pytest", "cwd": dir.join("backend") });
+        complete_arguments("debugpy", &mut arguments);
+        assert_eq!(arguments["python"], json!(python));
+        // 현재 파일 디버그의 `${workspaceFolder}/backend`를 바꾼 꼴(Windows면 `\`와 `/`가 섞인다).
+        let mut arguments = json!({ "cwd": format!("{}/backend", dir.to_string_lossy()) });
         complete_arguments("debugpy", &mut arguments);
         assert_eq!(arguments["python"], json!(python));
         let mut arguments = json!({ "program": dir.join("backend/app/main.py") });

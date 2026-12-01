@@ -2778,6 +2778,15 @@
     - 수동 실행(`workflow_dispatch`)은 지난 실행 번호로 알림을 미리 본다(기본 `dry_run`).
   - 검증: 로컬(Windows git bash, gh)에서 지난 실패 실행(43767925331, 작업 둘 실패)과 취소 실행(46323270780, full 셋 취소)으로 미리 보기를 찍고, 같은 제목 이슈 찾기가 비어 나오는 것을 보았다. `workflow_run`은 main에 있는 파일로만 돌아 머지 전에는 실제로 돌릴 수 없다.
   - 한계: 다음 예약 실패가 나야 실제 이슈가 열린다. 성공해도 이슈를 닫지 않는다(사람이 닫는다).
+  - 머지 뒤 확인: main에서 수동 실행(46610090618, `run_id=43767925331`, `dry_run=true`)이 러너에서 같은 제목·본문을 찍었다.
+- [x] 하위 폴더의 디버그 구성(2026-12-01) — 작음
+  - 까닭: 실행 구성은 하위 폴더 프로젝트(`backend/`·`services/api/`)를 그 폴더에서 돌리지만(위 "하위 폴더의 Python 프로젝트"부터), F5의 자동 디버그 구성(Python 현재 파일·Java main)은 늘 루트를 작업 폴더로 띄웠다. 상대 경로·설정 파일이 달라지고, 디버그 대상 Python도 루트에서 가상 환경을 찾아 `backend/.venv`를 쓰지 못했다.
+  - 고침
+    - `debug_config::detect`: 파일 폴더부터 루트 아래까지 올라가며 표시 파일이 있는 첫 폴더를 작업 폴더로 적는다(`${workspaceFolder}/backend`, 없으면 `${workspaceFolder}`). Python은 `pyproject.toml`·`setup.py`·`requirements.txt`(`run::python_project`), Java는 `pom.xml`·`build.gradle(.kts)`. Go·PHP는 이미 파일 폴더 기준이라 그대로다.
+    - `adapters::python_for`: 시작 폴더를 플랫폼 구분자로 다시 적는다. 바꾼 `${workspaceFolder}/backend`는 Windows에서 `\`와 `/`가 섞여, 찾은 Python 경로도 섞여 나왔다(찾기는 맞았다).
+  - 검증: 단위 시험(`backend/app/main.py`는 `backend`, `services/api/src/…/Main.java`는 `services/api`, 표시 파일 없음·다른 언어의 것뿐·루트 파일은 루트. dap: 섞인 구분자의 작업 폴더로 그 폴더의 가상 환경 Python을 플랫폼 구분자로 고른다). 로컬 PC에는 debugpy가 없다.
+  - 한계: 다중 모듈 Maven에서 Java main은 가장 가까운 모듈 폴더를 작업 폴더로 띄운다(루트가 아니다).
+  - 확인하지 못한 것: 실제 앱 창, 하위 폴더 파일을 실제 debugpy·java-debug로 띄우기.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
