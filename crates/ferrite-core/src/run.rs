@@ -418,7 +418,7 @@ fn python_commands(dir: &Path, python: &str) -> Vec<String> {
 }
 
 /// Python 프로젝트 표시 파일이 있는지.
-fn python_project(dir: &Path) -> bool {
+pub(crate) fn python_project(dir: &Path) -> bool {
     ["pyproject.toml", "setup.py", "requirements.txt"]
         .into_iter()
         .any(|name| dir.join(name).is_file())

@@ -235,13 +235,33 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
         arguments,
         build: None,
     };
+    // 파일이 든 하위 프로젝트(파일 폴더부터 루트 아래까지 올라가며 표시 파일이 있는 첫 폴더, 없으면 루트).
+    // 실행 구성(`run::subdir_configs`)이 그 폴더를 작업 폴더로 돌리므로 디버그도 같은 폴더(상대 경로·설정
+    // 파일·그 폴더의 가상 환경)로 띄운다.
+    let project_dir = |is_project: &dyn Fn(&Path) -> bool| {
+        file.and_then(Path::parent)
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .take_while(|dir| *dir != root && dir.starts_with(root))
+            .find(|dir| is_project(dir))
+            .and_then(|dir| dir.strip_prefix(root).ok())
+            .map_or_else(
+                || "${workspaceFolder}".to_owned(),
+                |relative| {
+                    format!(
+                        "${{workspaceFolder}}/{}",
+                        relative.to_string_lossy().replace('\\', "/")
+                    )
+                },
+            )
+    };
     match extension.as_deref() {
         Some("py") => vec![config(
             "Python: 현재 파일".into(),
             "debugpy",
             json!({
                 "program": "${file}",
-                "cwd": "${workspaceFolder}",
+                "cwd": project_dir(&crate::run::python_project),
                 "console": "internalConsole",
                 "justMyCode": true,
             }),
@@ -275,7 +295,14 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
             config(
                 "Java: 현재 파일(main)".into(),
                 "java-debug",
-                json!({ "cwd": "${workspaceFolder}", "console": "internalConsole" }),
+                json!({
+                    "cwd": project_dir(&|dir| {
+                        ["pom.xml", "build.gradle", "build.gradle.kts"]
+                            .iter()
+                            .any(|name| dir.join(name).is_file())
+                    }),
+                    "console": "internalConsole",
+                }),
             ),
             DebugConfig {
                 request: "attach".into(),
@@ -480,6 +507,43 @@ mod tests {
                 .is_err(),
             "열린 파일 없이 ${{file}}"
         );
+    }
+
+    #[test]
+    fn 하위_폴더_프로젝트의_파일은_그_폴더를_작업_폴더로_띄운다() {
+        let root =
+            std::env::temp_dir().join(format!("ferrite-debug-subdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in [
+            "backend/requirements.txt",
+            "services/api/pom.xml",
+            "tools/x.txt",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let cwd = |file: &str| {
+            let file = root.join(file);
+            let config = &detect(Some(&file), &root)[0];
+            config.resolved_arguments(&root, Some(&file)).unwrap()["cwd"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let under = |dir: &str| format!("{}/{dir}", root.to_string_lossy());
+        // 파일 폴더에서 올라가며 표시 파일이 있는 첫 폴더.
+        assert_eq!(cwd("backend/app/main.py"), under("backend"));
+        assert_eq!(
+            cwd("services/api/src/main/java/com/example/Main.java"),
+            under("services/api")
+        );
+        // 표시 파일이 없거나(tools) 다른 언어의 것뿐이면 루트.
+        let root_text = root.to_string_lossy().into_owned();
+        assert_eq!(cwd("tools/run.py"), root_text);
+        assert_eq!(cwd("services/api/scripts/gen.py"), root_text);
+        assert_eq!(cwd("main.py"), root_text);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
