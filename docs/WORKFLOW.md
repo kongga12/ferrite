@@ -2753,13 +2753,18 @@
   - 고침(`run::subdir_configs`): 두 단계 아래까지 본다. 프로젝트인 폴더(구성이 하나라도 나온 폴더) 아래로는 내려가지 않는다. 이름 끝과 작업 폴더는 루트 기준 경로(`(services/api)`, `cwd = "services/api"`), 루트 가상 환경은 깊이만큼 올라간다(`..\..\.venv\Scripts\python`). 가상 환경 폴더(`files::is_venv`)도 보지 않는다. 폴더 이름 차례로 깊이 먼저 돈다.
   - 검증: 단위 시험(`services/api`의 Maven, `services/worker`의 pytest와 루트 가상 환경, `apps/web`의 npm, 프로젝트 아래 폴더와 세 단계 아래는 안 봄, 루트 기준 작업 폴더). 실제(로컬 Windows): `services/worker/`에서 앱과 같은 `cmd /d /s /c`로 `..\..\.venv\Scripts\python main.py`가 루트 가상 환경으로 그 폴더에서 돈다.
   - 한계: 세 단계 아래(`a/b/c/`)는 `.ferrite/run.toml`로 적는다.
-  - CI 흔들림(코드와 무관): 첫 수동 `ci.yml`(실행 46573889451)의 `full (windows-latest)`에서 Gradle 실제 도구 시험 셋(JUnit 4 Enclosed·Parameterized·셸 글자)이 Maven Central의 429(Too Many Requests)로 `junit:junit:4.13.2`를 받지 못해 "보고서가 없음"으로 깨졌다. Gradle 홈 캐시(setup-gradle, main의 주간 예약 실행만 저장)는 옛 키로 읽혔는데도 받으러 갔고, 받기 재시도 설정(6번, 2초부터)으로도 막지 못했다. 실패한 작업만 다시 돌렸다. 다시 나면 main의 Gradle 홈 캐시에 `junit:junit:4.13.2`가 들었는지부터 본다.
+  - CI 흔들림(코드와 무관): 첫 수동 `ci.yml`(실행 46573889451)의 `full (windows-latest)`에서 Gradle 실제 도구 시험 셋(JUnit 4 Enclosed·Parameterized·셸 글자)이 Maven Central의 429(Too Many Requests)로 `junit:junit:4.13.2`를 받지 못해 "보고서가 없음"으로 깨졌다. Gradle 홈 캐시(setup-gradle, main의 주간 예약 실행만 저장)는 옛 키로 읽혔는데도 받으러 갔고, 받기 재시도 설정(6번, 2초부터)으로도 막지 못했다. 실패한 작업만 다시 돌렸다. 다시 나면 main의 Gradle 홈 캐시에 `junit:junit:4.13.2`가 들었는지부터 본다(뒤에 백로그 "main 캐시를 새로 저장하는 예약 실행"(2026-12-01)에서 까닭을 찾았다).
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 실행 구성 묶어 보기(2026-12-01) — 작음
   - 까닭: 하위 폴더 프로젝트·npm 스크립트로 자동 구성이 늘어, 실행 고르기 창(Ctrl+F5)의 "자동 감지" 아래에 여러 폴더의 구성이 이름 끝 `(backend)`로만 갈린 채 길게 섞였다.
   - 고침(`picker.rs`): `Choice::group`(실행 구성은 작업 폴더, 디버그 구성은 없음). 자동 구성은 폴더가 바뀔 때마다 `backend/` 머리를 달고 그 아래를 들여 쓴다. 머리가 폴더를 보이므로 이름 끝의 ` (backend)`는 빼고 보인다(고른 구성 기억·실행 탭 이름은 전체 이름 그대로). 흐린 설명(명령 줄)이 보이는 이름과 같으면 감춘다. 사용자 구성은 묶지 않는다.
   - 검증: 앱 시험(`실행_구성을_골라_터미널_탭에서…`에 `frontend/package.json`을 더해 `frontend/` 머리와 `npm run dev` 이름이 보이고 `npm run dev (frontend)`는 보이지 않는다). 앱 시험 108개 통과.
   - 확인하지 못한 것: 실제 앱 창의 모양(들여쓰기·머리 글씨). 시험은 접근성 이름만 본다.
+- [x] main 캐시를 새로 저장하는 예약 실행(2026-12-01) — 작음
+  - 까닭: 위 "더 깊은 하위 폴더 프로젝트"의 CI에서 Gradle 시험 셋이 Maven Central의 429로 `junit:junit:4.13.2`를 받지 못해 깨졌다. main의 Gradle 캐시(setup-gradle, main의 실행만 저장)를 보니 의존성 항목이 2026-11-20 것이었다. 전체 시험(`full`)은 예약·수동 실행에서만 돌아 main의 캐시는 매주 예약 실행이 새로 저장하는데, 11-29 예약 실행(46323270780)이 "Canceling since a higher priority waiting request for CI-refs/heads/main exists"로 취소됐다. 그사이 머지의 푸시 실행이 같은 동시 실행 묶음(`CI-refs/heads/main`)이라 앞 실행을 취소한 것이다. 그래서 11-27 이후 더한 JUnit 4 시험은 가지 실행마다 junit 4.13.2를 받아야 했다(Maven `~/.m2` 캐시도 같은 조건으로 main에서만 저장한다).
+  - 고침(`ci.yml`): 동시 실행 묶음에 사건 이름을 붙였다(`${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}`). 푸시 실행은 앞 푸시 실행만, 예약 실행은 앞 예약 실행만 취소한다. 가지(PR·수동)는 ref가 달라 그대로다. 예약이 있는 다른 워크플로(`adapters.yml`·`servers.yml`)는 main 푸시로 돌지 않아 고치지 않았다.
+  - 검증: 이 PR의 CI가 `ci.yml`을 읽어 돈다(로컬에는 YAML 검사 도구가 없다). 머지 뒤 main에서 `ci.yml`을 수동으로 한 번 돌려 main의 Maven·Gradle 캐시를 새로 저장한다.
+  - 한계: 예약 실행끼리는 여전히 앞 것을 취소한다(주 1회라 겹치지 않는다). 캐시에 없는 새 의존성은 여전히 가지 실행이 처음 받는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
