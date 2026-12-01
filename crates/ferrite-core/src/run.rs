@@ -424,37 +424,63 @@ fn python_project(dir: &Path) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
-/// 한 단계 아래 폴더의 Maven·Go·Python·Node 프로젝트(`detect_in`, 화면과 나눈 `backend/` 등). 그 폴더를 작업 폴더로
-/// 돌리고 이름 끝에 폴더를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만 있는 폴더는
-/// 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면 PATH로 돈다.
-/// 숨은 폴더·`node_modules`는 보지 않는다.
+/// 하위 폴더의 Maven·Go·Python·Node 프로젝트(`detect_in`, 화면과 나눈 `backend/`, 묶음 폴더 아래의
+/// `services/api/` 등). 두 단계 아래까지 보되, 프로젝트인 폴더 아래로는 내려가지 않는다. 그 폴더를 작업 폴더로
+/// 돌리고 이름 끝에 루트 기준 경로를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만
+/// 있는 폴더는 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면
+/// PATH로 돈다. 숨은 폴더·`node_modules`·가상 환경은 보지 않는다.
 fn subdir_configs(root: &Path) -> Vec<RunConfig> {
-    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .filter(|(name, _)| !name.starts_with('.') && name != "node_modules")
-        .collect();
-    dirs.sort();
+    const DEPTH: usize = 2;
+    let children = |dir: &Path| {
+        let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .filter(|(name, path)| {
+                !name.starts_with('.') && name != "node_modules" && !crate::files::is_venv(path)
+            })
+            .collect();
+        dirs.sort();
+        dirs
+    };
     let sep = if cfg!(windows) { "\\" } else { "/" };
-    dirs.into_iter()
-        .flat_map(|(name, dir)| {
-            let python = match (venv_in(&dir), venv_in(root)) {
-                (None, Some(_)) => format!("..{sep}{}", venv_python(root)),
-                _ => venv_python(&dir),
-            };
-            detect_in(&dir, &python, Some(root))
-                .into_iter()
-                .map(move |config| RunConfig {
-                    name: format!("{} ({name})", config.name),
-                    cwd: Some(PathBuf::from(&name)),
-                    ..config
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    let mut configs = Vec::new();
+    // (루트 기준 경로 조각, 폴더). 이름 차례로 깊이 먼저 돈다(`api` 다음 `api` 아래, 그다음 `web`).
+    let mut stack: Vec<(Vec<String>, PathBuf)> = children(root)
+        .into_iter()
+        .rev()
+        .map(|(name, dir)| (vec![name], dir))
+        .collect();
+    while let Some((parts, dir)) = stack.pop() {
+        let python = match (venv_in(&dir), venv_in(root)) {
+            (None, Some(_)) => format!(
+                "{}{}",
+                format!("..{sep}").repeat(parts.len()),
+                venv_python(root)
+            ),
+            _ => venv_python(&dir),
+        };
+        let found = detect_in(&dir, &python, Some(root));
+        if found.is_empty() {
+            if parts.len() < DEPTH {
+                for (name, child) in children(&dir).into_iter().rev() {
+                    let mut parts = parts.clone();
+                    parts.push(name);
+                    stack.push((parts, child));
+                }
+            }
+            continue;
+        }
+        let relative = parts.join("/");
+        configs.extend(found.into_iter().map(|config| RunConfig {
+            name: format!("{} ({relative})", config.name),
+            cwd: Some(PathBuf::from(&relative)),
+            ..config
+        }));
+    }
+    configs
 }
 
 /// package.json의 스크립트 이름. 같은 이름의 스크립트 앞뒤에 저절로 도는 것(`prebuild`·`postbuild`)은 뺀다
@@ -893,6 +919,59 @@ mod tests {
         assert!(!configs.iter().any(|c| c.name.contains("(empty)")));
         std::fs::write(dir.join("package.json"), r#"{"workspaces": ["frontend"]}"#).unwrap();
         assert!(!detect(&dir).iter().any(|c| c.name.contains("(frontend)")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 묶음_폴더_아래의_프로젝트도_두_단계까지_본다() {
+        let (exe, sep) = if cfg!(windows) {
+            ("Scripts/python.exe", "\\")
+        } else {
+            ("bin/python", "/")
+        };
+        let root_venv = format!(".venv/{exe}");
+        let dir = project(
+            "subdir-deep",
+            &[
+                (root_venv.as_str(), ""),
+                ("services/api/pom.xml", ""),
+                // 프로젝트(api) 아래로는 내려가지 않는다.
+                ("services/api/tools/requirements.txt", ""),
+                ("services/api/tools/pytest.ini", ""),
+                ("services/worker/requirements.txt", ""),
+                ("services/worker/pytest.ini", ""),
+                ("apps/web/package.json", r#"{"scripts": {"dev": "vite"}}"#),
+                // 세 단계 아래는 보지 않는다.
+                ("a/b/c/go.mod", "module example.com/c\n"),
+            ],
+        );
+        let configs = detect(&dir);
+        let found: Vec<(&str, Option<&Path>)> = configs
+            .iter()
+            .map(|c| (c.name.as_str(), c.cwd.as_deref()))
+            .collect();
+        let pytest = format!(
+            "..{sep}..{sep}.venv{sep}{}{sep}python -m pytest",
+            &exe[..exe.find('/').unwrap()]
+        );
+        let worker = format!("{pytest} (services/worker)");
+        assert_eq!(
+            found,
+            [
+                ("npm run dev (apps/web)", Some(Path::new("apps/web"))),
+                (
+                    "mvn package (services/api)",
+                    Some(Path::new("services/api"))
+                ),
+                ("mvn test (services/api)", Some(Path::new("services/api"))),
+                (worker.as_str(), Some(Path::new("services/worker"))),
+            ]
+        );
+        assert_eq!(
+            configs[0].working_directory(&dir),
+            dir.join("apps/web"),
+            "루트 기준 작업 폴더"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
