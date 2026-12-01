@@ -2765,6 +2765,11 @@
   - 고침(`ci.yml`): 동시 실행 묶음에 사건 이름을 붙였다(`${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}`). 푸시 실행은 앞 푸시 실행만, 예약 실행은 앞 예약 실행만 취소한다. 가지(PR·수동)는 ref가 달라 그대로다. 예약이 있는 다른 워크플로(`adapters.yml`·`servers.yml`)는 main 푸시로 돌지 않아 고치지 않았다.
   - 검증: 이 PR의 CI가 `ci.yml`을 읽어 돈다(로컬에는 YAML 검사 도구가 없다). 머지 뒤 main에서 `ci.yml`을 수동으로 한 번 돌려 main의 Maven·Gradle 캐시를 새로 저장한다.
   - 한계: 예약 실행끼리는 여전히 앞 것을 취소한다(주 1회라 겹치지 않는다). 캐시에 없는 새 의존성은 여전히 가지 실행이 처음 받는다.
+- [x] CI apt 403 대비(2026-12-01) — 작음
+  - 까닭: ubuntu 작업의 "Linux 빌드 의존성 설치"에서 러너에 깔린 Microsoft 저장소(`packages.microsoft.com/ubuntu/26.04/prod`)가 403을 돌려 `apt-get update`가 실패하고 작업이 깨진 적이 있다(2026-11, 실패한 작업만 다시 돌려 통과). 설치하는 꾸러미(GTK·xkbcommon·wayland·xcb 개발 파일, 나눔 글꼴)는 모두 Ubuntu 저장소(`azure.archive.ubuntu.com`)에 있다.
+  - 고침(`ci.yml` 두 곳, `package.yml`, `servers.yml`): `apt-get update` 전에 `sources.list.d`에서 `packages.microsoft.com`을 적은 목록만 지우고, `-o Acquire::Retries=3`으로 받는다. 파일 이름은 러너 이미지마다 달라 내용으로 고른다. 그런 파일이 없으면 `grep`이 1로 끝나 GitHub 셸(`bash -eo pipefail`)이 단계를 멈추므로 `|| true`로 감쌌다.
+  - 검증: 로컬에서 `bash -eo pipefail`로 흉내 냈다(Microsoft 목록이 있으면 그것만 고르고, 없어도 단계가 이어진다. 지우는 대신 출력해 보았다). 이 PR의 CI가 바뀐 단계를 실제 러너에서 돈다.
+  - 한계: Ubuntu 저장소 자체가 막히면 그대로 깨진다(재시도 3번만 한다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
