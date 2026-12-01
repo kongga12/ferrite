@@ -15,7 +15,8 @@ use regex::{Regex, RegexBuilder};
 
 use crate::text_file;
 
-/// `.gitignore`가 없어도 늘 빼는 폴더(버전 관리, 빌드 결과물, 내려받은 패키지).
+/// `.gitignore`가 없어도 늘 빼는 폴더(버전 관리, 빌드 결과물, 내려받은 패키지). Python 가상 환경은 이름과
+/// 상관없이 뺀다(`files::is_venv`).
 const SKIPPED_DIRS: [&str; 5] = [".git", ".svn", ".hg", "node_modules", "target"];
 /// 전체 텍스트 검색에서 이보다 큰 파일은 읽지 않는다(로그·덤프).
 const MAX_SEARCH_FILE: u64 = 20 * 1024 * 1024;
@@ -34,10 +35,11 @@ fn walker(root: &Path, globs: &[String]) -> Result<WalkBuilder, String> {
         .filter_entry(|entry| {
             let dir = entry.file_type().is_some_and(|t| t.is_dir());
             !(dir
-                && entry
+                && (entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|n| SKIPPED_DIRS.contains(&n)))
+                    .is_some_and(|n| SKIPPED_DIRS.contains(&n))
+                    || crate::files::is_venv(entry.path())))
         });
     if !globs.is_empty() {
         let mut overrides = OverrideBuilder::new(root);
@@ -364,6 +366,14 @@ mod tests {
         write(&root, "target/classes/A.class", b"");
         write(&root, ".git/config", b"");
         write(&root, "node_modules/x/index.js", b"");
+        // 이름이 무엇이든 가상 환경(pyvenv.cfg)은 뺀다.
+        write(
+            &root,
+            "env/pyvenv.cfg",
+            b"home = /usr/bin
+",
+        );
+        write(&root, "env/Lib/site-packages/requests/api.py", b"");
         let files = list_files(&root, &AtomicBool::new(false));
         assert_eq!(
             files,
