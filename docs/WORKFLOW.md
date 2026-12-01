@@ -2716,7 +2716,7 @@
     - 실행 구성(`venv_python`)과 `ferrite_dap::adapters::python_for`(디버그 대상·노트북 커널)가 이것을 함께 쓴다. `ferrite-dap`은 `ferrite-core`를 일반 의존성으로 쓴다(ferrite-lsp가 이미 쓰는 크레이트라 더 빌드할 것은 없다).
     - 위 "실행 구성의 가상 환경"의 doc 주석이 `wrapper`의 주석 사이에 끼어 있던 것을 바로잡았다.
   - 검증: 단위 시험(`env/`·`zz-old/`의 `pyvenv.cfg`면 이름 차례로 `env`, `pyvenv.cfg` 없는 폴더는 아님, `venv`가 생기면 그것, 실행 구성 `env\Scripts\python -m pytest`). 실제 어댑터(`adapters`의 `debugpy로_커서와_묶음의_pytest_테스트를_디버그한다`): 가상 환경을 `backend/backend-env`로 만들어 중단점의 `sys.executable`이 그 환경의 것인지 본다. 로컬 PC에는 pytest가 없어 CI(`adapters`, 3개 OS)가 처음 본다. 로컬 Windows의 `python -m venv`가 `pyvenv.cfg`·`Scripts\python.exe`를 만드는 것은 보았다.
-  - 한계: `VIRTUAL_ENV`·`CONDA_PREFIX`는 보지 않는다(활성화한 셸에서 띄우면 PATH 맨 앞이 그 Python이라 이미 그것을 쓴다). conda 환경 폴더는 `pyvenv.cfg`가 없어 알아보지 않는다. 파일 찾기(`files::walk`)는 `.venv`만 건너뛴다.
+  - 한계: `VIRTUAL_ENV`·`CONDA_PREFIX`는 보지 않는다(활성화한 셸에서 띄우면 PATH 맨 앞이 그 Python이라 이미 그것을 쓴다). conda 환경 폴더는 `pyvenv.cfg`가 없어 알아보지 않는다. 파일 찾기(`files::walk`)는 `.venv`만 건너뛴다(뒤에 백로그 "가상 환경 폴더 건너뛰기"(2026-12-01)에서 고쳤다).
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Python 프로젝트(2026-11-30) — 작음
   - 까닭: 실행 구성은 루트의 Python 프로젝트만 알아보아, 웹 화면과 나눈 `backend/`·`api/`의 pytest·`manage.py`는 `.ferrite/run.toml`에 손으로 적어야 했다.
@@ -2725,6 +2725,12 @@
     - 테스트 창의 `config_for`(커서의 테스트 돌리기·디버그의 `test_dir`): 작업 폴더가 그 파일을 품은 테스트 구성 가운데 가장 깊은 것(같은 깊이면 고른 구성)을 먼저 쓴다. 하위 프로젝트가 둘이면 파일이 든 쪽의 구성으로 돈다.
   - 검증: 단위 시험(`backend/`·`api/`의 구성과 작업 폴더, 그 폴더·루트의 가상 환경, 보지 않는 폴더. 앱: 하위 구성 둘에서 파일마다 그 폴더). 실제 도구(`test_tools`의 `pytest_하위_폴더_프로젝트를…`): 자동 구성으로 `backend/`에서 루트 `.venv`의 Python으로 pytest를 돌려 `app`을 가져오고 `sys.executable`이 그 가상 환경인지 본다. 로컬 PC에는 pytest가 없어 CI(`full`, 3개 OS)가 처음 본다. 로컬 Windows에서 `backend/`에서 `cmd /d /s /c`로 `..\.venv\Scripts\python main.py`가 루트 가상 환경으로 도는 것은 보았다.
   - 한계: 한 단계 아래만 본다(`services/api/`는 `.ferrite/run.toml`). Go·Maven 등 다른 언어의 하위 폴더 프로젝트는 그대로다(뒤에 백로그 "하위 폴더의 Go·Maven 프로젝트"(2026-12-01)에서 더했다).
+  - 확인하지 못한 것: 실제 앱 창.
+- [x] 가상 환경 폴더 건너뛰기(2026-12-01) — 작음
+  - 까닭: 위 "가상 환경 이름 넓히기"로 `env/` 등도 가상 환경으로 알아보지만, 프로젝트 파일을 도는 곳은 `.venv`라는 이름만 건너뛰었다. `env/`·`backend/venv/` 안의 내려받은 패키지(수천 파일)를 보고서·SARIF의 파일 찾기와 빠른 열기·전체 검색이 뒤졌고, 같은 경로 끝(`app/calc.py`)이면 프로젝트 파일 대신 패키지 파일로 이을 수도 있었다.
+  - 고침: `files::is_venv`(`pyvenv.cfg`가 있는 폴더). `files::walk`(테스트 보고서·SARIF·디버그 구성·취약점 목록의 파일 찾기)와 프로젝트 검색(`project_search`, 빠른 열기·전체 검색)이 이름과 상관없이 건너뛴다. Python 3.13 이후의 `venv`는 안에 `*`만 적은 `.gitignore`를 두어 검색은 이미 뺐지만, 그 전 버전과 virtualenv는 그렇지 않다.
+  - 검증: 단위 시험(`env/`의 패키지 파일은 경로 끝이 같아도 찾지 않는다, 파일 목록에서 빠진다).
+  - 한계: 파일 감시(`watcher`)는 그대로 가상 환경도 본다. 언어 서버(pyright 등)가 `pip install`로 바뀐 패키지를 알아야 하기 때문이다.
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
