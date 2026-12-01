@@ -2753,6 +2753,7 @@
   - 고침(`run::subdir_configs`): 두 단계 아래까지 본다. 프로젝트인 폴더(구성이 하나라도 나온 폴더) 아래로는 내려가지 않는다. 이름 끝과 작업 폴더는 루트 기준 경로(`(services/api)`, `cwd = "services/api"`), 루트 가상 환경은 깊이만큼 올라간다(`..\..\.venv\Scripts\python`). 가상 환경 폴더(`files::is_venv`)도 보지 않는다. 폴더 이름 차례로 깊이 먼저 돈다.
   - 검증: 단위 시험(`services/api`의 Maven, `services/worker`의 pytest와 루트 가상 환경, `apps/web`의 npm, 프로젝트 아래 폴더와 세 단계 아래는 안 봄, 루트 기준 작업 폴더). 실제(로컬 Windows): `services/worker/`에서 앱과 같은 `cmd /d /s /c`로 `..\..\.venv\Scripts\python main.py`가 루트 가상 환경으로 그 폴더에서 돈다.
   - 한계: 세 단계 아래(`a/b/c/`)는 `.ferrite/run.toml`로 적는다.
+  - CI 흔들림(코드와 무관): 첫 수동 `ci.yml`(실행 46573889451)의 `full (windows-latest)`에서 Gradle 실제 도구 시험 셋(JUnit 4 Enclosed·Parameterized·셸 글자)이 Maven Central의 429(Too Many Requests)로 `junit:junit:4.13.2`를 받지 못해 "보고서가 없음"으로 깨졌다. 실패한 작업만 다시 돌렸다. 다시 나면 Gradle 의존성 캐시(`~/.gradle/caches`)를 CI에서 붙이는 것을 본다.
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
