@@ -244,7 +244,7 @@ fn parse_custom(text: &str) -> Result<CustomFile, String> {
     Ok(file)
 }
 
-/// 프로젝트 루트의 표지 파일을 보고 구성을 만든다. 한 단계 아래 폴더의 Maven·Go·Python 프로젝트도 본다
+/// 프로젝트 루트의 표지 파일을 보고 구성을 만든다. 한 단계 아래 폴더의 Maven·Go·Python·Node 프로젝트도 본다
 /// (`subdir_configs`). 더 깊은 폴더는 사용자 구성의 `cwd`로 적는다.
 pub fn detect(root: &Path) -> Vec<RunConfig> {
     let mut configs = detect_in(root, &venv_python(root), None);
@@ -253,8 +253,8 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
 }
 
 /// `root` 폴더 하나의 구성(`python`은 그 폴더에서 돌릴 Python). `top`이 있으면 `root`는 그 아래 폴더라
-/// Maven·Go·Python만 보고, `top`이 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go 모듈의
-/// 하위 패키지는 루트 구성이 돌린다). Python은 표시 파일이 있어야 한다.
+/// Maven·Go·Python·Node만 보고, `top`이 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go
+/// 모듈의 하위 패키지, npm 작업 공간의 패키지는 루트 구성이 돌린다). Python은 표시 파일이 있어야 한다.
 fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
     let whole = top.is_none();
     let top_has = |name: &str| top.is_some_and(|t| t.join(name).is_file());
@@ -356,6 +356,18 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
     if whole || python_project(root) {
         commands.extend(python_commands(root, python));
     }
+    if has("package.json") && !top_has("package.json") {
+        // 잠금 파일로 패키지 관리자를 고른다(`pnpm run`·`yarn run`도 같은 꼴이다).
+        let manager = [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn")]
+            .into_iter()
+            .find(|(lock, _)| has(lock))
+            .map_or("npm", |(_, manager)| manager);
+        commands.extend(
+            npm_scripts(&read("package.json"))
+                .into_iter()
+                .map(|s| format!("{manager} run {s}")),
+        );
+    }
     if whole && has("composer.json") {
         commands.push("composer install".into());
         commands.extend(
@@ -412,7 +424,7 @@ fn python_project(dir: &Path) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
-/// 한 단계 아래 폴더의 Maven·Go·Python 프로젝트(`detect_in`, 화면과 나눈 `backend/` 등). 그 폴더를 작업 폴더로
+/// 한 단계 아래 폴더의 Maven·Go·Python·Node 프로젝트(`detect_in`, 화면과 나눈 `backend/` 등). 그 폴더를 작업 폴더로
 /// 돌리고 이름 끝에 폴더를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만 있는 폴더는
 /// 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면 PATH로 돈다.
 /// 숨은 폴더·`node_modules`는 보지 않는다.
@@ -443,6 +455,24 @@ fn subdir_configs(root: &Path) -> Vec<RunConfig> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// package.json의 스크립트 이름. 같은 이름의 스크립트 앞뒤에 저절로 도는 것(`prebuild`·`postbuild`)은 뺀다
+/// (`prepare` 같은 설치 단계는 짝이 없어 남는다).
+fn npm_scripts(json: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(scripts) = value.get("scripts").and_then(|s| s.as_object()) else {
+        return Vec::new();
+    };
+    let hook = |name: &str| {
+        ["pre", "post"].into_iter().any(|p| {
+            name.strip_prefix(p)
+                .is_some_and(|base| scripts.contains_key(base))
+        })
+    };
+    scripts.keys().filter(|k| !hook(k)).cloned().collect()
 }
 
 /// composer.json의 스크립트 이름. 다른 단계 앞뒤에 저절로 도는 것(`pre-`·`post-`)은 뺀다.
@@ -819,6 +849,50 @@ mod tests {
             names(&configs)
         );
         assert!(names(&configs).contains(&"mvn test"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn package_json의_스크립트를_잠금_파일의_관리자로_돌린다() {
+        let scripts = r#"{"scripts": {"dev": "vite", "build": "vite build", "prebuild": "rm -rf dist", "postbuild": "x", "prepare": "husky", "test": "vitest"}}"#;
+        let dir = project("npm", &[("package.json", scripts)]);
+        // 짝이 있는 앞뒤 단계(prebuild·postbuild)는 빼고, 설치 단계(prepare)는 남긴다.
+        assert_eq!(
+            names(&detect(&dir)),
+            [
+                "npm run build",
+                "npm run dev",
+                "npm run prepare",
+                "npm run test"
+            ]
+        );
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(names(&detect(&dir)).contains(&"pnpm run dev"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // 화면을 나눈 하위 폴더(yarn), 스크립트 없는 package.json, 루트가 Node면 하위 폴더는 보지 않는다.
+        let dir = project(
+            "npm-subdir",
+            &[
+                ("pom.xml", ""),
+                (
+                    "frontend/package.json",
+                    r#"{"scripts": {"serve": "vue-cli-service serve"}}"#,
+                ),
+                ("frontend/yarn.lock", ""),
+                ("empty/package.json", "{}"),
+            ],
+        );
+        let configs = detect(&dir);
+        let serve = configs
+            .iter()
+            .find(|c| c.name == "yarn run serve (frontend)")
+            .expect("frontend 구성");
+        assert_eq!(serve.command, "yarn run serve");
+        assert_eq!(serve.cwd.as_deref(), Some(Path::new("frontend")));
+        assert!(!configs.iter().any(|c| c.name.contains("(empty)")));
+        std::fs::write(dir.join("package.json"), r#"{"workspaces": ["frontend"]}"#).unwrap();
+        assert!(!detect(&dir).iter().any(|c| c.name.contains("(frontend)")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
