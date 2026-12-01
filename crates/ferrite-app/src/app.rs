@@ -6219,10 +6219,54 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!(
-            "{what} 시간 초과. 상태: {}\n출력:\n{}",
+            "{what} 시간 초과. 상태: {}\n출력:\n{}\n{}",
             harness.state().status,
-            harness.state().debugger.console()
+            harness.state().debugger.console(),
+            slow_python_report("어댑터", &harness.state().debugger.adapter_stderr())
         );
+    }
+
+    /// Python을 띄우는 시험이 시간 초과일 때 붙일 진단: 띄운 프로세스의 표준 오류 끝과, 지금 Python을 새로
+    /// 띄우는 데 드는 시간(러너가 바빠 Python이 늦게 뜨는지 가린다). 두 Python 시험이 CI ubuntu에서 함께
+    /// 시간 초과한 적이 있으나 까닭이 남지 않았다(WORKFLOW.md "바쁜 기계에서 줄 비교…"의 함께 본 것).
+    fn slow_python_report(process: &str, stderr: &[String]) -> String {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let started = std::time::Instant::now();
+        let ran = std::process::Command::new(python)
+            .args(["-c", "import json"])
+            .output();
+        let startup = match ran {
+            Ok(o) if o.status.success() => format!("{}ms", started.elapsed().as_millis()),
+            Ok(o) => format!("실패({})", o.status),
+            Err(e) => format!("띄우지 못함({e})"),
+        };
+        let stderr = if stderr.is_empty() {
+            "(없음)".to_owned()
+        } else {
+            stderr.join("\n")
+        };
+        format!("지금 {python} 띄우기: {startup}\n{process} 표준 오류 끝:\n{stderr}")
+    }
+
+    #[test]
+    fn python_시간_초과_진단은_띄우기_시간과_표준_오류를_적는다() {
+        let report = slow_python_report("커널", &["첫 줄".into(), "끝 줄".into()]);
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let first = report.lines().next().unwrap();
+        assert!(
+            first.starts_with(&format!("지금 {python} 띄우기: ")),
+            "{report}"
+        );
+        // Python이 있으면 걸린 시간, 없으면 띄우지 못한 까닭이다.
+        assert!(
+            first.ends_with("ms") || first.contains("띄우지 못함"),
+            "{report}"
+        );
+        assert!(
+            report.ends_with("커널 표준 오류 끝:\n첫 줄\n끝 줄"),
+            "{report}"
+        );
+        assert!(slow_python_report("어댑터", &[]).ends_with("어댑터 표준 오류 끝:\n(없음)"));
     }
 
     #[test]
@@ -6751,10 +6795,20 @@ mod tests {
     ) {
         let started = std::time::Instant::now();
         while !done(harness) {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(120),
-                "{what} 시간 초과"
-            );
+            if started.elapsed() >= std::time::Duration::from_secs(120) {
+                let stderr: Vec<String> = harness
+                    .state()
+                    .docs
+                    .iter()
+                    .filter_map(|d| d.notebook.as_ref())
+                    .flat_map(|n| n.kernel_stderr())
+                    .collect();
+                panic!(
+                    "{what} 시간 초과. 상태: {}\n{}",
+                    harness.state().status,
+                    slow_python_report("커널", &stderr)
+                );
+            }
             harness.run_ok();
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
@@ -7104,16 +7158,9 @@ mod tests {
         let parsed = |harness: &Harness<'_, FerriteApp>| {
             ferrite_notebook::Notebook::parse(&harness.state().docs[index].buffer.text()).unwrap()
         };
-        let started = std::time::Instant::now();
-        while harness.query_by_label("코드 [2]").is_none() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(120),
-                "실행이 끝나지 않았습니다"
-            );
-            harness.run_ok();
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        harness.run_ok();
+        wait_until(&mut harness, "모두 실행", |h| {
+            h.query_by_label("코드 [2]").is_some()
+        });
         harness.get_by_label("코드 [1]");
         harness.get_by_label("코드 [ ]");
         harness.get_by_label("커널: Python 3 (ipykernel)");
