@@ -90,6 +90,8 @@ pub struct Kernel {
     child: Option<Child>,
     events: Receiver<Event>,
     next_id: u64,
+    /// 사이드카·커널 표준 오류의 마지막 줄들.
+    log: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Kernel {
@@ -128,6 +130,7 @@ impl Kernel {
         };
         let log = Arc::new(Mutex::new(VecDeque::new()));
         let tail = log.clone();
+        let kept = log.clone();
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
@@ -177,9 +180,20 @@ impl Kernel {
             child: Some(child),
             events,
             next_id: 0,
+            log: kept,
         };
         started.send(json!({ "method": "start", "params": { "kernel": kernel, "cwd": cwd } }));
         Ok(started)
+    }
+
+    /// 사이드카·커널 표준 오류의 마지막 줄들(커널이 늦거나 멈춘 까닭을 볼 때).
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// 코드를 실행 줄에 세운다. 출력과 끝은 돌려준 id로 온다.

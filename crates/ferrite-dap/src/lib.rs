@@ -734,6 +734,11 @@ impl DebugSession {
         }
     }
 
+    /// 어댑터 표준 오류의 마지막 줄들(어댑터가 늦거나 멈춘 까닭을 볼 때).
+    pub fn stderr_tail(&self) -> Vec<String> {
+        lock(&self.stderr_tail).iter().cloned().collect()
+    }
+
     fn poll_own(&mut self, events: &mut Vec<DebugEvent>) {
         while let Ok(incoming) = self.incoming.try_recv() {
             match incoming {

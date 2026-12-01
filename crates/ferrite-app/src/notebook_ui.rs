@@ -102,6 +102,15 @@ impl NotebookView {
         self.parsed = Some((buffer.version(), parsed));
     }
 
+    /// 커널 표준 오류의 마지막 줄들(시험이 시간 초과일 때 까닭을 보인다).
+    #[cfg(test)]
+    pub fn kernel_stderr(&self) -> Vec<String> {
+        self.kernel
+            .as_ref()
+            .map(Kernel::stderr_tail)
+            .unwrap_or_default()
+    }
+
     /// 노트북을 그린다. JSON 보기면 아무것도 그리지 않고 false(에디터가 그린다).
     pub fn ui(&mut self, ui: &mut egui::Ui, buffer: &mut Buffer, path: &Path) -> bool {
         if self.show_json {

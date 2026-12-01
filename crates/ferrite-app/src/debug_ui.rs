@@ -1910,6 +1910,15 @@ impl Debugger {
     pub fn console(&self) -> &str {
         &self.console
     }
+
+    /// 어댑터 표준 오류의 마지막 줄들(시험이 시간 초과일 때 까닭을 보인다).
+    #[cfg(test)]
+    pub fn adapter_stderr(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .map(DebugSession::stderr_tail)
+            .unwrap_or_default()
+    }
 }
 
 /// 빌드 명령을 플랫폼 셸로 돌려 출력을 모은다. 실패(0이 아닌 종료 코드)면 Err.
