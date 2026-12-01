@@ -2732,6 +2732,15 @@
   - 검증: 단위 시험(`env/`의 패키지 파일은 경로 끝이 같아도 찾지 않는다, 파일 목록에서 빠진다).
   - 한계: 파일 감시(`watcher`)는 그대로 가상 환경도 본다. 언어 서버(pyright 등)가 `pip install`로 바뀐 패키지를 알아야 하기 때문이다.
   - 확인하지 못한 것: 실제 앱 창.
+- [x] npm 스크립트 실행 구성(2026-12-01) — 작음
+  - 까닭: 실행 구성은 `composer.json`의 스크립트는 만들었지만 `package.json`의 스크립트(`dev`·`build`·`test` 등)는 루트에서도 만들지 않았다. 화면을 따로 둔 egov 프로젝트(`frontend/`)는 터미널에서 손으로 돌려야 했다.
+  - 고침(`run.rs`)
+    - `npm_scripts`: `package.json`의 `scripts` 이름. 짝이 있는 앞뒤 단계(`prebuild`·`postbuild`, `npm run build`가 알아서 돌린다)는 빼고 짝 없는 설치 단계(`prepare`)는 남긴다.
+    - 잠금 파일로 관리자를 고른다(`pnpm-lock.yaml` → `pnpm run`, `yarn.lock` → `yarn run`, 없으면 `npm run`).
+    - 위 "하위 폴더의 Go·Maven 프로젝트"처럼 한 단계 아래 폴더(`frontend/`)도 본다. 루트에 `package.json`이 있으면 하위 폴더는 보지 않는다(npm 작업 공간의 패키지는 루트에서 돌린다).
+  - 검증: 단위 시험(앞뒤 단계 빼기, pnpm 잠금 파일, `frontend/`의 yarn, 스크립트 없는 `package.json`, 루트가 Node인 하위 폴더). 실제(로컬 Windows, npm 11): `frontend/`에서 앱과 같은 `cmd /d /s /c`로 `npm run hello`가 그 폴더에서 돌고 `prehello`를 먼저 돌린다.
+  - 한계: bun·deno는 알아보지 않는다. 스크립트가 많으면 구성 목록도 길어진다.
+  - 확인하지 못한 것: 실제 앱 창, Linux·macOS 셸.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
