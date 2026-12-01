@@ -11,9 +11,12 @@ on:
   schedule:
     - cron: '0 18 * * 0' # 매주 월요일 03:00 KST
 
-# 같은 브랜치에 새 커밋이 오면 이전 실행은 취소한다(쓸모없어진 실행에 분을 쓰지 않게).
+# 같은 브랜치에 새 커밋이 오면 이전 실행은 취소한다(쓸모없어진 실행에 분을 쓰지 않게). 사건마다 묶음을 나눠
+# main의 예약 실행(전체 시험, main의 Maven·Gradle 캐시를 새로 저장하는 실행)은 그사이 머지의 푸시 실행이 취소하지
+# 않는다. 2026-11-29 예약 실행이 머지 푸시에 취소돼 main의 Gradle 캐시가 11-20 것으로 남았고, 그 뒤에 더한
+# JUnit 4 시험이 가지 실행마다 junit 4.13.2를 받다가 Maven Central의 429에 깨졌다(2026-12-01 #176).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 # 로컬에서 재현되지 않는 OS별 실패를 로그만으로 찾을 수 있게 패닉 위치를 남긴다.
