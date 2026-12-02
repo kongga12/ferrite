@@ -309,14 +309,18 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
         commands.extend(["package", "test"].map(|goal| format!("{mvn} {goal}")));
     }
     const GRADLE_BUILDS: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+    const GRADLE_SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+    let gradle_files = || GRADLE_BUILDS.into_iter().chain(GRADLE_SETTINGS);
     // 하위 프로젝트로 나눈 빌드(`gradle init`의 꼴)는 루트에 설정 파일만 두고 빌드 파일은 `app/` 등에
-    // 둔다. 루트에서 돌린 작업은 그 작업이 있는 하위 프로젝트에서 다 돈다.
-    if whole
-        && GRADLE_BUILDS
-            .into_iter()
-            .chain(["settings.gradle", "settings.gradle.kts"])
-            .any(&has)
-    {
+    // 둔다. 루트에서 돌린 작업은 그 작업이 있는 하위 프로젝트에서 다 돈다. 하위 폴더는 설정 파일이 있는
+    // 따로 선 빌드(화면과 나눈 `backend/`)만 본다. 빌드 파일만 있는 폴더는 대개 어느 빌드의 하위 프로젝트이고,
+    // 루트가 Gradle 빌드면 하위 폴더는 그 빌드가 묶는다(하위 프로젝트·포함 빌드).
+    let gradle_build = if whole {
+        gradle_files().any(&has)
+    } else {
+        GRADLE_SETTINGS.into_iter().any(&has) && !gradle_files().any(top_has)
+    };
+    if gradle_build {
         let gradle = wrapper(root, "gradlew", "gradle");
         // 루트와 한 단계 아래 폴더의 빌드 파일.
         let subdirs = std::fs::read_dir(root)
@@ -1027,6 +1031,45 @@ mod tests {
         let configs = detect(&dir);
         assert_eq!(names(&configs), ["deno task serve (api)"]);
         assert_eq!(configs[0].cwd.as_deref(), Some(Path::new("api")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 하위_폴더의_gradle_빌드는_설정_파일이_있을_때만_그_폴더에서_돌린다() {
+        let dir = project(
+            "subdir-gradle",
+            &[
+                ("package.json", "{}"),
+                // 따로 선 빌드: 설정 파일과 하위 프로젝트(app)의 Boot 플러그인.
+                ("backend/settings.gradle", "include 'app'"),
+                (
+                    "backend/app/build.gradle",
+                    "plugins { id 'org.springframework.boot' }",
+                ),
+                // 설정 파일 없이 빌드 파일만 있는 폴더는 보지 않는다.
+                ("lib/build.gradle", ""),
+            ],
+        );
+        let configs = detect(&dir);
+        let at = |cwd: &str| -> Vec<&str> {
+            configs
+                .iter()
+                .filter(|c| c.cwd.as_deref() == Some(Path::new(cwd)))
+                .map(|c| c.name.as_str())
+                .collect()
+        };
+        assert_eq!(
+            at("backend"),
+            [
+                "gradle bootRun (backend)",
+                "gradle build (backend)",
+                "gradle test (backend)"
+            ]
+        );
+        assert!(at("lib").is_empty());
+        // 루트가 Gradle 빌드면 하위 폴더의 설정 파일(포함 빌드 등)은 루트 구성이 돌린다.
+        std::fs::write(dir.join("settings.gradle"), "includeBuild 'backend'").unwrap();
+        assert!(detect(&dir).iter().all(|c| c.cwd.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
