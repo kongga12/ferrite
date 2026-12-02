@@ -29,6 +29,7 @@ mod notebook_ui;
 mod on_save;
 mod picker;
 mod plugin_ui;
+mod project_pick;
 mod quick_open;
 mod sarif_ui;
 mod schema_ui;

@@ -2989,12 +2989,12 @@ impl FerriteApp {
                     if ui.button("egov CRUD 코드 생성…").clicked() {
                         ui.close();
                         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
-                        self.codegen.show(root.as_deref());
+                        self.codegen.show(root.as_deref(), self.active.map(|i| self.docs[i].path.as_path()));
                     }
                     if ui.button("egov 설정 파일 생성…").clicked() {
                         ui.close();
                         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
-                        self.config_gen.show(root.as_deref());
+                        self.config_gen.show(root.as_deref(), self.active.map(|i| self.docs[i].path.as_path()));
                     }
                     if ui.button("새 egov 프로젝트…").clicked() {
                         ui.close();
@@ -3004,7 +3004,7 @@ impl FerriteApp {
                     if ui.button("공통컴포넌트 추가…").clicked() {
                         ui.close();
                         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
-                        self.commngt.show(root.as_deref());
+                        self.commngt.show(root.as_deref(), self.active.map(|i| self.docs[i].path.as_path()));
                     }
                     ui.separator();
                     if ui.button("DB 연결…").clicked() {
@@ -5497,6 +5497,93 @@ mod tests {
         harness.run();
         harness.get_by_label_contains("이미 있는 파일:");
         harness.get_by_label("이미 있는 파일 덮어쓰기");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 하위_폴더_프로젝트의_코드는_그_폴더에_만들고_여럿이면_고른다() {
+        use egui::accesskit::Role;
+
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-codegen-sub-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let file = dir.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write("package.json", "{}");
+        for (name, package) in [("admin", "kr.admin"), ("user", "kr.user")] {
+            write(&format!("{name}/pom.xml"), "<project/>");
+            write(
+                &format!(
+                    "{name}/src/main/java/{}/sample/service/S.java",
+                    package.replace('.', "/")
+                ),
+                &format!("package {package}.sample.service;\n"),
+            );
+            write(
+                &format!("{name}/src/main/resources/sqlmap/Sample_SQL.xml"),
+                "<mapper namespace=\"x\"></mapper>",
+            );
+            write(
+                &format!("{name}/src/main/webapp/WEB-INF/dispatcher-servlet.xml"),
+                "<beans><bean class=\"org.springframework.web.servlet.view.UrlBasedViewResolver\" p:prefix=\"/WEB-INF/jsp/\" p:suffix=\".jsp\"/></beans>",
+            );
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 1300.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        // 열린 파일이 든 프로젝트를 고른다.
+        harness
+            .state_mut()
+            .open_file(dir.join("user/src/main/java/kr/user/sample/service/S.java"));
+        harness.run_ok();
+        harness.get_by_label("도구").click();
+        harness.run();
+        harness.get_by_label("egov CRUD 코드 생성…").click();
+        harness.run();
+        let ddl = harness
+            .get_all_by_role(Role::MultilineTextInput)
+            .find(|node| {
+                node.accesskit_node()
+                    .label()
+                    .unwrap_or_default()
+                    .contains("표 정의")
+            })
+            .unwrap();
+        ddl.focus();
+        ddl.type_text("CREATE TABLE TB_NOTICE (NOTICE_ID VARCHAR2(20) PRIMARY KEY)");
+        harness.run();
+        harness.get_by_label("DDL 읽기").click();
+        harness.run();
+        harness.get_by_label("생성").click();
+        harness.run();
+        // Java·매퍼·JSP가 모두 그 프로젝트에 생기고, 연 폴더에는 아무것도 생기지 않는다.
+        let made = |project: &str| {
+            [
+                format!("{project}/src/main/java/kr/{project}/notice/service/NoticeVO.java"),
+                format!("{project}/src/main/resources/sqlmap/Notice_SQL.xml"),
+                format!("{project}/src/main/webapp/WEB-INF/jsp/notice/noticeList.jsp"),
+            ]
+            .map(|path| dir.join(path).is_file())
+        };
+        assert_eq!(made("user"), [true; 3]);
+        assert_eq!(made("admin"), [false; 3]);
+        assert!(!dir.join("src").exists());
+
+        // 다른 프로젝트를 고르면 그 프로젝트의 패키지·폴더로 바뀐다.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "프로젝트")
+            .click();
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "admin").click();
+        harness.run();
+        harness.get_by_label("생성").click();
+        harness.run();
+        assert_eq!(made("admin"), [true; 3]);
+        assert!(!dir.join("src").exists());
         drop(harness);
         remove_project(&dir);
     }

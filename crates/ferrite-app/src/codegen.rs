@@ -8,6 +8,8 @@ use ferrite_codegen::crud::{self, Db, Field, JUnit, Layout, Part, Rte, Spec};
 use ferrite_codegen::{ddl, project};
 use ferrite_core::text_file::{Encoding, LineEnding};
 
+use crate::project_pick::ProjectPick;
+
 /// 화면에서 고르는 Java 타입.
 const JAVA_TYPES: [&str; 12] = [
     "java.lang.String",
@@ -26,7 +28,8 @@ const JAVA_TYPES: [&str; 12] = [
 
 pub struct CodegenWindow {
     open: bool,
-    root: Option<PathBuf>,
+    /// 파일을 만들 프로젝트.
+    project: ProjectPick,
     ddl: String,
     table: String,
     table_comment: String,
@@ -56,7 +59,7 @@ impl Default for CodegenWindow {
     fn default() -> Self {
         Self {
             open: false,
-            root: None,
+            project: ProjectPick::default(),
             ddl: String::new(),
             table: String::new(),
             table_comment: String::new(),
@@ -82,24 +85,29 @@ impl Default for CodegenWindow {
 }
 
 impl CodegenWindow {
-    /// 창을 연다. 프로젝트가 바뀌었으면 기본값을 다시 찾는다.
-    pub fn show(&mut self, root: Option<&Path>) {
+    /// 창을 연다. 프로젝트(연 폴더나 그 아래, `file`이 든 것)가 바뀌었으면 기본값을 다시 찾는다.
+    pub fn show(&mut self, workspace: Option<&Path>, file: Option<&Path>) {
         self.open = true;
-        let root = root.map(Path::to_path_buf);
-        if root != self.root {
-            self.root = root;
-            if let Some(root) = &self.root {
-                let found = project::defaults(root);
-                self.rte = found.rte;
-                self.db = found.db;
-                self.junit = found.junit;
-                self.encoding = found.encoding;
-                self.line_ending = found.line_ending;
-                self.layout = found.layout;
-                self.base_package = found.base_package;
-                self.notes = found.notes;
-                self.update_package();
-            }
+        if self.project.show(workspace, file) {
+            self.load_defaults();
+        }
+    }
+
+    fn load_defaults(&mut self) {
+        // 다른 프로젝트의 파일까지 덮어쓰게 허락한 것은 아니다.
+        self.overwrite = false;
+        self.message = None;
+        if let Some(root) = self.project.path() {
+            let found = project::defaults(root);
+            self.rte = found.rte;
+            self.db = found.db;
+            self.junit = found.junit;
+            self.encoding = found.encoding;
+            self.line_ending = found.line_ending;
+            self.layout = found.layout;
+            self.base_package = found.base_package;
+            self.notes = found.notes;
+            self.update_package();
         }
     }
 
@@ -155,16 +163,16 @@ impl CodegenWindow {
 
     /// 파일을 만든다. 성공하면 쓴 파일들.
     fn generate(&mut self) -> Option<Vec<PathBuf>> {
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.project.path().map(Path::to_path_buf) else {
             self.message = Some((true, "먼저 프로젝트 폴더를 여세요".into()));
             return None;
         };
-        let overrides = root.join(".ferrite/templates/code");
+        let overrides = self.project.templates("code");
         let result = crud::generate(
             &self.spec(),
             &self.layout,
             &self.selected_parts(),
-            overrides.is_dir().then_some(overrides.as_path()),
+            overrides.as_deref(),
         )
         .and_then(|files| {
             project::write(
@@ -224,6 +232,9 @@ impl CodegenWindow {
     }
 
     fn form_ui(&mut self, ui: &mut egui::Ui) {
+        if self.project.ui(ui) {
+            self.load_defaults();
+        }
         let intro = ui.label(
             "표 정의(CREATE TABLE)를 붙여 넣고 [DDL 읽기]를 누르세요. 필드를 직접 추가해도 됩니다.",
         );
@@ -406,7 +417,7 @@ impl CodegenWindow {
         let mut existing = 0;
         for part in self.selected_parts() {
             let path = part.path(&spec, &self.layout);
-            let exists = self.root.as_ref().is_some_and(|r| r.join(&path).exists());
+            let exists = self.project.path().is_some_and(|r| r.join(&path).exists());
             if exists {
                 existing += 1;
                 ui.colored_label(

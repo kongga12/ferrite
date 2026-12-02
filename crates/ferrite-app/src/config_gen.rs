@@ -11,9 +11,12 @@ use ferrite_codegen::crud::{Db, Rte};
 use ferrite_codegen::project;
 use ferrite_core::text_file::{Encoding, LineEnding};
 
+use crate::project_pick::ProjectPick;
+
 pub struct ConfigWindow {
     open: bool,
-    root: Option<PathBuf>,
+    /// 파일을 만들 프로젝트.
+    project: ProjectPick,
     rte: Rte,
     db: Db,
     base_package: String,
@@ -36,7 +39,7 @@ impl Default for ConfigWindow {
         let placeholders = Placeholders::default();
         Self {
             open: false,
-            root: None,
+            project: ProjectPick::default(),
             rte: Rte::V4,
             db: Db::Oracle,
             request: Request::new(&KINDS[0], Rte::V4, Db::Oracle, &base_package, &placeholders),
@@ -53,24 +56,27 @@ impl Default for ConfigWindow {
 }
 
 impl ConfigWindow {
-    /// 창을 연다. 프로젝트가 바뀌었으면 기본값을 다시 찾는다.
-    pub fn show(&mut self, root: Option<&Path>) {
+    /// 창을 연다. 프로젝트(연 폴더나 그 아래, `file`이 든 것)가 바뀌었으면 기본값을 다시 찾는다.
+    pub fn show(&mut self, workspace: Option<&Path>, file: Option<&Path>) {
         self.open = true;
-        let root = root.map(Path::to_path_buf);
-        if root != self.root {
-            self.root = root;
-            if let Some(root) = &self.root {
-                let found = project::defaults(root);
-                self.rte = found.rte;
-                self.db = found.db;
-                self.base_package = found.base_package;
-                self.placeholders = found.placeholders;
-                self.layout = found.config_layout;
-                self.java_encoding = found.encoding;
-                self.line_ending = found.line_ending;
-            }
-            self.reset();
+        if self.project.show(workspace, file) {
+            self.load_defaults();
         }
+    }
+
+    fn load_defaults(&mut self) {
+        self.message = None;
+        if let Some(root) = self.project.path() {
+            let found = project::defaults(root);
+            self.rte = found.rte;
+            self.db = found.db;
+            self.base_package = found.base_package;
+            self.placeholders = found.placeholders;
+            self.layout = found.config_layout;
+            self.java_encoding = found.encoding;
+            self.line_ending = found.line_ending;
+        }
+        self.reset();
     }
 
     /// 고른 종류의 기본값으로 다시 채운다.
@@ -86,24 +92,20 @@ impl ConfigWindow {
     }
 
     fn generate(&mut self) -> Option<PathBuf> {
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.project.path().map(Path::to_path_buf) else {
             self.message = Some((true, "먼저 프로젝트 폴더를 여세요".into()));
             return None;
         };
-        let overrides = root.join(".ferrite/templates/config");
+        let overrides = self.project.templates("config");
         let encoding = match self.request.format {
             Format::JavaConfig => self.java_encoding,
             // XML·YAML·properties는 UTF-8로 쓴다(XML 선언이 UTF-8이다).
             _ => Encoding::Utf8,
         };
-        let result = config::generate(
-            &self.request,
-            &self.layout,
-            overrides.is_dir().then_some(overrides.as_path()),
-        )
-        .and_then(|file| {
-            project::write(&root, &[file], encoding, self.line_ending, self.overwrite)
-        });
+        let result =
+            config::generate(&self.request, &self.layout, overrides.as_deref()).and_then(|file| {
+                project::write(&root, &[file], encoding, self.line_ending, self.overwrite)
+            });
         match result {
             Ok(mut written) => {
                 let path = written.pop()?;
@@ -154,6 +156,9 @@ impl ConfigWindow {
     }
 
     fn form_ui(&mut self, ui: &mut egui::Ui) {
+        if self.project.ui(ui) {
+            self.load_defaults();
+        }
         egui::Grid::new("config_kind")
             .num_columns(2)
             .spacing([12.0, 6.0])
@@ -273,7 +278,7 @@ impl ConfigWindow {
             });
         ui.separator();
         let path = self.request.path(&self.layout);
-        let exists = self.root.as_ref().is_some_and(|r| r.join(&path).exists());
+        let exists = self.project.path().is_some_and(|r| r.join(&path).exists());
         if exists {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
