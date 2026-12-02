@@ -2869,13 +2869,25 @@ fn js_debug로_웹_루트_밖의_ts도_자동_구성으로_webpack과_상대_경
         runtime_args.extend(["--no-sandbox", "--disable-dev-shm-usage"]);
     }
     // webpack(이름이 있는 꼴과 없는 꼴)은 webpack을 돌린 폴더 기준, tsc·Vite는 번들 파일에서 본 상대 경로다. 마지막은
-    // webpack을 하위 폴더(frontend, 설정 파일이 거기 있다)에서 돌린 프로젝트다.
+    // webpack을 하위 폴더(frontend, 설정 파일이 거기 있다)에서 돌린 프로젝트다. 끝의 둘은 제 webapp을 둔 하위
+    // 프로젝트(backend)의 원본으로, 루트에도 webapp이 있지만 webRoot와 webpack 폴더를 backend에서 고른다.
     let frontend = project.join("frontend/src/app.ts");
+    let backend = project.join("backend/src/main/ts/app.ts");
+    std::fs::create_dir_all(project.join("backend/src/main/webapp")).unwrap();
+    std::fs::create_dir_all(backend.parent().unwrap()).unwrap();
+    std::fs::write(&backend, TS_SOURCE).unwrap();
+    std::fs::write(
+        project.join("backend/webpack.config.js"),
+        "module.exports = {};\n",
+    )
+    .unwrap();
     for (sources, source) in [
         ("webpack://board/./src/main/ts/app.ts", &source),
         ("webpack:///./src/main/ts/app.ts", &source),
         ("../../ts/app.ts", &source),
         ("webpack://board/./src/app.ts", &frontend),
+        ("../../ts/app.ts", &backend),
+        ("webpack://board/./src/main/ts/app.ts", &backend),
     ] {
         if *source == frontend {
             std::fs::create_dir_all(frontend.parent().unwrap()).unwrap();

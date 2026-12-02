@@ -15,6 +15,34 @@ pub fn web_dir(root: &Path) -> Option<&'static str> {
     WEB_DIRS.iter().copied().find(|dir| root.join(dir).is_dir())
 }
 
+/// `file`의 화면이 속한 웹 프로젝트 폴더: 파일에서 루트 쪽으로 올라가며 화면 폴더를 둔 첫 하위 폴더
+/// (`backend/src/main/webapp`이면 `backend`), 없으면 `root`. `web`은 화면 폴더 안이나 묶음 폴더에도 흔한
+/// 이름이라(`webapp/js/web/`), 루트에 화면 폴더가 없고 파일이 그 안에 있을 때만 본다(`apps/web/`이면 `apps`).
+pub fn web_project<'a>(root: &'a Path, file: &'a Path) -> &'a Path {
+    let below = || {
+        file.ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != root && dir.starts_with(root))
+    };
+    below()
+        .find(|dir| {
+            WEB_DIRS
+                .iter()
+                .any(|web| *web != "web" && dir.join(web).is_dir())
+        })
+        .or_else(|| {
+            web_dir(root)
+                .is_none()
+                .then(|| {
+                    below()
+                        .filter(|dir| file.starts_with(dir.join("web")))
+                        .last()
+                })
+                .flatten()
+        })
+        .unwrap_or(root)
+}
+
 /// jsconfig.json을 만들자고 할 화면 폴더: `file`이 화면 폴더 안의 스크립트이고, 그 파일의 폴더부터
 /// 루트까지 jsconfig.json·tsconfig.json이 없을 때.
 pub fn jsconfig_target(root: &Path, file: &Path) -> Option<&'static str> {
@@ -72,6 +100,44 @@ fn has_jquery(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 파일이_든_하위_웹_프로젝트를_고른다() {
+        let root = std::env::temp_dir().join(format!("ferrite-web-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "backend/src/main/webapp/js/web",
+            "legacy/admin/WebContent/WEB-INF/jsp",
+            "apps/web/src",
+            "frontend/src",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let project = |file: &str| {
+            web_project(&root, &root.join(file))
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        assert_eq!(project("backend/src/main/webapp/js/app.js"), "backend");
+        assert_eq!(project("backend/src/main/webapp/js/web/a.js"), "backend");
+        // 화면 폴더 밖의 원본(번들로 화면 폴더에 들어간다)도 그 프로젝트다.
+        assert_eq!(project("backend/src/main/ts/app.ts"), "backend");
+        assert_eq!(
+            project("legacy/admin/WebContent/WEB-INF/jsp/list.jsp"),
+            "legacy/admin"
+        );
+        assert_eq!(project("apps/web/src/main.ts"), "apps");
+        assert_eq!(project("frontend/src/app.ts"), "");
+        assert_eq!(project("index.html"), "");
+        // 루트에 화면 폴더가 있으면 `web`이라는 이름만으로는 옮기지 않는다.
+        std::fs::create_dir_all(root.join("src/main/webapp/js/web")).unwrap();
+        assert_eq!(project("src/main/webapp/js/web/a.js"), "");
+        assert_eq!(project("apps/web/src/main.ts"), "");
+        assert_eq!(project("backend/src/main/webapp/js/app.js"), "backend");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn 화면_폴더의_스크립트에_설정이_없으면_jsconfig를_만들자고_한다() {

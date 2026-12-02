@@ -244,15 +244,9 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
             .flat_map(Path::ancestors)
             .take_while(|dir| *dir != root && dir.starts_with(root))
             .find(|dir| is_project(dir))
-            .and_then(|dir| dir.strip_prefix(root).ok())
             .map_or_else(
-                || "${workspaceFolder}".to_owned(),
-                |relative| {
-                    format!(
-                        "${{workspaceFolder}}/{}",
-                        relative.to_string_lossy().replace('\\', "/")
-                    )
-                },
+                || workspace_path(root, root),
+                |dir| workspace_path(root, dir),
             )
     };
     match extension.as_deref() {
@@ -339,19 +333,36 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
         )],
         // js-debug가 브라우저를 띄우거나 이미 뜬 브라우저에 붙어, 화면 URL의 스크립트를 webapp 폴더의
         // 파일과 맞춘다. JSP의 인라인 스크립트는 디버그 창의 "화면 스크립트"로 연다.
-        Some("js" | "mjs" | "jsx" | "ts" | "tsx" | "html" | "htm" | "jsp") => browser_configs(root),
+        Some("js" | "mjs" | "jsx" | "ts" | "tsx" | "html" | "htm" | "jsp") => {
+            let project = file.map_or(root, |file| crate::web::web_project(root, file));
+            browser_configs(root, project)
+        }
         _ => Vec::new(),
+    }
+}
+
+/// 구성에 적을 폴더: `${workspaceFolder}` 기준 경로(`/`로 잇는다).
+fn workspace_path(root: &Path, dir: &Path) -> String {
+    match dir.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => format!(
+            "${{workspaceFolder}}/{}",
+            relative.to_string_lossy().replace('\\', "/")
+        ),
+        _ => "${workspaceFolder}".to_owned(),
     }
 }
 
 /// 브라우저 디버그 구성: 띄우기(따로 둔 프로필)와 9222 포트로 연 브라우저에 붙기. 주소는 [`base_url`],
 /// 스크립트는 webapp 폴더(`src/main/webapp`·`WebContent`·`web`, 없으면 루트)의 파일과 맞춘다. 주소에
-/// 컨텍스트 경로(`/app`)가 있으면 그 아래 URL을 webapp 폴더로 맞춘다.
-fn browser_configs(root: &Path) -> Vec<DebugConfig> {
-    let url = base_url(root).unwrap_or_else(|| "http://localhost:8080".into());
-    let web_root = crate::web::web_dir(root).map_or_else(
-        || "${workspaceFolder}".to_owned(),
-        |dir| format!("${{workspaceFolder}}/{dir}"),
+/// 컨텍스트 경로(`/app`)가 있으면 그 아래 URL을 webapp 폴더로 맞춘다. `project`는 열린 파일의 웹 프로젝트
+/// (`web::web_project`, 하위 폴더일 수 있다)로, 주소와 webpack 폴더는 거기서 먼저 찾고 없으면 루트에서 찾는다.
+fn browser_configs(root: &Path, project: &Path) -> Vec<DebugConfig> {
+    let url = base_url(project)
+        .or_else(|| base_url(root))
+        .unwrap_or_else(|| "http://localhost:8080".into());
+    let web_root = crate::web::web_dir(project).map_or_else(
+        || workspace_path(root, project),
+        |dir| workspace_path(root, &project.join(dir)),
     );
     let path = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
     let context = path
@@ -364,13 +375,16 @@ fn browser_configs(root: &Path) -> Vec<DebugConfig> {
         common["pathMapping"] = json!({ format!("/{context}/"): format!("{web_root}/") });
     }
     // webpack의 소스 맵(`webpack:///./src/…`, `webpack://이름/./src/…`)은 webpack을 돌린 폴더(설정 파일이 있는
-    // 폴더, 없으면 프로젝트 루트) 기준이다. js-debug의 기본값은 그것을 webRoot 아래로 풀어, webRoot가 그 폴더가
+    // 폴더, 없으면 그 웹 프로젝트 폴더) 기준이다. js-debug의 기본값은 그것을 webRoot 아래로 풀어, webRoot가 그 폴더가
     // 아니면 원래 파일을 찾지 못한다(중단점이 걸리지 않는다). 기본값(js-debug 1.140.0)과 같은 항목을 그 폴더
     // 기준으로 둔다. 상대 경로의 맵(tsc·Vite)은 js-debug가 번들의 로컬 파일 기준으로 풀어 이것이 없어도 된다.
-    let webpack = match webpack_dir(root) {
-        Some(dir) if !dir.is_empty() => format!("${{workspaceFolder}}/{dir}"),
-        _ => "${workspaceFolder}".to_owned(),
-    };
+    let webpack = [project, root]
+        .into_iter()
+        .find_map(|base| webpack_dir(root, base).map(|dir| base.join(dir)))
+        .map_or_else(
+            || workspace_path(root, project),
+            |dir| workspace_path(root, &dir),
+        );
     if webpack != web_root {
         common["sourceMapPathOverrides"] = json!({
             "webpack:///./~/*": format!("{webpack}/node_modules/*"),
@@ -405,18 +419,20 @@ fn browser_configs(root: &Path) -> Vec<DebugConfig> {
     ]
 }
 
-/// webpack을 돌리는 폴더: 가장 얕은 `webpack.config.*`(js·cjs·mjs·ts)가 있는 폴더의 루트 기준 경로(`/`로 잇고,
-/// 루트면 빈 글). 같은 깊이면 이름 차례로 앞의 것. 의존성 폴더는 보지 않는다.
-fn webpack_dir(root: &Path) -> Option<String> {
+/// 웹 프로젝트 `project`(`root`나 그 아래)가 webpack을 돌리는 폴더: 가장 얕은 `webpack.config.*`(js·cjs·mjs·ts)가
+/// 있는 폴더의 `project` 기준 경로(`/`로 잇고, `project`면 빈 글). 같은 깊이면 이름 차례로 앞의 것. 의존성 폴더와,
+/// 제 화면 폴더를 둔 다른 웹 프로젝트의 것은 보지 않는다.
+fn webpack_dir(root: &Path, project: &Path) -> Option<String> {
     let mut found: Vec<Vec<String>> = Vec::new();
-    crate::files::walk(root, 4, &mut |path, is_dir| {
+    crate::files::walk(project, 4, &mut |path, is_dir| {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         if !is_dir
             && name.starts_with("webpack.config.")
-            && let Some(dir) = path.parent().and_then(|dir| dir.strip_prefix(root).ok())
+            && crate::web::web_project(root, path) == project
+            && let Some(dir) = path.parent().and_then(|dir| dir.strip_prefix(project).ok())
         {
             found.push(
                 dir.components()
@@ -670,6 +686,64 @@ mod tests {
             (&json!(9222), &json!("http://localhost:8080/app*"))
         );
         assert!(configs[0].name.contains("http://localhost:8080/app"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 하위_웹_프로젝트의_화면은_그_폴더의_webapp과_주소로_맞춘다() {
+        let root =
+            std::env::temp_dir().join(format!("ferrite-debug-subweb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("backend/src/main/webapp")).unwrap();
+        std::fs::create_dir_all(root.join("frontend")).unwrap();
+        let env = |dir: &str, url: &str| {
+            std::fs::write(
+                root.join(dir).join("http-client.env.json"),
+                format!("{{\"dev\": {{\"baseUrl\": \"{url}\"}}}}"),
+            )
+            .unwrap();
+        };
+        let launch = |file: &str| {
+            detect(Some(&root.join(file)), &root)[0]
+                .resolved_arguments(&root, None)
+                .unwrap()
+        };
+        let jsp = "backend/src/main/webapp/WEB-INF/jsp/list.jsp";
+        let at = |dir: &str| format!("{}/{dir}", root.display());
+        // 주소는 그 프로젝트의 환경 파일, 없으면 루트의 것.
+        env("", "http://localhost:8080/app");
+        let got = launch(jsp);
+        assert_eq!(got["url"], "http://localhost:8080/app");
+        assert_eq!(got["webRoot"], json!(at("backend/src/main/webapp")));
+        assert_eq!(
+            got["pathMapping"],
+            json!({ "/app/": at("backend/src/main/webapp/") })
+        );
+        env("backend", "http://localhost:9090/board");
+        let got = launch(jsp);
+        assert_eq!(got["url"], "http://localhost:9090/board");
+        assert_eq!(
+            got["pathMapping"],
+            json!({ "/board/": at("backend/src/main/webapp/") })
+        );
+        // webpack 폴더: 설정 파일이 없으면 그 프로젝트, 다른 폴더에만 있으면 그 폴더, 그 프로젝트에 있으면 그것.
+        let webpack = |got: &Value| got["sourceMapPathOverrides"]["webpack://?:*/*"].clone();
+        assert_eq!(webpack(&got), json!(at("backend/*")));
+        std::fs::write(root.join("frontend/webpack.config.js"), "").unwrap();
+        assert_eq!(webpack(&launch(jsp)), json!(at("frontend/*")));
+        std::fs::write(root.join("backend/webpack.config.js"), "").unwrap();
+        assert_eq!(webpack(&launch(jsp)), json!(at("backend/*")));
+        // 루트의 화면은 다른 웹 프로젝트(backend)의 설정 파일을 쓰지 않는다.
+        std::fs::create_dir_all(root.join("src/main/webapp")).unwrap();
+        let index = "src/main/webapp/index.html";
+        assert_eq!(webpack(&launch(index)), json!(at("frontend/*")));
+        std::fs::remove_file(root.join("frontend/webpack.config.js")).unwrap();
+        assert_eq!(webpack(&launch(index)), json!(at("*")));
+        std::fs::remove_dir_all(root.join("src")).unwrap();
+        // 화면 폴더가 없는 하위 폴더의 파일은 예전처럼 루트.
+        let got = launch("frontend/src/app.ts");
+        assert_eq!(got["webRoot"], json!(root.to_string_lossy()));
+        assert_eq!(got["url"], "http://localhost:8080/app");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

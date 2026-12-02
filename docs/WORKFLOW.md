@@ -2836,6 +2836,15 @@
   - 검증: 단위 시험(`third_party/zlib`·`vendor/lib`·`external`에는 구성이 생기지 않고 `native`·`engine`만).
   - 한계: 다른 이름으로 가져온 폴더는 그대로 보인다(`.ferrite/run.toml`에 적은 구성이 먼저 보인다).
   - CI 흔들림(코드와 무관, 함께 고침): 수동 `ci.yml`(46802894313)의 ubuntu 작업에서 `ferrite-notebook`의 `커널의_dataframe을_페이지로_읽고_정렬한다`가 "Kernel died before replying to kernel_info"로 깨졌다. 커널의 표준 오류는 `ZMQError: Address already in use`였다. 그 파일의 커널 시험 둘이 한 프로세스에서 동시에 돌며 커널을 띄우는데, jupyter_client는 빈 포트를 잠깐 열어 고른 뒤 닫고 커널이 다시 열어, 그 사이 두 커널이 같은 포트를 고를 수 있다. 고침(시험만): 두 시험이 잠금(`one_kernel_at_a_time`)으로 하나씩 커널을 띄운다. 앱에서는 노트북마다 커널을 하나 띄워 동시에 여럿을 띄우는 일이 드물다.
+- [x] 하위 폴더 화면 디버그(2026-12-02) — 작음
+  - 까닭: 실행 구성과 Python·Java 디버그는 하위 폴더 프로젝트를 알아보지만, F5의 자동 브라우저 구성은 루트의 화면 폴더(`src/main/webapp`·`WebContent`·`web`)만 보았다. 화면이 하위 프로젝트(`backend/src/main/webapp`)에 있으면 `webRoot`가 루트로 잡혀 URL의 스크립트가 로컬 파일과 맞지 않는다(js-debug가 중단점을 걸지 못한다). 그 프로젝트의 환경 파일(`backend/http-client.env.json`)의 주소도 읽지 않았다.
+  - 고침
+    - `web::web_project`: 열린 파일에서 루트 쪽으로 올라가며 `src/main/webapp`·`WebContent`를 둔 첫 하위 폴더, 없으면 루트. `web`은 화면 폴더 안이나 묶음 폴더에도 흔한 이름이라(`webapp/js/web/`) 루트에 화면 폴더가 없고 파일이 그 안에 있을 때만 본다.
+    - `debug_config::browser_configs`: `webRoot`와 `pathMapping`은 그 프로젝트의 화면 폴더, 주소는 그 프로젝트의 환경 파일(없으면 루트의 것)로 적는다.
+    - webpack 폴더: 그 프로젝트의 설정 파일, 없으면 루트의 것, 없으면 그 프로젝트 폴더. 제 화면 폴더를 둔 다른 웹 프로젝트의 설정 파일은 보지 않는다(예전에는 루트의 화면을 열어도 `backend/webpack.config.js`를 집을 수 있었다).
+  - 검증: 단위 시험(프로젝트 고르기, 주소·`webRoot`·`pathMapping`·webpack 폴더, 화면 폴더가 없는 하위 폴더는 예전처럼 루트). 실제 어댑터 시험 `js_debug로_웹_루트_밖의_ts도_자동_구성으로…`에 하위 프로젝트(`backend/src/main/ts/app.ts`, 루트에도 webapp이 있다) 둘을 더했다: 상대 경로의 맵과 webpack의 맵. 로컬에서 돌리면 js-debug를 받으므로 돌리지 않았고 CI(`adapters`, 3개 OS)가 처음 본다.
+  - 한계: 화면 폴더를 두지 않은 프런트엔드 폴더가 둘이고 둘 다 webpack을 쓰면 이름이 앞선 쪽의 폴더를 고른다(예전과 같다). jsconfig.json 만들기 제안(`web::jsconfig_target`)은 아직 루트의 화면 폴더만 본다.
+  - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
