@@ -3,11 +3,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrite_notebook::kernel::{Event, FrameInfo, Kernel, Status};
 use ferrite_notebook::{Notebook, Output};
 use serde_json::Value;
+
+/// 커널을 띄우는 시험을 하나씩 돌린다. jupyter_client는 빈 포트를 잠깐 열어 고른 뒤 닫고 커널이 다시 여는데,
+/// 두 커널을 동시에 띄우면 그 사이에 같은 포트를 골라 한쪽이 "Address already in use"로 죽는다(CI ubuntu,
+/// 2026-12-02 #190 "Kernel died before replying to kernel_info").
+fn one_kernel_at_a_time() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `modules`를 가져올 수 있는 PATH의 Python.
 fn python(modules: &str) -> Option<PathBuf> {
@@ -90,6 +99,7 @@ fn 커널로_셀을_실행하고_멈춘다() {
     let Some(python) = python("ipykernel, jupyter_client") else {
         return;
     };
+    let _kernel_turn = one_kernel_at_a_time();
     let dir = std::env::temp_dir().join(format!("ferrite-kernel-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 노트북의 커널이 없으면 이 Python의 python3 커널로 띄운다.
@@ -207,6 +217,7 @@ fn 커널의_dataframe을_페이지로_읽고_정렬한다() {
     let Some(python) = python("ipykernel, jupyter_client, pandas") else {
         return;
     };
+    let _kernel_turn = one_kernel_at_a_time();
     let mut kernel = Kernel::start(&python, None, &std::env::temp_dir(), || {}).unwrap();
     // pandas를 가져오지 않은 커널에서는 가져오지 않고 빈 목록이다.
     let id = kernel.frames();

@@ -2835,6 +2835,7 @@
   - 고침(`run::subdir_configs`): `vendor`·`third_party`·`third-party`·`external` 폴더는 하위 폴더 구성을 찾을 때 보지 않는다(숨은 폴더·`node_modules`·가상 환경과 함께).
   - 검증: 단위 시험(`third_party/zlib`·`vendor/lib`·`external`에는 구성이 생기지 않고 `native`·`engine`만).
   - 한계: 다른 이름으로 가져온 폴더는 그대로 보인다(`.ferrite/run.toml`에 적은 구성이 먼저 보인다).
+  - CI 흔들림(코드와 무관, 함께 고침): 수동 `ci.yml`(46802894313)의 ubuntu 작업에서 `ferrite-notebook`의 `커널의_dataframe을_페이지로_읽고_정렬한다`가 "Kernel died before replying to kernel_info"로 깨졌다. 커널의 표준 오류는 `ZMQError: Address already in use`였다. 그 파일의 커널 시험 둘이 한 프로세스에서 동시에 돌며 커널을 띄우는데, jupyter_client는 빈 포트를 잠깐 열어 고른 뒤 닫고 커널이 다시 열어, 그 사이 두 커널이 같은 포트를 고를 수 있다. 고침(시험만): 두 시험이 잠금(`one_kernel_at_a_time`)으로 하나씩 커널을 띄운다. 앱에서는 노트북마다 커널을 하나 띄워 동시에 여럿을 띄우는 일이 드물다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
