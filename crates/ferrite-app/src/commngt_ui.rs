@@ -13,6 +13,8 @@ use ferrite_codegen::crud::{Db, Rte};
 use ferrite_codegen::project;
 use ferrite_core::text_file::Encoding;
 
+use crate::project_pick::ProjectPick;
+
 /// 미리 보기에서 이름을 보여 줄 다른 파일 수.
 const SHOWN_CONFLICTS: usize = 12;
 
@@ -26,7 +28,8 @@ pub struct CommngtWindow {
     open: bool,
     /// 가져온 목록을 두는 곳(`commngt-<버전>/`).
     root: PathBuf,
-    project: Option<PathBuf>,
+    /// 컴포넌트를 넣을 프로젝트.
+    project: ProjectPick,
     rte: Rte,
     db: Db,
     encoding: Encoding,
@@ -49,7 +52,7 @@ impl CommngtWindow {
         Self {
             open: false,
             root,
-            project: None,
+            project: ProjectPick::default(),
             rte: Rte::V4,
             db: Db::Oracle,
             encoding: Encoding::Utf8,
@@ -65,21 +68,29 @@ impl CommngtWindow {
         }
     }
 
-    /// 창을 연다. 프로젝트가 바뀌었으면 실행환경·DB·인코딩을 다시 찾는다.
-    pub fn show(&mut self, project: Option<&Path>) {
+    /// 창을 연다. 프로젝트(연 폴더나 그 아래, `file`이 든 것)가 바뀌었으면 실행환경·DB·인코딩을 다시 찾는다.
+    pub fn show(&mut self, workspace: Option<&Path>, file: Option<&Path>) {
         self.open = true;
-        let project = project.map(Path::to_path_buf);
-        if project != self.project {
-            self.project = project;
-            if let Some(root) = &self.project {
-                let found = project::defaults(root);
-                self.rte = found.rte;
-                self.db = found.db;
-                self.encoding = found.encoding;
-            }
-            self.selected.clear();
-            self.reset();
+        // 일하는 중에는 바꾸지 않는다(앞 프로젝트의 미리 보기가 다른 프로젝트에 쓰일 수 있다).
+        if self.job.is_none() && self.project.show(workspace, file) {
+            self.load_defaults();
         }
+        self.pick_catalog();
+    }
+
+    fn load_defaults(&mut self) {
+        if let Some(root) = self.project.path() {
+            let found = project::defaults(root);
+            self.rte = found.rte;
+            self.db = found.db;
+            self.encoding = found.encoding;
+        }
+        self.selected.clear();
+        self.overwrite = false;
+        self.reset();
+    }
+
+    fn pick_catalog(&mut self) {
         self.catalogs = commngt::imported(&self.root);
         // 프로젝트 실행환경과 주 번호가 같은 목록을 먼저 고른다(3.x 프로젝트 → 3.10).
         let major = match self.rte {
@@ -99,7 +110,7 @@ impl CommngtWindow {
     }
 
     fn refresh_installed(&mut self) {
-        self.installed = match (&self.project, self.catalogs.get(self.catalog)) {
+        self.installed = match (self.project.path(), self.catalogs.get(self.catalog)) {
             (Some(root), Some(catalog)) => catalog
                 .categories
                 .iter()
@@ -171,6 +182,11 @@ impl CommngtWindow {
             .default_width(640.0)
             .default_height(640.0)
             .show(ctx, |ui| {
+                let idle = self.job.is_none();
+                if ui.add_enabled_ui(idle, |ui| self.project.ui(ui)).inner {
+                    self.load_defaults();
+                    self.pick_catalog();
+                }
                 self.source_ui(ui, ctx);
                 if self.current().is_some() {
                     ui.separator();
@@ -259,14 +275,14 @@ impl CommngtWindow {
         let Some(catalog) = self.current() else {
             return;
         };
-        if self.project.is_none() {
+        if self.project.path().is_none() {
             ui.colored_label(ui.visuals().warn_fg_color, "먼저 프로젝트 폴더를 여세요");
         }
         let project_major = match self.rte {
             Rte::V3 => 3,
             Rte::V4 => 4,
         };
-        if self.project.is_some() && catalog.major() != Some(project_major) {
+        if self.project.path().is_some() && catalog.major() != Some(project_major) {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
@@ -370,12 +386,12 @@ impl CommngtWindow {
         ))
         .on_hover_text(packages.join("\n"));
         let busy = self.job.is_some();
-        let ready = !busy && !selected.is_empty() && self.project.is_some();
+        let ready = !busy && !selected.is_empty() && self.project.path().is_some();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(ready, egui::Button::new("미리 보기"))
                 .clicked()
-                && let Some(project) = self.project.clone()
+                && let Some(project) = self.project.path().map(Path::to_path_buf)
             {
                 self.outcome = None;
                 self.run(ctx, move || {
@@ -387,7 +403,10 @@ impl CommngtWindow {
                 .add_enabled(can_apply, egui::Button::new("추가"))
                 .on_disabled_hover_text("먼저 [미리 보기]로 바뀔 것을 확인하세요")
                 .clicked()
-                && let (Some(plan), Some(project)) = (self.plan.clone(), self.project.clone())
+                && let (Some(plan), Some(project)) = (
+                    self.plan.clone(),
+                    self.project.path().map(Path::to_path_buf),
+                )
             {
                 let (overwrite, db) = (self.overwrite, self.db);
                 self.run(ctx, move || {

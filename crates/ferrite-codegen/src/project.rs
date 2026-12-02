@@ -42,6 +42,66 @@ pub struct Defaults {
     pub placeholders: Placeholders,
 }
 
+/// 연 폴더(`root`)의 Java 프로젝트들. 앞의 것이 기본이다: 연 폴더가 프로젝트면 그것, 아니면 화면(webapp)을 둔 것,
+/// 그다음 얕고 이름이 앞선 것. 두 단계 아래(`services/api/`)까지 본다. 하나도 없으면(빈 프로젝트 등) 연 폴더다.
+pub fn java_projects(root: &Path) -> Vec<PathBuf> {
+    const DEPTH: usize = 2;
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    for depth in 0..=DEPTH {
+        let mut below = Vec::new();
+        for dir in &dirs {
+            // 연 폴더는 낯선 꼴(`src/java` 등)이어도 소스 폴더만 있으면 프로젝트로 본다.
+            if is_java_project(dir) || (depth == 0 && dir.join("src").is_dir()) {
+                found.push(dir.clone());
+            }
+            if depth == DEPTH {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && !name.starts_with('.')
+                    && name != "src"
+                    && !SKIP_DIRS.contains(&name.as_ref())
+                {
+                    below.push(entry.path());
+                }
+            }
+        }
+        below.sort();
+        dirs = below;
+    }
+    // 정렬은 자리를 지킨다(얕은 것, 이름 차례).
+    found.sort_by_key(|dir| (dir != root, ferrite_core::web::web_dir(dir).is_none()));
+    if found.is_empty() {
+        found.push(root.to_path_buf());
+    }
+    found
+}
+
+/// Java 소스 폴더를 둔 프로젝트인지: Maven·Gradle 꼴(`src/main/java`, 화면만 있는 모듈은 빌드 파일과
+/// `src/main`)이나 Eclipse 꼴(`.classpath`와 `src`).
+fn is_java_project(dir: &Path) -> bool {
+    let has = |name: &str| dir.join(name).is_file();
+    dir.join("src/main/java").is_dir()
+        || (dir.join("src/main").is_dir()
+            && ["pom.xml", "build.gradle", "build.gradle.kts"]
+                .into_iter()
+                .any(has))
+        || (has(".classpath") && dir.join("src").is_dir())
+}
+
+/// `file`이 든 프로젝트(안쪽 것).
+pub fn project_of<'a>(projects: &'a [PathBuf], file: &Path) -> Option<&'a Path> {
+    projects
+        .iter()
+        .filter(|project| file.starts_with(project))
+        .max_by_key(|project| project.components().count())
+        .map(PathBuf::as_path)
+}
+
 /// 프로젝트를 훑어 기본값을 정한다. 단서가 없으면 egov 4.x·Oracle·UTF-8이다.
 pub fn defaults(root: &Path) -> Defaults {
     let mut scan = Scan::default();
@@ -642,6 +702,46 @@ mod tests {
             "웹 루트 + 뷰 리졸버 접두사(프로젝트 기준)"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 연_폴더_아래의_java_프로젝트를_찾고_파일이_든_것을_고른다() {
+        let root = project("java-projects");
+        let shown = |projects: &[PathBuf]| -> Vec<String> {
+            projects
+                .iter()
+                .map(|p| {
+                    let relative = p.strip_prefix(&root).unwrap();
+                    relative.to_string_lossy().replace('\\', "/")
+                })
+                .collect()
+        };
+        // 소스가 없으면 연 폴더(새 프로젝트).
+        write_file(&root, "pom.xml", b"<project/>");
+        assert_eq!(shown(&java_projects(&root)), [""]);
+        // 다중 모듈: 부모는 소스가 없어 모듈만. 화면을 둔 모듈이 기본이다.
+        write_file(&root, "core/src/main/java/a/A.java", b"");
+        write_file(&root, "web/pom.xml", b"<project/>");
+        write_file(&root, "web/src/main/webapp/WEB-INF/web.xml", b"");
+        write_file(&root, "legacy/admin/.classpath", b"");
+        write_file(&root, "legacy/admin/src/b/B.java", b"");
+        // 프로젝트가 아닌 것: 빌드 결과물, 프런트엔드, 세 단계 아래.
+        write_file(&root, "target/x/src/main/java/a/A.java", b"");
+        write_file(&root, "frontend/src/app.js", b"");
+        write_file(&root, "a/b/c/src/main/java/a/A.java", b"");
+        let projects = java_projects(&root);
+        assert_eq!(shown(&projects), ["web", "core", "legacy/admin"]);
+        let of = |file: &str| project_of(&projects, &root.join(file)).map(Path::to_path_buf);
+        assert_eq!(of("core/src/main/java/a/A.java"), Some(root.join("core")));
+        assert_eq!(of("docs/schema.sql"), None);
+        // 연 폴더에도 소스가 있으면 그것이 기본이고, 파일은 안쪽 프로젝트에 든다.
+        write_file(&root, "src/main/java/a/Root.java", b"");
+        let projects = java_projects(&root);
+        assert_eq!(shown(&projects), ["", "web", "core", "legacy/admin"]);
+        let of = |file: &str| project_of(&projects, &root.join(file)).map(Path::to_path_buf);
+        assert_eq!(of("web/pom.xml"), Some(root.join("web")));
+        assert_eq!(of("docs/schema.sql"), Some(root.clone()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
