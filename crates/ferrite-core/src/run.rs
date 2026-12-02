@@ -451,8 +451,10 @@ pub(crate) fn python_project(dir: &Path) -> bool {
 /// `services/api/` 등). 두 단계 아래까지 보되, 프로젝트인 폴더 아래로는 내려가지 않는다. 그 폴더를 작업 폴더로
 /// 돌리고 이름 끝에 루트 기준 경로를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만
 /// 있는 폴더는 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면
-/// PATH로 돈다. 숨은 폴더·`node_modules`·가상 환경은 보지 않는다.
+/// PATH로 돈다. 숨은 폴더·`node_modules`·가상 환경과 가져온 남의 코드 폴더(`VENDORED`)는 보지 않는다.
 fn subdir_configs(root: &Path) -> Vec<RunConfig> {
+    // 남의 프로젝트를 통째로 가져다 둔 폴더의 흔한 이름. 그 안의 빌드는 이 프로젝트의 빌드가 쓴다.
+    const VENDORED: [&str; 4] = ["vendor", "third_party", "third-party", "external"];
     const DEPTH: usize = 2;
     let children = |dir: &Path| {
         let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
@@ -462,7 +464,10 @@ fn subdir_configs(root: &Path) -> Vec<RunConfig> {
             .filter(|e| e.path().is_dir())
             .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
             .filter(|(name, path)| {
-                !name.starts_with('.') && name != "node_modules" && !crate::files::is_venv(path)
+                !name.starts_with('.')
+                    && name != "node_modules"
+                    && !VENDORED.contains(&name.as_str())
+                    && !crate::files::is_venv(path)
             })
             .collect();
         dirs.sort();
@@ -1083,6 +1088,10 @@ mod tests {
                 ("package.json", "{}"),
                 ("native/Cargo.toml", "[package]\nname = \"native\""),
                 ("engine/CMakeLists.txt", "project(engine)"),
+                // 가져온 남의 코드는 보지 않는다.
+                ("third_party/zlib/CMakeLists.txt", "project(zlib)"),
+                ("vendor/lib/Cargo.toml", "[package]"),
+                ("external/CMakeLists.txt", "project(x)"),
             ],
         );
         let configs = detect(&dir);
@@ -1103,6 +1112,14 @@ mod tests {
         );
         assert_eq!(at("engine").len(), 3);
         assert!(at("engine")[0].starts_with("cmake -S . -B build"));
+        assert!(
+            configs.iter().all(|c| c
+                .cwd
+                .as_deref()
+                .is_none_or(|d| d == Path::new("native") || d == Path::new("engine"))),
+            "{:?}",
+            names(&configs)
+        );
         // 루트가 Cargo 작업 공간·CMake 빌드면 하위 폴더는 그 멤버·하위 디렉터리라 보지 않는다.
         std::fs::write(
             dir.join("Cargo.toml"),
