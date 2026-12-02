@@ -629,7 +629,7 @@
     - Ferrite가 설치하지 않았으면 PATH에서 찾는다. debugpy는 PATH의 python이 있다고 있는 것으로 보지 않는다(설치 창에 "설치 안 됨").
   - 구성 인자의 기본값: debugpy는 디버그 대상을 사용자의 Python으로 띄운다(설치한 가상환경에는 프로젝트 패키지가 없다). php-debug는 PATH의 php.
   - 자동 구성(열린 파일)
-    - Rust: Cargo.toml의 패키지 이름으로 `target/debug/<이름>`을 `cargo build` 뒤에 띄운다(codelldb).
+    - Rust: Cargo.toml의 패키지 이름으로 `target/debug/<이름>`을 `cargo build` 뒤에 띄운다(codelldb). 뒤에 백로그 "작업 공간·하위 폴더 Rust 디버그"(2026-12-02)에서 열린 파일의 패키지와 실행 파일로 넓혔다.
     - Go: 그 폴더의 패키지(delve `mode: debug`)
     - PHP: 그 파일(php-debug가 빈 포트로 기다리고 `${port}`를 Xdebug에 알린다)
   - 빌드 명령(`build`): 시작 전에 플랫폼 셸로 별도 스레드에서 돌린다. 출력(UTF-8·CP949)을 디버그 출력 창에 보인다. 실패하면 시작하지 않는다. 빌드 중 멈춤은 시작만 취소한다.
@@ -2877,6 +2877,15 @@
   - 검증: 앱 시험(묶는 pom과 모듈 둘에서 `web`을 골라 그 폴더와 pom에만 넣는다). 실제 Maven(로컬 Windows, 오프라인, maven-pmd-plugin 3.28.0): 모듈 `web`에 넣은 룰셋으로 그 폴더에서도, 묶는 폴더에서 `-pl web`으로도 PMD가 돌고, egov 규칙(`EmptyCatchBlock` 등)의 SARIF가 `web/target/`에 나온다.
   - 한계: 모듈마다 따로 넣는다(한 번에 모두 넣지 않는다). Gradle 프로젝트에는 넣지 않는다(예전과 같다).
   - 확인하지 못한 것: 실제 앱 창의 모양.
+  - CI: 수동 `ci.yml`(46835363083) `full` 3개 OS 통과.
+- [x] 작업 공간·하위 폴더 Rust 디버그(2026-12-02) — 작음
+  - 까닭: Rust 디버그 구성은 루트의 Cargo.toml에 `[package]`가 있을 때만 나왔다. 묶기만 하는 작업 공간(이 저장소가 그렇다)이나 하위 폴더의 Cargo 프로젝트(`native/`)에서는 .rs를 열고 F5를 눌러도 구성이 없었다. 프로그램은 늘 패키지 이름이라, `[[bin]]`으로 이름을 바꿨거나(`ferrite-app`의 `ferrite`) `src/bin/`에 둔 실행 파일은 띄우지 못했고, 작업 공간의 패키지 폴더만 열면 `target`의 자리도 틀렸다.
+  - 고침
+    - `cargo.rs`의 `bins`: 열린 파일이 든 패키지의 실행 파일(`[[bin]]`, `src/main.rs`, `src/bin/`, `default-run` 먼저)을 Cargo.toml만 읽어 찾는다. 파일이 한 실행 파일의 소스면 그것만, 라이브러리의 파일이면 그 작업 공간(`members`의 글롭·`exclude`)의 실행 파일들이다. 작업 공간은 cargo처럼 연 폴더 위까지 올라가며 찾는다.
+    - `debug_config.rs`: 실행 파일마다 구성을 만들고 `cargo build -p 패키지 --bin 이름`으로 그것만 빌드한다. 빌드와 작업 폴더는 실행 구성(`cargo run (native)`)과 같은 작업 공간의 폴더다.
+  - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다. 첫 실행은 멈추기까지는 했으나 지역 변수를 읽지 못했다: 시험의 `cargo build`가 CI의 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`를 물려받았다. 시험에서 그 변수를 뺐다.
+  - 한계: `target`의 자리를 바꿨으면(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`·`build.target`) 프로그램을 찾지 못한다(예전과 같다. `.ferrite/debug.toml`에 적는다). `examples/`와 시험은 띄우지 않는다. `required-features`가 있는 실행 파일은 빌드가 그 기능을 켜라고 알리며 실패한다. 경로 의존으로만 묶인 패키지는 라이브러리의 파일에서 찾지 않는다.
+  - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
