@@ -697,6 +697,65 @@ fn java_debug를_jdtls에_실어_java를_디버그한다() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+#[test]
+#[ignore = "jdt.ls(약 51MB)와 java-debug(약 3MB), Maven 플러그인(Maven Central)을 받는다. Java 21 이상이 필요하다"]
+fn java_debug로_하위_폴더_maven_프로젝트의_main을_그_폴더에서_디버그한다() {
+    if !require("Java 21", ferrite_lsp::java::find_java().is_ok()) {
+        return;
+    }
+    // 화면(루트)과 나눈 하위 폴더의 Maven 프로젝트. jdt.ls는 루트로 띄우고 하위 pom을 읽는다. F5의 자동 구성
+    // (Java: 현재 파일(main))은 그 폴더를 작업 폴더로 띄운다(상대 경로 파일을 읽는다).
+    let (servers, project) = (temp_dir("java-subdir-servers"), temp_dir("java-subdir"));
+    std::fs::write(project.join("package.json"), "{}").unwrap();
+    let api = project.join("services").join("api");
+    std::fs::create_dir_all(api.join("src/main/java/demo")).unwrap();
+    std::fs::write(
+        api.join("pom.xml"),
+        "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>\
+         <groupId>demo</groupId><artifactId>api</artifactId><version>1.0</version>\
+         <properties><maven.compiler.release>17</maven.compiler.release>\
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties></project>\n",
+    )
+    .unwrap();
+    std::fs::write(api.join("greeting.txt"), "hello\n").unwrap();
+    let source = api.join("src/main/java/demo/Main.java");
+    let text = "package demo;\n\nimport java.nio.file.Files;\nimport java.nio.file.Path;\n\npublic class Main {\n    static int add(int a, int b) throws Exception {\n        int total = a + b;\n        String cwd = Path.of(\"\").toAbsolutePath().getFileName().toString();\n        String note = Files.readString(Path.of(\"greeting.txt\")).strip();\n        return total;\n    }\n\n    public static void main(String[] args) throws Exception {\n        int y = add(41, 1);\n        System.out.println(\"결과 \" + y);\n        Thread.sleep(4000);\n    }\n}\n";
+    std::fs::write(&source, text).unwrap();
+
+    let config = &ferrite_core::debug_config::detect(Some(&source), &project)[0];
+    assert_eq!(config.name, "Java: 현재 파일(main)");
+    let arguments = config.resolved_arguments(&project, Some(&source)).unwrap();
+    assert_eq!(
+        arguments["cwd"],
+        json!(format!("{}/services/api", project.to_string_lossy()))
+    );
+
+    let mut lsp = start_jdtls(&servers, &project);
+    lsp.did_open(&source, "java", 1, text);
+    let mut start = ferrite_dap::java::JavaStart::new(arguments, false, Some(&source));
+    let (port, arguments) = java_debug_port(&mut lsp, &mut start);
+    assert_eq!(arguments["mainClass"], "demo.Main");
+    let adapter = Adapter::Tcp(([127, 0, 0, 1], port).into());
+    let locals = locals_at_breakpoint(&adapter, "java", arguments, &source, 11);
+    assert_locals(&locals);
+    let value = |name: &str| {
+        locals
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("{name} 없음: {locals:?}"))
+    };
+    assert!(value("cwd").contains("api"), "작업 폴더: {}", value("cwd"));
+    assert!(
+        value("note").contains("hello"),
+        "작업 폴더의 상대 경로 파일: {}",
+        value("note")
+    );
+    drop(lsp);
+    let _ = std::fs::remove_dir_all(&servers);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
 /// 앱의 테스트 창이 셸로 명령 줄을 띄우는 것과 같게(Windows는 `cmd`, 그 밖은 `sh`).
 fn shell(line: &str) -> Command {
     #[cfg(windows)]

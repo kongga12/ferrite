@@ -2786,7 +2786,7 @@
     - `adapters::python_for`: 시작 폴더를 플랫폼 구분자로 다시 적는다. 바꾼 `${workspaceFolder}/backend`는 Windows에서 `\`와 `/`가 섞여, 찾은 Python 경로도 섞여 나왔다(찾기는 맞았다).
   - 검증: 단위 시험(`backend/app/main.py`는 `backend`, `services/api/src/…/Main.java`는 `services/api`, 표시 파일 없음·다른 언어의 것뿐·루트 파일은 루트. dap: 섞인 구분자의 작업 폴더로 그 폴더의 가상 환경 Python을 플랫폼 구분자로 고른다). 로컬 PC에는 debugpy가 없다.
   - 한계: 다중 모듈 Maven에서 Java main은 가장 가까운 모듈 폴더를 작업 폴더로 띄운다(루트가 아니다).
-  - 확인하지 못한 것: 실제 앱 창, 하위 폴더 파일을 실제 debugpy·java-debug로 띄우기(debugpy는 뒤에 백로그 "하위 폴더 디버그의 실제 debugpy 시험"(2026-12-02)에서 보았다).
+  - 확인하지 못한 것: 실제 앱 창, 하위 폴더 파일을 실제 debugpy·java-debug로 띄우기(debugpy는 뒤에 백로그 "하위 폴더 디버그의 실제 debugpy 시험", java-debug는 "하위 폴더 Java main의 실제 java-debug 시험"(2026-12-02)에서 보았다).
 - [x] 하위 폴더 디버그의 실제 debugpy 시험(2026-12-02) — 작음
   - 까닭: 위 "하위 폴더의 디버그 구성"은 작업 폴더 고르기(`debug_config::detect`)와 Python 고르기(`adapters::python_for`)를 따로만 시험했다.
   - 고침(시험만): 실제 어댑터 시험 `debugpy를_설치해_python을_디버그한다`에 단계를 더했다. `backend/`(`requirements.txt`, `greeting.txt`, 가상 환경 `backend-env`)의 `app/main.py`를 F5의 자동 구성(`detect` → `resolved_arguments` → `complete_arguments`)으로 띄워, 중단점에서 작업 폴더 이름이 `backend`, 상대 경로로 읽은 파일 내용, `sys.executable`이 `backend-env`의 것인지 본다.
@@ -2797,6 +2797,10 @@
   - 고침: `scheduled-alert.yml`이 예약 실행의 성공에도 돈다. `scheduled_alert.sh`는 성공이면 같은 제목의 열린 알림 이슈에 성공한 실행·커밋을 적고 닫는다(없으면 할 일 없음). 미리 보기(`DRY_RUN`)는 할 일(새 이슈·댓글 달 이슈·닫을 이슈)을 머리에 적는다.
   - 검증: 로컬에서 정해 둔 답을 찍는 가짜 `gh`로 네 경우를 돌렸다(성공+열린 이슈 → `issue close`, 성공+없음 → 할 일 없음, 실패+열린 이슈 → `issue comment`, 실패+없음 → `issue create`)와 미리 보기 둘. 실제 gh로 지난 실패(43767925331)·성공(45080290041) 예약 실행의 미리 보기.
   - 한계: 성공한 예약 실행마다 알림 워크플로가 한 번 더 돈다(열린 이슈가 없으면 곧 끝난다).
+- [x] 하위 폴더 Java main의 실제 java-debug 시험(2026-12-02) — 작음
+  - 까닭: 위 "하위 폴더의 디버그 구성"의 Java main 작업 폴더(가장 가까운 `pom.xml`·`build.gradle` 폴더)는 단위 시험으로만 보았다. Python은 위 "하위 폴더 디버그의 실제 debugpy 시험"에서 보았다.
+  - 고침(시험만): 실제 어댑터 시험 `java_debug로_하위_폴더_maven_프로젝트의_main을_그_폴더에서_디버그한다`. 루트(`package.json`만)와 `services/api/`(의존 없는 `pom.xml`, `greeting.txt`)로 jdt.ls를 루트에 띄우고, F5 자동 구성(`detect` → `resolved_arguments` → `JavaStart`)으로 `demo.Main`을 띄워 중단점에서 작업 폴더 이름(`api`)과 상대 경로로 읽은 파일 내용을 본다. 자동 구성의 `cwd`가 `<루트>/services/api`인지도 본다.
+  - 검증: 빌드·clippy. 로컬에서 돌리면 jdt.ls(약 51MB)를 받으므로 돌리지 않았고, CI(`adapters`, 3개 OS)가 처음 본다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
