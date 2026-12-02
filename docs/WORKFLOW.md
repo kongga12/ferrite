@@ -2823,13 +2823,19 @@
   - 까닭: 하위 폴더 구성(`subdir_configs`)은 Maven·Go·Python·Node·deno만 보아, 화면과 나눈 `backend/`의 Gradle 빌드는 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`): 하위 폴더에 설정 파일(`settings.gradle(.kts)`)이 있으면 루트와 같은 Gradle 구성(bootRun·run·build·test)을 그 폴더에서 돌린다. 빌드 파일만 있는 폴더는 대개 어느 빌드의 하위 프로젝트라 보지 않고, 루트가 Gradle 빌드(빌드·설정 파일)면 하위 폴더는 그 빌드가 묶으므로(하위 프로젝트·포함 빌드) 보지 않는다.
   - 검증: 단위 시험(`backend/`의 설정 파일과 `app/`의 Boot 플러그인 → bootRun·build·test, 빌드 파일만 있는 `lib/`은 안 봄, 루트에 설정 파일이 생기면 하위 구성 없음). 실제 도구(`test_tools`의 `gradle_하위_폴더_빌드를…`, 로컬 Windows Gradle 9.2): 자동 구성 `gradle build (backend)`를 그 폴더에서 돌려 하위 프로젝트 `app`의 클래스까지 빌드한다(의존 없음). 처음 데몬 끄기(`org.gradle.daemon=false`)를 빠뜨려 데몬이 출력 파이프를 쥔 채 남아 시험이 끝나지 않았다(다른 Gradle 시험과 같게 고쳤다).
+  - CI: 수동 `ci.yml`(46794641284) `full` 3개 OS에서 실제 Gradle 시험 통과.
+- [x] 하위 폴더 Cargo·CMake 프로젝트(2026-12-02) — 작음
+  - 까닭: 하위 폴더 구성은 Cargo·CMake를 보지 않아, 화면과 나눈 `native/`(Rust)·`engine/`(C++) 빌드는 `.ferrite/run.toml`에 적어야 했다.
+  - 고침(`run.rs`): 하위 폴더에 `Cargo.toml`·`CMakeLists.txt`가 있으면 루트와 같은 구성(cargo run·test·build, cmake 구성·빌드·ctest)을 그 폴더에서 돌린다. 루트가 같은 도구면(Cargo 작업 공간의 멤버, CMake `add_subdirectory`로 묶은 폴더) 보지 않는다. 하위 폴더에서 보지 않는 것은 composer만 남았다.
+  - 검증: 단위 시험(`native/`의 cargo 셋, `engine/`의 cmake 셋, 루트에 작업 공간·CMakeLists가 생기면 하위 구성 없음). 실제 도구(`test_tools`의 `cargo_하위_폴더_패키지를…`, 로컬 Windows): 자동 구성 `cargo run (native)`를 그 폴더에서 돌려 빌드하고, 작업 폴더의 파일을 읽어 찍는다. CMake는 실제로 돌리지 않았다(같은 길이다).
+  - 한계: 가져온(vendored) 남의 프로젝트(`third_party/x/CMakeLists.txt` 등)도 루트가 같은 도구가 아니면 구성이 생긴다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
     - `detect`를 폴더 하나의 `detect_in`으로 나눴다. `subdir_configs`가 한 단계 아래 폴더마다 이것을 불러 그 폴더를 작업 폴더로, 이름 끝에 `(backend)`를 붙여 더한다(`subdir_python`을 바꿨다).
     - 하위 폴더에서는 Maven·Go·Python만 본다. 루트가 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go 모듈의 하위 패키지는 루트 구성이 돌린다). Maven의 디버그 실행(`tomcat7:run`의 `MAVEN_OPTS` 등)·래퍼(`mvnw`)도 그 폴더 기준이다.
   - 검증: 단위 시험(하위 Maven의 실행·디버그·package·test, 하위 Go, 하위 Rust·Gradle은 안 봄, 루트와 같은 도구의 하위 폴더는 안 봄). 실제 도구(`test_tools`): `maven_하위_폴더_프로젝트를…`은 자동 구성으로 `backend/`에서 Maven을 돌려 루트에서 보고서를 찾고 실패한 테스트의 파일·줄을 잇는다(로컬 Windows, Maven 오프라인). `go_하위_폴더_모듈을…`은 로컬 PC에 Go가 없어 CI(`full`, 3개 OS)가 처음 본다.
-  - 한계: 한 단계 아래만 본다(뒤에 백로그 "더 깊은 하위 폴더 프로젝트"(2026-12-01)에서 두 단계로 넓혔다). Gradle·Cargo·CMake·composer는 하위 폴더에서 보지 않는다(Gradle은 루트의 설정 파일이 하위 프로젝트를 묶는 관례라 섞이기 쉽다. 뒤에 백로그 "하위 폴더 Gradle 프로젝트"(2026-12-02)에서 설정 파일이 있는 따로 선 빌드만 더했다).
+  - 한계: 한 단계 아래만 본다(뒤에 백로그 "더 깊은 하위 폴더 프로젝트"(2026-12-01)에서 두 단계로 넓혔다). Gradle·Cargo·CMake·composer는 하위 폴더에서 보지 않는다(Gradle은 루트의 설정 파일이 하위 프로젝트를 묶는 관례라 섞이기 쉽다. 뒤에 백로그 "하위 폴더 Gradle 프로젝트"(2026-12-02)에서 설정 파일이 있는 따로 선 빌드만 더했다. Cargo·CMake는 "하위 폴더 Cargo·CMake 프로젝트"(2026-12-02)에서 더했다).
   - 확인하지 못한 것: 실제 앱 창.
 
 - 살폈지만 넣지 않은 것: 임베디드(MCU 플래시·시리얼 모니터·장비 설정 파일), 프레임워크별 지원(React·Vue·Angular 등, JS·TS 언어 서버로 기본은 된다), 린터 개별 연동(언어 서버나 저장 시 작업으로 된다), 원격 개발·컨테이너·SFTP 배포, 로컬 AI 완성 모델, 계정 기반 설정 동기화. egov 개발과 거리가 멀거나 크기에 비해 쓰임이 적다.

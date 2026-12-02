@@ -253,8 +253,9 @@ pub fn detect(root: &Path) -> Vec<RunConfig> {
 }
 
 /// `root` 폴더 하나의 구성(`python`은 그 폴더에서 돌릴 Python). `top`이 있으면 `root`는 그 아래 폴더라
-/// Maven·Go·Python·Node만 보고, `top`이 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go
-/// 모듈의 하위 패키지, npm 작업 공간의 패키지는 루트 구성이 돌린다). Python은 표시 파일이 있어야 한다.
+/// composer는 보지 않고, `top`이 같은 도구의 프로젝트면 그 도구는 건너뛴다(다중 모듈 Maven의 모듈, Go 모듈의
+/// 하위 패키지, npm·Cargo 작업 공간의 멤버는 루트 구성이 돌린다). Python은 표시 파일이, Gradle은 설정 파일이
+/// 있어야 한다.
 fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
     let whole = top.is_none();
     let top_has = |name: &str| top.is_some_and(|t| t.join(name).is_file());
@@ -264,7 +265,8 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
     // 디버거가 붙을 수 있게 띄우는 실행. 같은 명령의 보통 실행 바로 뒤에 둔다.
     let mut debug_runs: Vec<RunConfig> = Vec::new();
 
-    if whole && has("Cargo.toml") {
+    // Cargo·CMake는 루트가 같은 도구면 하위 폴더를 보지 않는다(작업 공간의 멤버, add_subdirectory로 묶은 폴더).
+    if has("Cargo.toml") && !top_has("Cargo.toml") {
         commands.extend(["cargo run", "cargo test", "cargo build"].map(String::from));
     }
     if has("go.mod") && !top_has("go.mod") {
@@ -346,7 +348,7 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
         }
         commands.extend(["build", "test"].map(|task| format!("{gradle} {task}")));
     }
-    if whole && has("CMakeLists.txt") {
+    if has("CMakeLists.txt") && !top_has("CMakeLists.txt") {
         commands.extend(
             [
                 "cmake -S . -B build",
@@ -445,7 +447,7 @@ pub(crate) fn python_project(dir: &Path) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
-/// 하위 폴더의 Maven·Go·Python·Node 프로젝트(`detect_in`, 화면과 나눈 `backend/`, 묶음 폴더 아래의
+/// 하위 폴더의 프로젝트(Maven·Gradle·Go·Python·Node·deno·Cargo·CMake, `detect_in`, 화면과 나눈 `backend/`, 묶음 폴더 아래의
 /// `services/api/` 등). 두 단계 아래까지 보되, 프로젝트인 폴더 아래로는 내려가지 않는다. 그 폴더를 작업 폴더로
 /// 돌리고 이름 끝에 루트 기준 경로를 붙인다. Python은 표시 파일(`pyproject.toml` 등)이 있어야 하고(`main.py`만
 /// 있는 폴더는 잡음이라 보지 않는다), 그 폴더의 가상 환경, 없으면 루트의 가상 환경(`../.venv/...`), 없으면
@@ -852,7 +854,7 @@ mod tests {
                 ("backend/pom.xml", "<plugin>tomcat7-maven-plugin</plugin>"),
                 ("server/go.mod", "module example.com/server\n"),
                 ("server/sub/build.gradle", ""),
-                ("tool/Cargo.toml", "[package]"),
+                ("tool/composer.json", r#"{"scripts": {"lint": "phpcs"}}"#),
             ],
         );
         let configs = detect(&dir);
@@ -884,7 +886,7 @@ mod tests {
                 "go build ./... (server)"
             ]
         );
-        // Rust·Gradle 등 그 밖의 도구는 하위 폴더에서 보지 않는다.
+        // composer는 하위 폴더에서 보지 않고, 설정 파일 없는 Gradle(`server/sub`)은 Go 프로젝트 아래라 내려가지 않는다.
         assert!(at("tool").is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1069,6 +1071,45 @@ mod tests {
         assert!(at("lib").is_empty());
         // 루트가 Gradle 빌드면 하위 폴더의 설정 파일(포함 빌드 등)은 루트 구성이 돌린다.
         std::fs::write(dir.join("settings.gradle"), "includeBuild 'backend'").unwrap();
+        assert!(detect(&dir).iter().all(|c| c.cwd.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 하위_폴더의_cargo_cmake_프로젝트는_루트가_같은_도구가_아닐_때_그_폴더에서_돌린다() {
+        let dir = project(
+            "subdir-cargo-cmake",
+            &[
+                ("package.json", "{}"),
+                ("native/Cargo.toml", "[package]\nname = \"native\""),
+                ("engine/CMakeLists.txt", "project(engine)"),
+            ],
+        );
+        let configs = detect(&dir);
+        let at = |cwd: &str| -> Vec<String> {
+            configs
+                .iter()
+                .filter(|c| c.cwd.as_deref() == Some(Path::new(cwd)))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            at("native"),
+            [
+                "cargo run (native)",
+                "cargo test (native)",
+                "cargo build (native)"
+            ]
+        );
+        assert_eq!(at("engine").len(), 3);
+        assert!(at("engine")[0].starts_with("cmake -S . -B build"));
+        // 루트가 Cargo 작업 공간·CMake 빌드면 하위 폴더는 그 멤버·하위 디렉터리라 보지 않는다.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"native\"]",
+        )
+        .unwrap();
+        std::fs::write(dir.join("CMakeLists.txt"), "add_subdirectory(engine)").unwrap();
         assert!(detect(&dir).iter().all(|c| c.cwd.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
