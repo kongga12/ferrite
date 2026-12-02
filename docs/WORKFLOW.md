@@ -2739,7 +2739,7 @@
     - 잠금 파일로 관리자를 고른다(`pnpm-lock.yaml` → `pnpm run`, `yarn.lock` → `yarn run`, 없으면 `npm run`).
     - 위 "하위 폴더의 Go·Maven 프로젝트"처럼 한 단계 아래 폴더(`frontend/`)도 본다. 루트에 `package.json`이 있으면 하위 폴더는 보지 않는다(npm 작업 공간의 패키지는 루트에서 돌린다).
   - 검증: 단위 시험(앞뒤 단계 빼기, pnpm 잠금 파일, `frontend/`의 yarn, 스크립트 없는 `package.json`, 루트가 Node인 하위 폴더). 실제(로컬 Windows, npm 11): `frontend/`에서 앱과 같은 `cmd /d /s /c`로 `npm run hello`가 그 폴더에서 돌고 `prehello`를 먼저 돌린다.
-  - 한계: bun·deno는 알아보지 않는다. 스크립트가 많으면 구성 목록도 길어진다.
+  - 한계: bun·deno는 알아보지 않는다(bun은 뒤에 백로그 "bun 잠금 파일"(2026-12-02)에서 더했다). 스크립트가 많으면 구성 목록도 길어진다.
   - 확인하지 못한 것: 실제 앱 창, Linux·macOS 셸.
 - [x] Python 앱 시험 시간 초과 진단(2026-12-01) — 작음
   - 까닭: 앱 시험 `디버그로_중단점에서_멈추고_변수를_보고_이어_간다`(debugpy)와 `노트북_셀을_커널로_실행해_출력을_노트북에_쓴다`(Jupyter 커널)가 CI ubuntu에서 두 번(PR #77, #167) 함께 시간 초과했으나, 실패 메시지에 Python이 늦은 까닭이 남지 않았다(위 "바쁜 기계에서 줄 비교…"의 함께 본 것).
@@ -2801,6 +2801,12 @@
   - 까닭: 위 "하위 폴더의 디버그 구성"의 Java main 작업 폴더(가장 가까운 `pom.xml`·`build.gradle` 폴더)는 단위 시험으로만 보았다. Python은 위 "하위 폴더 디버그의 실제 debugpy 시험"에서 보았다.
   - 고침(시험만): 실제 어댑터 시험 `java_debug로_하위_폴더_maven_프로젝트의_main을_그_폴더에서_디버그한다`. 루트(`package.json`만)와 `services/api/`(의존 없는 `pom.xml`, `greeting.txt`)로 jdt.ls를 루트에 띄우고, F5 자동 구성(`detect` → `resolved_arguments` → `JavaStart`)으로 `demo.Main`을 띄워 중단점에서 작업 폴더 이름(`api`)과 상대 경로로 읽은 파일 내용을 본다. 자동 구성의 `cwd`가 `<루트>/services/api`인지도 본다.
   - 검증: 빌드·clippy. 로컬에서 돌리면 jdt.ls(약 51MB)를 받으므로 돌리지 않았고, CI(`adapters`, 3개 OS)가 처음 본다.
+  - CI: 수동 `adapters`(46779620231) 3개 OS 통과.
+- [x] bun 잠금 파일(2026-12-02) — 아주 작음
+  - 까닭: 위 "npm 스크립트 실행 구성"은 pnpm·yarn 잠금 파일만 알아보아, bun으로 깐 프로젝트도 `npm run`으로 돌렸다.
+  - 고침(`run.rs`): `bun.lock`(bun 1.2부터의 글 잠금 파일)·`bun.lockb`(그 전의 바이너리)가 있으면 `bun run`. 고르는 차례는 pnpm, yarn, bun, 없으면 npm.
+  - 검증: 단위 시험(두 잠금 파일). 실제(로컬 Windows, bun 1.3.10): `frontend/`에서 앱과 같은 `cmd /d /s /c`로 `bun run hello`가 그 폴더에서 돌고 `prehello`·`posthello`도 알아서 돌린다(앞뒤 단계를 구성에서 빼는 규칙이 bun에도 맞다).
+  - 한계: deno(`deno.json`의 tasks)는 알아보지 않는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

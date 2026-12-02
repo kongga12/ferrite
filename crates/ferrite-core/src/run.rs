@@ -357,11 +357,17 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
         commands.extend(python_commands(root, python));
     }
     if has("package.json") && !top_has("package.json") {
-        // 잠금 파일로 패키지 관리자를 고른다(`pnpm run`·`yarn run`도 같은 꼴이다).
-        let manager = [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn")]
-            .into_iter()
-            .find(|(lock, _)| has(lock))
-            .map_or("npm", |(_, manager)| manager);
+        // 잠금 파일로 패키지 관리자를 고른다(`pnpm run`·`yarn run`·`bun run`도 같은 꼴이다). bun은 1.2부터
+        // 글 잠금 파일(`bun.lock`), 그 전에는 바이너리(`bun.lockb`)를 둔다.
+        let manager = [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+        ]
+        .into_iter()
+        .find(|(lock, _)| has(lock))
+        .map_or("npm", |(_, manager)| manager);
         commands.extend(
             npm_scripts(&read("package.json"))
                 .into_iter()
@@ -892,6 +898,11 @@ mod tests {
                 "npm run test"
             ]
         );
+        for (lock, run) in [("bun.lockb", "bun run dev"), ("bun.lock", "bun run dev")] {
+            std::fs::write(dir.join(lock), "").unwrap();
+            assert!(names(&detect(&dir)).contains(&run), "{lock}");
+            std::fs::remove_file(dir.join(lock)).unwrap();
+        }
         std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
         assert!(names(&detect(&dir)).contains(&"pnpm run dev"));
         std::fs::remove_dir_all(&dir).unwrap();
