@@ -14,9 +14,16 @@ use ropey::Rope;
 /// 읽은 파일이 바뀌었는지 보는 간격.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 
-/// egov 룰셋 파일을 프로젝트 루트에 쓰고(있으면 사용자가 고쳤을 수 있어 둔다) pom.xml에 그 룰셋을 더한다.
-fn add_egov_ruleset(root: &Path) -> Result<String, String> {
-    let file = root.join(egov_pmd::FILE);
+/// egov 룰셋을 넣을 Maven 프로젝트들: 연 폴더나, 화면과 나눈 `backend/`·다중 모듈의 모듈.
+fn maven_projects(root: &Path) -> Vec<PathBuf> {
+    let mut projects = ferrite_codegen::project::java_projects(root);
+    projects.retain(|project| project.join("pom.xml").is_file());
+    projects
+}
+
+/// egov 룰셋 파일을 프로젝트 폴더에 쓰고(있으면 사용자가 고쳤을 수 있어 둔다) 그 pom.xml에 룰셋을 더한다.
+fn add_egov_ruleset(project: &Path, root: &Path) -> Result<String, String> {
+    let file = project.join(egov_pmd::FILE);
     let kept = file.exists();
     if !kept {
         std::fs::write(&file, egov_pmd::RULESET)
@@ -27,7 +34,7 @@ fn add_egov_ruleset(root: &Path) -> Result<String, String> {
     } else {
         format!("{}을 넣었습니다.", egov_pmd::FILE)
     };
-    let pom = root.join("pom.xml");
+    let pom = project.join("pom.xml");
     let text = std::fs::read(&pom)
         .map_err(|e| format!("{wrote} pom.xml을 읽지 못했습니다: {e}"))
         .and_then(|bytes| {
@@ -42,8 +49,13 @@ fn add_egov_ruleset(root: &Path) -> Result<String, String> {
         }
         PomEdit::Already => "pom.xml은 이미 이 룰셋을 씁니다.",
     };
+    let (name, place) = if project == root {
+        (String::new(), "")
+    } else {
+        (format!("({})", shown(project, root)), "그 폴더에서 ")
+    };
     Ok(format!(
-        "egov 룰셋: {wrote} {pom_done} PMD를 돌린 뒤 SARIF를 불러오세요."
+        "egov 룰셋{name}: {wrote} {pom_done} {place}PMD를 돌린 뒤 SARIF를 불러오세요."
     ))
 }
 
@@ -64,6 +76,8 @@ pub struct SarifPanel {
     /// 프로젝트에서 찾은 SARIF 파일과 고른 것.
     candidates: Vec<PathBuf>,
     chosen: usize,
+    /// egov 룰셋을 넣을 수 있는 Maven 프로젝트들.
+    maven: Vec<PathBuf>,
     /// 후보를 찾은 프로젝트 루트(바뀌면 다시 찾는다).
     searched: Option<PathBuf>,
     checked: Option<Instant>,
@@ -76,6 +90,14 @@ impl SarifPanel {
 
     pub fn findings(&self) -> &[Finding] {
         &self.findings
+    }
+
+    /// 프로젝트의 SARIF 파일과 Maven 프로젝트를 찾는다.
+    fn search(&mut self, root: &Path) {
+        self.candidates = sarif::candidates(root);
+        self.chosen = 0;
+        self.maven = maven_projects(root);
+        self.searched = Some(root.to_path_buf());
     }
 
     fn load(&mut self, path: &Path, root: &Path) {
@@ -147,9 +169,7 @@ impl SarifPanel {
             return None;
         };
         if self.searched.as_deref() != Some(root) {
-            self.candidates = sarif::candidates(root);
-            self.chosen = 0;
-            self.searched = Some(root.to_path_buf());
+            self.search(root);
         }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("SARIF");
@@ -185,11 +205,10 @@ impl SarifPanel {
             }
             if ui
                 .small_button("찾기")
-                .on_hover_text("프로젝트의 SARIF 파일을 다시 찾는다")
+                .on_hover_text("프로젝트의 SARIF 파일(과 pom.xml)을 다시 찾는다")
                 .clicked()
             {
-                self.candidates = sarif::candidates(root);
-                self.chosen = 0;
+                self.search(root);
             }
             if ui
                 .add_enabled(self.file.is_some(), egui::Button::new("지우기"))
@@ -200,17 +219,41 @@ impl SarifPanel {
                 self.status = None;
                 self.generation += 1;
             }
-            if root.join("pom.xml").is_file()
-                && ui
-                    .button("egov 룰셋 넣기")
-                    .on_hover_text(format!(
-                        "PMD 7용 egov 표준 점검 룰셋(44개 규칙)을 {}로 쓰고, pom.xml의 \
-                         maven-pmd-plugin 설정에 <rulesets>를 더합니다.",
-                        egov_pmd::FILE
-                    ))
-                    .clicked()
-            {
-                self.status = Some(match add_egov_ruleset(root) {
+            let mut target = None;
+            if !self.maven.is_empty() {
+                let label = "egov 룰셋 넣기";
+                let button = match self.maven.as_slice() {
+                    [project] => {
+                        let button = ui.button(label);
+                        target = button.clicked().then(|| project.clone());
+                        button
+                    }
+                    // 여럿이면 어느 프로젝트에 넣을지 고른다.
+                    projects => {
+                        ui.menu_button(label, |ui| {
+                            for project in projects {
+                                let name = if project == root {
+                                    "연 폴더".to_owned()
+                                } else {
+                                    shown(project, root)
+                                };
+                                if ui.button(name).clicked() {
+                                    target = Some(project.clone());
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                    }
+                };
+                button.on_hover_text(format!(
+                    "PMD 7용 egov 표준 점검 룰셋(44개 규칙)을 {}로 쓰고, pom.xml의 \
+                     maven-pmd-plugin 설정에 <rulesets>를 더합니다.",
+                    egov_pmd::FILE
+                ));
+            }
+            if let Some(project) = target {
+                self.status = Some(match add_egov_ruleset(&project, root) {
                     Ok(text) => (text, false),
                     Err(e) => (e, true),
                 });
