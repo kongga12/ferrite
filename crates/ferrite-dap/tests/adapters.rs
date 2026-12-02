@@ -368,6 +368,32 @@ fn codelldb를_설치해_rust를_디버그한다() {
     assert_locals(&locals_at_breakpoint(
         &adapter, "codelldb", arguments, &source, 3,
     ));
+
+    // 하위 폴더 작업 공간(`native/`)의 패키지: F5의 자동 구성이 빌드한 실행 파일을 띄우고, 중단점은 연 파일의 경로로 건다.
+    let native = project.join("native");
+    let main = native.join("crates/cli/src/main.rs");
+    std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+    std::fs::write(
+        native.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        native.join("crates/cli/Cargo.toml"),
+        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::copy(&source, &main).unwrap();
+    let config = &ferrite_core::debug_config::detect(Some(&main), &project)[0];
+    let built = shell(config.build.as_deref().unwrap())
+        .current_dir(&project)
+        .status()
+        .unwrap();
+    assert!(built.success(), "{:?}", config.build);
+    let arguments = config.resolved_arguments(&project, Some(&main)).unwrap();
+    assert_locals(&locals_at_breakpoint(
+        &adapter, "codelldb", arguments, &main, 3,
+    ));
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }

@@ -3119,6 +3119,84 @@ fn cargo_하위_폴더_패키지를_그_폴더에서_돌린다() {
 }
 
 #[test]
+#[ignore = "cargo로 의존 없는 작업 공간을 빌드해 돌린다"]
+fn cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다() {
+    if !require("cargo --version") {
+        return;
+    }
+    // 하위 폴더 `native/`의 작업 공간: 실행 파일 둘(이름을 바꾼 것과 src/bin)을 둔 패키지와 라이브러리 패키지.
+    let root = temp_dir("cargo-debug");
+    let native = root.join("native");
+    let show = "fn main() {\n    println!(\"{} {}\", NAME, core_lib::note());\n}\n";
+    for (file, text) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n".to_owned(),
+        ),
+        ("greeting.txt", "hello\n".to_owned()),
+        (
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"renamed\"\npath = \"src/main.rs\"\n\n[dependencies]\ncore_lib = { path = \"../core\" }\n"
+                .to_owned(),
+        ),
+        (
+            "crates/cli/src/main.rs",
+            format!("const NAME: &str = \"main\";\n{show}"),
+        ),
+        (
+            "crates/cli/src/bin/extra.rs",
+            format!("const NAME: &str = \"extra\";\n{show}"),
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+        ),
+        (
+            "crates/core/src/lib.rs",
+            "pub fn note() -> String {\n    std::fs::read_to_string(\"greeting.txt\").unwrap_or_default().trim().to_owned()\n}\n"
+                .to_owned(),
+        ),
+    ] {
+        let path = native.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    // 구성의 빌드 명령을 돌리고, 구성의 작업 폴더에서 그 프로그램을 띄운다.
+    let output = |root: &Path, file: &Path| -> Vec<String> {
+        ferrite_core::debug_config::detect(Some(file), root)
+            .iter()
+            .map(|config| {
+                let (ok, _) = run(root, config.build.as_deref().unwrap());
+                assert!(ok, "{:?}", config.build);
+                let arguments = config.resolved_arguments(root, Some(file)).unwrap();
+                let output = std::process::Command::new(arguments["program"].as_str().unwrap())
+                    .current_dir(arguments["cwd"].as_str().unwrap())
+                    .output()
+                    .unwrap_or_else(|e| panic!("{arguments}: {e}"));
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        output(&root, &native.join("crates/cli/src/main.rs")),
+        ["main hello"]
+    );
+    assert_eq!(
+        output(&root, &native.join("crates/cli/src/bin/extra.rs")),
+        ["extra hello"]
+    );
+    assert_eq!(
+        output(&root, &native.join("crates/core/src/lib.rs")),
+        ["main hello", "extra hello"],
+        "라이브러리의 파일이면 작업 공간의 실행 파일들"
+    );
+    // 작업 공간의 패키지 폴더만 열었을 때: 작업 폴더는 그 폴더라 greeting.txt가 없다.
+    let cli = native.join("crates/cli");
+    assert_eq!(output(&cli, &cli.join("src/main.rs")), ["main"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "Gradle로 의존 없는 Java 프로젝트를 빌드한다. Java 17 이상과 gradle이 필요하다"]
 fn gradle_하위_폴더_빌드를_그_폴더에서_돌린다() {
     if !require("gradle --version") {

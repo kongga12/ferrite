@@ -260,28 +260,51 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                 "justMyCode": true,
             }),
         )],
-        // cargo가 만드는 기본 실행 파일(패키지 이름)을 빌드한 뒤 띄운다.
-        Some("rs") => cargo_package(root)
-            .map(|package| {
-                let program = format!(
-                    "${{workspaceFolder}}/target/debug/{package}{}",
-                    std::env::consts::EXE_SUFFIX
-                );
+        // cargo로 실행 파일을 빌드한 뒤 띄운다. 실행 구성(`cargo run`)과 같은 폴더에서 빌드하고 띄운다: 작업 공간의
+        // 폴더(`.cargo/config.toml`·`rust-toolchain.toml`을 거기서부터 찾는다), 그것이 연 폴더 위에 있으면 연 폴더.
+        Some("rs") => crate::cargo::bins(root, file)
+            .into_iter()
+            .map(|bin| {
+                let inside = bin.workspace.starts_with(root);
+                let base = if inside {
+                    bin.workspace.as_path()
+                } else {
+                    root
+                };
+                let target = if inside {
+                    workspace_path(root, base)
+                } else {
+                    bin.workspace.to_string_lossy().into_owned()
+                };
+                let enter = match base.strip_prefix(root) {
+                    Ok(dir) if !dir.as_os_str().is_empty() => {
+                        format!("cd \"{}\" && ", dir.to_string_lossy().replace('\\', "/"))
+                    }
+                    _ => String::new(),
+                };
+                let package = if bin.dir == base {
+                    String::new()
+                } else {
+                    format!("-p {} ", bin.package)
+                };
                 DebugConfig {
-                    build: Some("cargo build".into()),
+                    build: Some(format!("{enter}cargo build {package}--bin {}", bin.name)),
                     ..config(
-                        format!("Rust: {package} (cargo build 후)"),
+                        format!("Rust: {} (cargo build 후)", bin.name),
                         "codelldb",
                         json!({
-                            "program": program,
+                            "program": format!(
+                                "{target}/target/debug/{}{}",
+                                bin.name,
+                                std::env::consts::EXE_SUFFIX
+                            ),
                             "args": [],
-                            "cwd": "${workspaceFolder}",
+                            "cwd": workspace_path(root, base),
                             "sourceLanguages": ["rust"],
                         }),
                     )
                 }
             })
-            .into_iter()
             .collect(),
         // java-debug(jdt.ls 번들): 메인 클래스·클래스패스는 시작할 때 jdt.ls에 묻는다. 톰캣·Boot는 실행의
         // "디버그 5005"로 띄운 뒤 붙는다.
@@ -491,17 +514,6 @@ fn browser() -> (&'static str, &'static str) {
     }
 }
 
-/// Cargo.toml의 패키지 이름. 패키지가 없는 작업 공간이면 None.
-fn cargo_package(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    let manifest: toml::Table = toml::from_str(&text).ok()?;
-    manifest
-        .get("package")?
-        .get("name")?
-        .as_str()
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,13 +587,15 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("ferrite-debug-detect-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        // 패키지가 없으면(작업 공간 Cargo.toml만) Rust 구성은 만들지 않는다.
+        // 띄울 실행 파일이 없으면 Rust 구성은 만들지 않는다.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
         std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
         assert!(detect(Some(&root.join("src/main.rs")), &root).is_empty());
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"my-app\"\n").unwrap();
         let rust = &detect(Some(&root.join("src/main.rs")), &root)[0];
         assert_eq!(rust.adapter, "codelldb");
-        assert_eq!(rust.build.as_deref(), Some("cargo build"));
+        assert_eq!(rust.build.as_deref(), Some("cargo build --bin my-app"));
         let program = rust.resolved_arguments(&root, None).unwrap()["program"]
             .as_str()
             .unwrap()
@@ -615,6 +629,81 @@ mod tests {
         assert_eq!(
             arguments["env"]["XDEBUG_CONFIG"], "client_port=${port}",
             "어댑터가 바꿀 변수는 그대로 둔다"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 작업_공간과_하위_폴더의_rust는_그_폴더에서_빌드해_띄운다() {
+        let root = std::env::temp_dir().join(format!("ferrite-debug-rust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (file, text) in [
+            ("package.json", "{}"),
+            (
+                "my native/Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\n",
+            ),
+            (
+                "my native/crates/cli/Cargo.toml",
+                "[package]\nname = \"cli\"\n",
+            ),
+            ("my native/crates/cli/src/main.rs", ""),
+            (
+                "my native/crates/core/Cargo.toml",
+                "[package]\nname = \"core\"\n",
+            ),
+            ("my native/crates/core/src/lib.rs", ""),
+            ("tool/Cargo.toml", "[package]\nname = \"tool\"\n"),
+            ("tool/src/main.rs", ""),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let made = |root: &Path, file: &str| {
+            let configs = detect(Some(&root.join(file)), root);
+            assert_eq!(configs.len(), 1, "{file}");
+            let arguments = configs[0].resolved_arguments(root, None).unwrap();
+            let path = |key: &str| Path::new(arguments[key].as_str().unwrap()).to_path_buf();
+            (
+                configs[0].build.clone().unwrap(),
+                path("program"),
+                path("cwd"),
+            )
+        };
+        let program = |dir: &Path, name: &str| {
+            dir.join("target/debug")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        };
+        let native = root.join("my native");
+        // 실행 파일의 소스도, 라이브러리의 파일도 작업 공간의 실행 파일로.
+        for file in ["crates/cli/src/main.rs", "crates/core/src/lib.rs"] {
+            assert_eq!(
+                made(&root, &format!("my native/{file}")),
+                (
+                    "cd \"my native\" && cargo build -p cli --bin cli".to_owned(),
+                    program(&native, "cli"),
+                    native.clone()
+                )
+            );
+        }
+        assert_eq!(
+            made(&root, "tool/src/main.rs"),
+            (
+                "cd \"tool\" && cargo build --bin tool".to_owned(),
+                program(&root.join("tool"), "tool"),
+                root.join("tool")
+            )
+        );
+        // 작업 공간의 패키지 폴더만 열면 거기서 빌드하고, 결과는 위의 작업 공간에 있다.
+        let cli = native.join("crates/cli");
+        assert_eq!(
+            made(&cli, "src/main.rs"),
+            (
+                "cargo build --bin cli".to_owned(),
+                program(&native, "cli"),
+                cli.clone()
+            )
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
