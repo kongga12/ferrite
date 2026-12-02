@@ -1,7 +1,8 @@
 name: 예약 실행 알림
 
-# 주간 예약 실행(CI·디버그 어댑터·언어 서버)이 실패·취소되면 이슈로 알린다. 예약 실행은 아무도 보지 않아
-# 2026-11-08·11-15 실패와 11-29 취소(그 때문에 main 캐시가 낡았다)를 모르고 지나갔다.
+# 주간 예약 실행(CI·디버그 어댑터·언어 서버)이 실패·취소되면 이슈로 알리고, 다시 성공하면 그 이슈를 닫는다.
+# 예약 실행은 아무도 보지 않아 2026-11-08·11-15 실패와 11-29 취소(그 때문에 main 캐시가 낡았다)를 모르고
+# 지나갔다.
 # workflow_run은 기본 가지(main)에 있는 이 파일로만 돈다. 수동 실행은 지난 실행 번호로 알림을 미리 본다.
 on:
   workflow_run:
@@ -26,7 +27,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'schedule' &&
-       contains(fromJSON('["failure", "cancelled", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion))
+       contains(fromJSON('["success", "failure", "cancelled", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
