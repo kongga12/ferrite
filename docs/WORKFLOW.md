@@ -2807,6 +2807,10 @@
   - 고침(`run.rs`): `bun.lock`(bun 1.2부터의 글 잠금 파일)·`bun.lockb`(그 전의 바이너리)가 있으면 `bun run`. 고르는 차례는 pnpm, yarn, bun, 없으면 npm.
   - 검증: 단위 시험(두 잠금 파일). 실제(로컬 Windows, bun 1.3.10): `frontend/`에서 앱과 같은 `cmd /d /s /c`로 `bun run hello`가 그 폴더에서 돌고 `prehello`·`posthello`도 알아서 돌린다(앞뒤 단계를 구성에서 빼는 규칙이 bun에도 맞다).
   - 한계: deno(`deno.json`의 tasks)는 알아보지 않는다.
+- [x] Eclipse .project 하위 프로젝트(2026-12-02) — 작음
+  - 까닭: 위 "하위 폴더의 디버그 구성"은 Java main의 작업 폴더를 `pom.xml`·`build.gradle(.kts)`로만 골랐다. egov 프로젝트에 흔한, 빌드 도구 없이 `.project`·`.classpath`만 둔 Eclipse 프로젝트가 하위 폴더에 있으면 루트로 띄웠다.
+  - 고침(`debug_config::detect`): Java 표시 파일에 `.project`를 더했다.
+  - 검증: 단위 시험(`legacy/web/.project`의 Java 파일은 `legacy/web`). 실제 어댑터 시험을 Maven·Eclipse 둘로 나눴다(`java_debug로_하위_폴더_eclipse_프로젝트의_main을…`: `services/api/`에 `.project`·`.classpath`만 두고 jdt.ls를 루트로 띄워 F5 자동 구성으로 띄운다). jdt.ls가 하위 폴더의 Eclipse 프로젝트를 읽는지는 이 시험이 처음 본다. 로컬은 jdt.ls 받기라 돌리지 않았고 CI(`adapters`, 3개 OS)가 처음 본다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

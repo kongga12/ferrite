@@ -700,25 +700,62 @@ fn java_debug를_jdtls에_실어_java를_디버그한다() {
 #[test]
 #[ignore = "jdt.ls(약 51MB)와 java-debug(약 3MB), Maven 플러그인(Maven Central)을 받는다. Java 21 이상이 필요하다"]
 fn java_debug로_하위_폴더_maven_프로젝트의_main을_그_폴더에서_디버그한다() {
-    if !require("Java 21", ferrite_lsp::java::find_java().is_ok()) {
-        return;
+    if require("Java 21", ferrite_lsp::java::find_java().is_ok()) {
+        java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버그한다(false);
     }
-    // 화면(루트)과 나눈 하위 폴더의 Maven 프로젝트. jdt.ls는 루트로 띄우고 하위 pom을 읽는다. F5의 자동 구성
-    // (Java: 현재 파일(main))은 그 폴더를 작업 폴더로 띄운다(상대 경로 파일을 읽는다).
-    let (servers, project) = (temp_dir("java-subdir-servers"), temp_dir("java-subdir"));
+}
+
+#[test]
+#[ignore = "jdt.ls(약 51MB)와 java-debug(약 3MB)를 받는다. Java 21 이상이 필요하다"]
+fn java_debug로_하위_폴더_eclipse_프로젝트의_main을_그_폴더에서_디버그한다() {
+    if require("Java 21", ferrite_lsp::java::find_java().is_ok()) {
+        java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버그한다(true);
+    }
+}
+
+/// 화면(루트)과 나눈 하위 폴더(`services/api`)의 Java 프로젝트: Maven, 또는 빌드 도구 없이 `.project`·
+/// `.classpath`만 둔 Eclipse 프로젝트(egov에 흔하다). jdt.ls는 루트로 띄우고 하위 프로젝트를 읽는다. F5의
+/// 자동 구성(Java: 현재 파일(main))은 그 폴더를 작업 폴더로 띄운다(상대 경로 파일을 읽는다).
+fn java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버그한다(
+    eclipse: bool,
+) {
+    let name = if eclipse {
+        "java-subdir-eclipse"
+    } else {
+        "java-subdir"
+    };
+    let (servers, project) = (temp_dir(&format!("{name}-servers")), temp_dir(name));
     std::fs::write(project.join("package.json"), "{}").unwrap();
     let api = project.join("services").join("api");
-    std::fs::create_dir_all(api.join("src/main/java/demo")).unwrap();
-    std::fs::write(
-        api.join("pom.xml"),
-        "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>\
-         <groupId>demo</groupId><artifactId>api</artifactId><version>1.0</version>\
-         <properties><maven.compiler.release>17</maven.compiler.release>\
-         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties></project>\n",
-    )
-    .unwrap();
+    let sources = api.join(if eclipse { "src" } else { "src/main/java" });
+    std::fs::create_dir_all(sources.join("demo")).unwrap();
+    if eclipse {
+        std::fs::write(
+            api.join(".project"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription><name>api</name><comment></comment><projects></projects>\
+             <buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name><arguments></arguments></buildCommand></buildSpec>\
+             <natures><nature>org.eclipse.jdt.core.javanature</nature></natures></projectDescription>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            api.join(".classpath"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
+             <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
+             <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+        )
+        .unwrap();
+    } else {
+        std::fs::write(
+            api.join("pom.xml"),
+            "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>\
+             <groupId>demo</groupId><artifactId>api</artifactId><version>1.0</version>\
+             <properties><maven.compiler.release>17</maven.compiler.release>\
+             <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties></project>\n",
+        )
+        .unwrap();
+    }
     std::fs::write(api.join("greeting.txt"), "hello\n").unwrap();
-    let source = api.join("src/main/java/demo/Main.java");
+    let source = sources.join("demo/Main.java");
     let text = "package demo;\n\nimport java.nio.file.Files;\nimport java.nio.file.Path;\n\npublic class Main {\n    static int add(int a, int b) throws Exception {\n        int total = a + b;\n        String cwd = Path.of(\"\").toAbsolutePath().getFileName().toString();\n        String note = Files.readString(Path.of(\"greeting.txt\")).strip();\n        return total;\n    }\n\n    public static void main(String[] args) throws Exception {\n        int y = add(41, 1);\n        System.out.println(\"결과 \" + y);\n        Thread.sleep(4000);\n    }\n}\n";
     std::fs::write(&source, text).unwrap();
 

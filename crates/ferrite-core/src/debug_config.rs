@@ -296,8 +296,10 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                 "Java: 현재 파일(main)".into(),
                 "java-debug",
                 json!({
+                    // Maven·Gradle 프로젝트와, 빌드 도구 없이 `.project`·`.classpath`만 둔 Eclipse 프로젝트
+                    // (egov 프로젝트에 흔하다).
                     "cwd": project_dir(&|dir| {
-                        ["pom.xml", "build.gradle", "build.gradle.kts"]
+                        ["pom.xml", "build.gradle", "build.gradle.kts", ".project"]
                             .iter()
                             .any(|name| dir.join(name).is_file())
                     }),
@@ -517,6 +519,7 @@ mod tests {
         for file in [
             "backend/requirements.txt",
             "services/api/pom.xml",
+            "legacy/web/.project",
             "tools/x.txt",
         ] {
             let path = root.join(file);
@@ -537,6 +540,11 @@ mod tests {
         assert_eq!(
             cwd("services/api/src/main/java/com/example/Main.java"),
             under("services/api")
+        );
+        assert_eq!(
+            cwd("legacy/web/src/egovframework/Main.java"),
+            under("legacy/web"),
+            "Eclipse 프로젝트(.project)"
         );
         // 표시 파일이 없거나(tools) 다른 언어의 것뿐이면 루트.
         let root_text = root.to_string_lossy().into_owned();
