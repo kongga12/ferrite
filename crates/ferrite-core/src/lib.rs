@@ -7,6 +7,7 @@ pub mod egov_pmd;
 pub mod files;
 pub mod fs_ops;
 pub mod git;
+pub mod jsonc;
 pub mod jsp;
 pub mod project_search;
 pub mod run;

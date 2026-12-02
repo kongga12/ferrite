@@ -374,6 +374,17 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
                 .map(|s| format!("{manager} run {s}")),
         );
     }
+    // deno의 작업(`deno.json`·`deno.jsonc`의 tasks). 루트가 deno 프로젝트면 하위 폴더는 보지 않는다(작업 공간).
+    let deno = ["deno.json", "deno.jsonc"];
+    if let Some(file) = deno.into_iter().find(|f| has(f))
+        && !deno.into_iter().any(top_has)
+    {
+        commands.extend(
+            deno_tasks(&read(file))
+                .into_iter()
+                .map(|t| format!("deno task {t}")),
+        );
+    }
     if whole && has("composer.json") {
         commands.push("composer install".into());
         commands.extend(
@@ -505,6 +516,18 @@ fn npm_scripts(json: &str) -> Vec<String> {
         })
     };
     scripts.keys().filter(|k| !hook(k)).cloned().collect()
+}
+
+/// deno.json(c)의 작업 이름(주석·끝 쉼표가 있어도 읽는다).
+fn deno_tasks(json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(&crate::jsonc::strip(json))
+        .ok()
+        .and_then(|v| {
+            v.get("tasks")?
+                .as_object()
+                .map(|t| t.keys().cloned().collect())
+        })
+        .unwrap_or_default()
 }
 
 /// composer.json의 스크립트 이름. 다른 단계 앞뒤에 저절로 도는 것(`pre-`·`post-`)은 뺀다.
@@ -983,6 +1006,27 @@ mod tests {
             dir.join("apps/web"),
             "루트 기준 작업 폴더"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deno_json의_작업을_deno_task로_돌린다() {
+        let dir = project(
+            "deno",
+            &[
+                (
+                    "deno.jsonc",
+                    "{\n  // 개발 서버\n  \"tasks\": {\n    \"dev\": \"deno run -A main.ts\",\n    \"test\": { \"command\": \"deno test\", \"description\": \"시험\" },\n  },\n}\n",
+                ),
+                ("api/deno.json", r#"{"tasks": {"serve": "deno serve"}}"#),
+            ],
+        );
+        assert_eq!(names(&detect(&dir)), ["deno task dev", "deno task test"]);
+        // 루트가 deno가 아니면 하위 폴더의 작업을 그 폴더에서 돌린다.
+        std::fs::remove_file(dir.join("deno.jsonc")).unwrap();
+        let configs = detect(&dir);
+        assert_eq!(names(&configs), ["deno task serve (api)"]);
+        assert_eq!(configs[0].cwd.as_deref(), Some(Path::new("api")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
