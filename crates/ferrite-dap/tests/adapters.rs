@@ -385,8 +385,10 @@ fn codelldb를_설치해_rust를_디버그한다() {
     .unwrap();
     std::fs::copy(&source, &main).unwrap();
     let config = &ferrite_core::debug_config::detect(Some(&main), &project)[0];
+    // CI는 이 저장소의 빌드를 줄이려고 줄 번호만 남긴다(`line-tables-only`). 물려받으면 지역 변수가 없다.
     let built = shell(config.build.as_deref().unwrap())
         .current_dir(&project)
+        .env_remove("CARGO_PROFILE_DEV_DEBUG")
         .status()
         .unwrap();
     assert!(built.success(), "{:?}", config.build);

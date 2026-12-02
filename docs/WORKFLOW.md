@@ -2883,7 +2883,7 @@
   - 고침
     - `cargo.rs`의 `bins`: 열린 파일이 든 패키지의 실행 파일(`[[bin]]`, `src/main.rs`, `src/bin/`, `default-run` 먼저)을 Cargo.toml만 읽어 찾는다. 파일이 한 실행 파일의 소스면 그것만, 라이브러리의 파일이면 그 작업 공간(`members`의 글롭·`exclude`)의 실행 파일들이다. 작업 공간은 cargo처럼 연 폴더 위까지 올라가며 찾는다.
     - `debug_config.rs`: 실행 파일마다 구성을 만들고 `cargo build -p 패키지 --bin 이름`으로 그것만 빌드한다. 빌드와 작업 폴더는 실행 구성(`cargo run (native)`)과 같은 작업 공간의 폴더다.
-  - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다.
+  - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다. 첫 실행은 멈추기까지는 했으나 지역 변수를 읽지 못했다: 시험의 `cargo build`가 CI의 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`를 물려받았다. 시험에서 그 변수를 뺐다.
   - 한계: `target`의 자리를 바꿨으면(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`·`build.target`) 프로그램을 찾지 못한다(예전과 같다. `.ferrite/debug.toml`에 적는다). `examples/`와 시험은 띄우지 않는다. `required-features`가 있는 실행 파일은 빌드가 그 기능을 켜라고 알리며 실패한다. 경로 의존으로만 묶인 패키지는 라이브러리의 파일에서 찾지 않는다.
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
