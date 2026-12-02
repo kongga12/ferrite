@@ -3088,6 +3088,53 @@ fn subdir_config(root: &Path, name: &str) -> ferrite_core::run::RunConfig {
 }
 
 #[test]
+#[ignore = "Gradle로 의존 없는 Java 프로젝트를 빌드한다. Java 17 이상과 gradle이 필요하다"]
+fn gradle_하위_폴더_빌드를_그_폴더에서_돌린다() {
+    if !require("gradle --version") {
+        return;
+    }
+    // 화면(루트)과 나눈 `backend/`의 따로 선 Gradle 빌드(설정 파일과 하위 프로젝트 `app`). 의존이 없어 받지 않는다.
+    let root = temp_dir("gradle-subdir");
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let backend = root.join("backend");
+    let java = backend.join("app/src/main/java/demo");
+    std::fs::create_dir_all(&java).unwrap();
+    std::fs::write(
+        backend.join("settings.gradle"),
+        "rootProject.name = 'backend'\ninclude 'app'\n",
+    )
+    .unwrap();
+    // 데몬이 출력 파이프를 쥐고 남으면 명령이 끝나지 않는다(다른 Gradle 시험과 같다).
+    std::fs::write(
+        backend.join("gradle.properties"),
+        "org.gradle.daemon=false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        backend.join("app/build.gradle"),
+        "plugins { id 'java' }\ntasks.withType(JavaCompile).configureEach { options.release = 17 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        java.join("Calc.java"),
+        "package demo;\n\npublic class Calc {\n    static int add(int a, int b) {\n        return a + b;\n    }\n}\n",
+    )
+    .unwrap();
+    let config = subdir_config(&root, "gradle build (backend)");
+    let dir = config.working_directory(&root);
+    assert_eq!(dir, backend);
+    let (ok, _) = run(&dir, &config.command);
+    assert!(ok, "그 폴더에서 빌드가 돈다");
+    assert!(
+        backend
+            .join("app/build/classes/java/main/demo/Calc.class")
+            .is_file(),
+        "하위 프로젝트(app)까지 빌드한다"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "Maven으로 JUnit 5 테스트를 돌린다(의존성을 받는다). Java 17 이상과 mvn이 필요하다"]
 fn maven_하위_폴더_프로젝트를_그_폴더에서_돌린다() {
     if !require("mvn -v") {
