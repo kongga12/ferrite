@@ -43,15 +43,17 @@ pub fn web_project<'a>(root: &'a Path, file: &'a Path) -> &'a Path {
         .unwrap_or(root)
 }
 
-/// jsconfig.json을 만들자고 할 화면 폴더: `file`이 화면 폴더 안의 스크립트이고, 그 파일의 폴더부터
-/// 루트까지 jsconfig.json·tsconfig.json이 없을 때.
-pub fn jsconfig_target(root: &Path, file: &Path) -> Option<&'static str> {
+/// jsconfig.json을 만들자고 할 (웹 프로젝트 폴더, 그 화면 폴더): `file`이 화면 폴더 안의 스크립트이고, 그 파일의
+/// 폴더부터 루트까지 jsconfig.json·tsconfig.json이 없을 때. 하위 폴더의 `web`은 모듈을 쓰는 프런트엔드인 일이
+/// 많아(`apps/web`) 전역 스크립트로 묶자고 하지 않는다.
+pub fn jsconfig_target<'a>(root: &'a Path, file: &'a Path) -> Option<(&'a Path, &'static str)> {
     let extension = file.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(extension.as_str(), "js" | "mjs" | "cjs" | "jsx") {
         return None;
     }
-    let dir = web_dir(root)?;
-    if !file.starts_with(root.join(dir)) {
+    let project = web_project(root, file);
+    let dir = web_dir(project)?;
+    if !file.starts_with(project.join(dir)) || (project != root && dir == "web") {
         return None;
     }
     let configured = file
@@ -59,12 +61,23 @@ pub fn jsconfig_target(root: &Path, file: &Path) -> Option<&'static str> {
         .skip(1)
         .take_while(|d| d.starts_with(root))
         .any(|d| d.join("jsconfig.json").is_file() || d.join("tsconfig.json").is_file());
-    (!configured).then_some(dir)
+    (!configured).then_some((project, dir))
 }
 
-/// 루트에 만들 jsconfig.json: 화면 폴더의 스크립트를 모두 묶고, jQuery 파일이 있으면 그 타입을 받게 한다.
-pub fn jsconfig_text(root: &Path, web_dir: &str) -> String {
-    let jquery = if has_jquery(&root.join(web_dir)) {
+/// 사용자에게 보일 화면 폴더: 루트 기준 경로(`backend/src/main/webapp`).
+pub fn shown_web_dir(root: &Path, project: &Path, web_dir: &str) -> String {
+    project
+        .strip_prefix(root)
+        .unwrap_or(project)
+        .join(web_dir)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// 웹 프로젝트 폴더에 만들 jsconfig.json: 화면 폴더의 스크립트를 모두 묶고, jQuery 파일이 있으면 그 타입을 받게
+/// 한다.
+pub fn jsconfig_text(project: &Path, web_dir: &str) -> String {
+    let jquery = if has_jquery(&project.join(web_dir)) {
         ",\n  \"typeAcquisition\": { \"include\": [\"jquery\"] }"
     } else {
         ""
@@ -147,7 +160,10 @@ mod tests {
         std::fs::create_dir_all(&js).unwrap();
         let board = js.join("board.js");
         assert_eq!(web_dir(&root), Some("src/main/webapp"));
-        assert_eq!(jsconfig_target(&root, &board), Some("src/main/webapp"));
+        assert_eq!(
+            jsconfig_target(&root, &board),
+            Some((root.as_path(), "src/main/webapp"))
+        );
         assert_eq!(
             jsconfig_target(&root, &js.join("x.ts")),
             None,
@@ -178,6 +194,53 @@ mod tests {
         .unwrap();
         assert_eq!(jsconfig_target(&root, &board), None);
         assert_eq!(web_dir(&root.join("js")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 하위_웹_프로젝트의_스크립트는_그_폴더에_jsconfig를_만들자고_한다() {
+        let root = std::env::temp_dir().join(format!("ferrite-web-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "admin/src/main/webapp/js",
+            "user/WebContent/js",
+            "apps/web/src",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let (admin, user) = (root.join("admin"), root.join("user"));
+        let (save, list) = (
+            admin.join("src/main/webapp/js/save.js"),
+            user.join("WebContent/js/list.js"),
+        );
+        assert_eq!(
+            jsconfig_target(&root, &save),
+            Some((admin.as_path(), "src/main/webapp"))
+        );
+        assert_eq!(
+            shown_web_dir(&root, &admin, "src/main/webapp"),
+            "admin/src/main/webapp"
+        );
+        assert_eq!(shown_web_dir(&root, &root, "WebContent"), "WebContent");
+        // 한 프로젝트에 만들어도 다른 프로젝트는 따로 묻는다.
+        std::fs::write(
+            admin.join("jsconfig.json"),
+            jsconfig_text(&admin, "src/main/webapp"),
+        )
+        .unwrap();
+        assert_eq!(jsconfig_target(&root, &save), None);
+        assert_eq!(
+            jsconfig_target(&root, &list),
+            Some((user.as_path(), "WebContent"))
+        );
+        // 하위 폴더의 web은 모듈을 쓰는 프런트엔드로 본다.
+        assert_eq!(
+            jsconfig_target(&root, &root.join("apps/web/src/main.js")),
+            None
+        );
+        // 루트에 사용자가 둔 설정이 있으면 그것을 따른다.
+        std::fs::write(root.join("jsconfig.json"), "{}").unwrap();
+        assert_eq!(jsconfig_target(&root, &list), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

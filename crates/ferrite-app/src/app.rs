@@ -660,8 +660,8 @@ pub struct FerriteApp {
     mcp: crate::mcp_ui::McpPanel,
     /// 에이전트 창(ACP).
     agent: crate::agent_ui::AgentPanel,
-    /// jsconfig.json을 만들자고 할지 본 문서와 그 결과(화면 폴더). 문서가 바뀌면 다시 본다.
-    jsconfig: Option<(PathBuf, Option<&'static str>)>,
+    /// jsconfig.json을 만들자고 할지 본 문서와 그 결과(웹 프로젝트 폴더, 그 화면 폴더). 문서가 바뀌면 다시 본다.
+    jsconfig: Option<(PathBuf, Option<(PathBuf, &'static str)>)>,
     /// jsconfig.json 제안을 닫은 프로젝트 루트(앱이 켜진 동안).
     jsconfig_dismissed: std::collections::HashSet<PathBuf>,
     /// 감시를 시작하지 못한 환경(권한 등)에서는 없다. 그래도 편집은 된다.
@@ -3063,26 +3063,27 @@ impl FerriteApp {
         }
     }
 
-    /// 프로젝트 루트에 jsconfig.json을 만들고, JS 언어 서버를 내려 새 설정으로 다시 띄우게 한다.
+    /// 웹 프로젝트 폴더에 jsconfig.json을 만들고, JS 언어 서버를 내려 새 설정으로 다시 띄우게 한다.
     fn create_jsconfig(&mut self) {
-        let (Some(root), Some((_, Some(dir)))) = (
+        let (Some(root), Some((_, Some((project, dir))))) = (
             self.tree.as_ref().map(|t| t.root().to_path_buf()),
             self.jsconfig.take(),
         ) else {
             return;
         };
-        let path = root.join("jsconfig.json");
+        let path = project.join("jsconfig.json");
         if path.exists() {
             self.status = format!("이미 있습니다: {}", path.display());
             return;
         }
         match text_file::write_atomic(
             &path,
-            ferrite_core::web::jsconfig_text(&root, dir).as_bytes(),
+            ferrite_core::web::jsconfig_text(&project, dir).as_bytes(),
         ) {
             Ok(()) => {
                 self.status = format!(
-                    "jsconfig.json을 만들었습니다({dir}의 스크립트). JS 언어 서버를 다시 띄웁니다"
+                    "jsconfig.json을 만들었습니다({}의 스크립트). JS 언어 서버를 다시 띄웁니다",
+                    ferrite_core::web::shown_web_dir(&root, &project, dir)
                 );
                 if let Some(server) = ferrite_lsp::catalog::for_language("javascript") {
                     self.hub.stop(server.name);
@@ -3834,10 +3835,11 @@ impl FerriteApp {
                 if self.jsconfig.as_ref().is_none_or(|(path, _)| *path != doc.path) {
                     self.jsconfig = Some((
                         doc.path.clone(),
-                        ferrite_core::web::jsconfig_target(root, &doc.path),
+                        ferrite_core::web::jsconfig_target(root, &doc.path)
+                            .map(|(project, dir)| (project.to_path_buf(), dir)),
                     ));
                 }
-                if let Some((_, Some(dir))) = &self.jsconfig
+                if let Some((_, Some((project, dir)))) = &self.jsconfig
                     && !self.jsconfig_dismissed.contains(root)
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -3848,7 +3850,8 @@ impl FerriteApp {
                         if ui
                             .button("jsconfig.json 만들기")
                             .on_hover_text(format!(
-                                "{dir}의 스크립트를 한 프로젝트로 묶는다. 언어 서버가 라이브러리 파일 이름을 보고 타입 정보(@types)를 인터넷에서 받는다"
+                                "{}의 스크립트를 한 프로젝트로 묶는다. 언어 서버가 라이브러리 파일 이름을 보고 타입 정보(@types)를 인터넷에서 받는다",
+                                ferrite_core::web::shown_web_dir(root, project, dir)
                             ))
                             .clicked()
                         {
@@ -7933,6 +7936,28 @@ mod tests {
                 .state()
                 .status
                 .contains("jsconfig.json을 만들었습니다")
+        );
+
+        // 하위 웹 프로젝트의 스크립트면 그 폴더에 만든다.
+        fs::remove_file(dir.join("jsconfig.json")).unwrap();
+        let backend = dir.join("backend");
+        fs::create_dir_all(backend.join("WebContent/js")).unwrap();
+        fs::write(backend.join("WebContent/js/save.js"), "save();\n").unwrap();
+        harness
+            .state_mut()
+            .open_file(backend.join("WebContent/js/save.js"));
+        harness.run_ok();
+        harness.get_by_label("jsconfig.json 만들기").click();
+        harness.run_ok();
+        assert_eq!(
+            fs::read_to_string(backend.join("jsconfig.json")).unwrap(),
+            ferrite_core::web::jsconfig_text(&backend, "WebContent")
+        );
+        assert!(!dir.join("jsconfig.json").exists());
+        let status = &harness.state().status;
+        assert!(
+            status.contains("(backend/WebContent의 스크립트)"),
+            "{status}"
         );
         drop(harness);
         remove_project(&dir);
