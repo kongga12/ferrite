@@ -8371,6 +8371,55 @@ Caused by: java.lang.ClassNotFoundException: com.example.board.CalcTest
     }
 
     #[test]
+    fn egov_룰셋은_하위_프로젝트를_골라_그_폴더와_pom에_넣는다() {
+        use egui::accesskit::Role;
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-egov-pmd-sub-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // 여러 모듈을 묶는 pom(소스 없음)과 모듈 둘.
+        fs::create_dir_all(&dir).unwrap();
+        let parent = "<project>\n  <modules>\n    <module>core</module>\n    <module>web</module>\n  </modules>\n</project>\n";
+        fs::write(dir.join("pom.xml"), parent).unwrap();
+        for module in ["core", "web"] {
+            fs::create_dir_all(dir.join(module).join("src/main/java")).unwrap();
+            fs::write(
+                dir.join(module).join("pom.xml"),
+                "<project>\n  <artifactId>m</artifactId>\n</project>\n",
+            )
+            .unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 1000.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        {
+            let app = harness.state_mut();
+            app.problems_view = ProblemsView::Sarif;
+            dock::show(&mut app.layout, Pane::Problems);
+        }
+        harness.run_ok();
+        harness.get_by_label("egov 룰셋 넣기").click();
+        harness.run_ok();
+        harness.get_by_role_and_label(Role::Button, "web").click();
+        harness.run_ok();
+        harness.get_by_label(
+            "egov 룰셋(web): egov-inspection-rules.xml을 넣었습니다. pom.xml에 룰셋을 적었습니다. \
+             그 폴더에서 PMD를 돌린 뒤 SARIF를 불러오세요.",
+        );
+        assert!(dir.join("web/egov-inspection-rules.xml").is_file());
+        assert!(
+            fs::read_to_string(dir.join("web/pom.xml"))
+                .unwrap()
+                .contains("<ruleset>${basedir}/egov-inspection-rules.xml</ruleset>")
+        );
+        // 다른 모듈과 묶는 pom은 그대로다.
+        assert!(!dir.join("egov-inspection-rules.xml").exists());
+        assert!(!dir.join("core/egov-inspection-rules.xml").exists());
+        assert_eq!(fs::read_to_string(dir.join("pom.xml")).unwrap(), parent);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 취약점_오프라인_db로_의존성을_검사해_줄로_가고_물결선을_보인다() {
         use std::io::Write;
 

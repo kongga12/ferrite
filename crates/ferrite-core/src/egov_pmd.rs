@@ -27,7 +27,7 @@ pub fn add_to_pom(pom: &str) -> Result<PomEdit, String> {
     if child(project, "modules").is_some() {
         return Err(
             "여러 모듈을 묶는 pom이라 고치지 않았습니다(룰셋 경로가 모듈마다 달라집니다). \
-             모듈의 pom에 직접 적으세요."
+             모듈에 넣으세요."
                 .to_owned(),
         );
     }
