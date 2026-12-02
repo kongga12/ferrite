@@ -67,11 +67,40 @@ fn wait_for(
         }
         assert!(
             started.elapsed() < Duration::from_secs(120),
-            "시간 초과. 받은 이벤트: {seen:#?}"
+            "시간 초과. 받은 이벤트: {seen:#?}{}",
+            jdtls_threads()
         );
         seen.extend(session.poll());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// 떠 있는 jdt.ls의 스레드 덤프(JDK의 `jcmd`). java-debug는 그 안에서 돌아, 띄우기에 답하지 않고 멈추면 여기에만
+/// 까닭이 남는다(CI Windows, 2026-12-02 #192). jdt.ls나 `jcmd`가 없으면 빈 글. 디버거를 기다리며 멈춘 대상 JVM에는
+/// 묻지 않는다(답하지 않는다).
+fn jdtls_threads() -> String {
+    let jcmd = |args: &[&str]| {
+        Command::new("jcmd")
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let list = jcmd(&["-l"]);
+    list.lines()
+        .filter(|line| line.contains("org.eclipse.equinox.launcher"))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|pid| {
+            format!(
+                "
+떠 있는 JVM:
+{list}
+jdt.ls({pid}) 스레드:
+{}",
+                jcmd(&[pid, "Thread.print"])
+            )
+        })
+        .collect()
 }
 
 fn response(event: DebugEvent) -> Value {
