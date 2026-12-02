@@ -547,5 +547,31 @@ fn npm에서_받은_typescript_7은_jsconfig가_있으면_화면_폴더의_전�
         complete(Duration::from_secs(60)) || complete(Duration::from_secs(120)),
         "jsconfig.json이 있으면 화면 폴더의 전역 함수와 jQuery($.ajax)를 완성한다"
     );
+
+    // 화면이 하위 프로젝트(backend)에 있으면 앱은 그 폴더에 만든다. 서버는 앱처럼 루트에 띄운다.
+    let split = root.join("split");
+    let js = split.join("backend/src/main/webapp/js");
+    fs::create_dir_all(&js).unwrap();
+    fs::write(js.join("jquery-3.7.1.min.js"), "/*! jQuery v3.7.1 */\n").unwrap();
+    fs::write(
+        js.join("common.js"),
+        "function fn_egov_search(pageNo) {\n  return pageNo;\n}\n",
+    )
+    .unwrap();
+    let board = js.join("board.js");
+    fs::write(&board, text).unwrap();
+    let (project, dir) = ferrite_core::web::jsconfig_target(&split, &board).unwrap();
+    assert_eq!(project, split.join("backend"));
+    fs::write(
+        project.join("jsconfig.json"),
+        ferrite_core::web::jsconfig_text(project, dir),
+    )
+    .unwrap();
+    let command = install::command(&root, server, &split).unwrap().unwrap();
+    let complete = |limit| completes(&command, &split, &board, text, &[global, jquery], limit);
+    assert!(
+        complete(Duration::from_secs(60)) || complete(Duration::from_secs(120)),
+        "하위 프로젝트의 jsconfig.json으로도 전역 함수와 jQuery를 완성한다"
+    );
     remove(&root);
 }
