@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use base64::Engine as _;
+use ferrite_core::retry;
 use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
 use ureq::Agent;
@@ -207,14 +208,38 @@ fn agent() -> Agent {
         .into()
 }
 
-/// `limit` 바이트까지 받는다. 넘으면 오류.
+/// `limit` 바이트까지 받는다. 넘으면 오류. 잠깐의 서버 오류면 기다렸다 처음부터 다시 받는다(`retry::run`).
 fn get(
     url: &str,
     limit: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
-    let network = |e: &dyn std::fmt::Display| format!("{url}: {e}");
-    let mut response = agent().get(url).call().map_err(|e| network(&e))?;
+    get_retrying(url, limit, &retry::DELAYS, progress)
+}
+
+fn get_retrying(
+    url: &str,
+    limit: u64,
+    delays: &[Duration],
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    let agent = agent();
+    let data = retry::run(delays, || get_once(&agent, url, limit, progress))
+        .map_err(|e| format!("{url}: {e}"))?;
+    if data.len() as u64 > limit {
+        return Err(format!("{url}: 파일이 너무 큽니다"));
+    }
+    Ok(data)
+}
+
+/// 한 번 받는다. `limit`를 넘으면 한 바이트 더 받고 멈춘다.
+fn get_once(
+    agent: &Agent,
+    url: &str,
+    limit: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, ureq::Error> {
+    let mut response = agent.get(url).call()?;
     let total = response
         .headers()
         .get("content-length")
@@ -223,17 +248,13 @@ fn get(
     let mut data = Vec::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
-        let n = body.read(&mut buf).map_err(|e| network(&e))?;
+        let n = body.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(data);
         }
         data.extend_from_slice(&buf[..n]);
         progress(data.len() as u64, total);
     }
-    if data.len() as u64 > limit {
-        return Err(format!("{url}: 파일이 너무 큽니다"));
-    }
-    Ok(data)
 }
 
 #[cfg(test)]
@@ -305,6 +326,53 @@ mod tests {
                 .unwrap_err()
                 .contains("공개 키")
         );
+    }
+
+    #[test]
+    fn 잠깐의_서버_오류와_끊김은_처음부터_다시_받는다() {
+        use std::io::{BufRead, BufReader, Write};
+        // 차례로 답하는 서버에서 받는다. (결과, 남은 답의 수)를 돌려준다.
+        let get = |answers: &[&'static str]| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/latest.json", listener.local_addr().unwrap());
+            let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(answers.len()));
+            let (answers, count) = (answers.to_vec(), left.clone());
+            std::thread::spawn(move || {
+                for answer in answers {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() > 2 {
+                        line.clear();
+                    }
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+            });
+            let result = get_retrying(&url, 100, &[Duration::ZERO; 3], &mut |_, _| {});
+            (result, left.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        const BUSY: &str =
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const CUT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe";
+        const WHOLE: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        const NONE: &str =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        // 앞에 받다 만 것이 섞이지 않는다.
+        assert_eq!(get(&[BUSY, CUT, WHOLE]), (Ok(b"hello".to_vec()), 0));
+        // 이어지면 마지막 오류를 주소와 함께 알린다.
+        let (result, left) = get(&[BUSY; 5]);
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("504") && error.contains("latest.json"),
+            "{error}"
+        );
+        assert_eq!(left, 1, "처음과 다시 세 번");
+        // 릴리스에 없는 파일은 다시 물어도 같다.
+        let (result, left) = get(&[NONE, WHOLE]);
+        assert!(result.unwrap_err().contains("404"));
+        assert_eq!(left, 1);
     }
 
     #[test]

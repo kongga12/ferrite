@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ferrite_core::retry;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use ureq::Agent;
@@ -451,13 +452,6 @@ fn download_with(
     result
 }
 
-/// 잠깐의 서버 오류로 실패한 내려받기를 다시 하기 전에 기다리는 시간(차례로, 다 쓰면 실패).
-const RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-];
-
 /// 내려받는다. 목록의 크기보다 많이 오면 거기서 멈춘다(검증에서 걸린다). 잠깐의 서버 오류면 처음부터 다시 받는다.
 fn fetch(
     agent: &Agent,
@@ -466,7 +460,7 @@ fn fetch(
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), InstallError> {
-    fetch_retrying(agent, url, size, dest, &RETRY_DELAYS, progress)
+    fetch_retrying(agent, url, size, dest, &retry::DELAYS, progress)
 }
 
 fn fetch_retrying(
@@ -477,63 +471,38 @@ fn fetch_retrying(
     delays: &[Duration],
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), InstallError> {
-    let mut delays = delays.iter();
-    loop {
-        let Err(error) = fetch_once(agent, url, size, dest, progress)? else {
-            return Ok(());
-        };
-        match delays.next().filter(|_| is_transient(&error)) {
-            Some(delay) => std::thread::sleep(*delay),
-            None => return Err(InstallError::Network(error.to_string())),
-        }
-    }
+    retry::run(delays, || fetch_once(agent, url, size, dest, progress))
+        .map_err(|e| InstallError::Network(e.to_string()))?
+        .map_err(InstallError::from)
 }
 
-/// 다시 받으면 될 만한 오류인지: 서버가 바쁘거나(408·429) 고장 났거나(5xx, GitHub 릴리스가 가끔 504를 준다) 받는
-/// 중에 연결이 끊겼을 때. 인터넷이 없거나(이름을 못 찾음·연결 거부) 인증서를 못 믿거나 시간이 다 된 것은 기다려도
-/// 같거나 너무 오래 걸려 바로 알린다.
-fn is_transient(error: &ureq::Error) -> bool {
-    match error {
-        ureq::Error::StatusCode(code) => matches!(code, 408 | 429 | 500..=599),
-        ureq::Error::Io(e) => matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::UnexpectedEof
-        ),
-        _ => false,
-    }
-}
-
-/// 한 번 내려받는다. 안쪽은 네트워크 오류, 바깥은 파일을 쓰지 못한 오류다(디스크가 찬 것은 다시 받아도 같다).
+/// 한 번 내려받는다. 바깥은 네트워크 오류, 안쪽은 파일을 쓰지 못한 오류다(디스크가 찬 것은 다시 받아도 같다).
 fn fetch_once(
     agent: &Agent,
     url: &str,
     size: u64,
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<Result<(), ureq::Error>, InstallError> {
-    let mut response = match agent.get(url).call() {
-        Ok(response) => response,
+) -> Result<io::Result<()>, ureq::Error> {
+    let mut response = agent.get(url).call()?;
+    let mut body = response.body_mut().as_reader().take(size + 1);
+    let mut file = match File::create(dest) {
+        Ok(file) => file,
         Err(e) => return Ok(Err(e)),
     };
-    let mut body = response.body_mut().as_reader().take(size + 1);
-    let mut file = File::create(dest)?;
     let mut buf = vec![0; 64 * 1024];
     let mut received = 0;
     loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => return Ok(Err(e.into())),
-        };
-        file.write_all(&buf[..n])?;
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            return Ok(file.sync_all());
+        }
+        if let Err(e) = file.write_all(&buf[..n]) {
+            return Ok(Err(e));
+        }
         received += n as u64;
         progress(received, size);
     }
-    file.sync_all()?;
-    Ok(Ok(()))
 }
 
 /// 검증한 배포 파일을 버전 폴더에 푼다. 경로는 폴더 밖으로 나가지 못하게 정리된다
@@ -1102,14 +1071,6 @@ mod tests {
         assert!(error.contains("404"), "{error}");
         assert_eq!(requests, 1);
 
-        // 인터넷이 없을 때의 오류와 시간 초과는 기다리지 않는다.
-        assert!(!is_transient(&ureq::Error::HostNotFound));
-        assert!(!is_transient(&ureq::Error::Io(
-            io::ErrorKind::ConnectionRefused.into()
-        )));
-        assert!(is_transient(&ureq::Error::Io(
-            io::ErrorKind::ConnectionReset.into()
-        )));
         fs::remove_dir_all(&root).unwrap();
     }
 

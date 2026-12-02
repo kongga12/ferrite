@@ -11,6 +11,7 @@ pub mod git;
 pub mod jsonc;
 pub mod jsp;
 pub mod project_search;
+pub mod retry;
 pub mod run;
 pub mod sarif;
 pub mod search;
