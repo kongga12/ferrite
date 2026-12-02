@@ -3088,6 +3088,37 @@ fn subdir_config(root: &Path, name: &str) -> ferrite_core::run::RunConfig {
 }
 
 #[test]
+#[ignore = "cargo로 의존 없는 패키지를 빌드해 돌린다"]
+fn cargo_하위_폴더_패키지를_그_폴더에서_돌린다() {
+    if !require("cargo --version") {
+        return;
+    }
+    // 화면(루트)과 나눈 `native/`의 따로 선 Cargo 패키지. 실행 파일은 작업 폴더의 파일을 읽는다.
+    let root = temp_dir("cargo-subdir");
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let native = root.join("native");
+    std::fs::create_dir_all(native.join("src")).unwrap();
+    std::fs::write(
+        native.join("Cargo.toml"),
+        "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(native.join("greeting.txt"), "hello\n").unwrap();
+    std::fs::write(
+        native.join("src/main.rs"),
+        "fn main() {\n    let note = std::fs::read_to_string(\"greeting.txt\").unwrap();\n    println!(\"note={}\", note.trim());\n}\n",
+    )
+    .unwrap();
+    let config = subdir_config(&root, "cargo run (native)");
+    let dir = config.working_directory(&root);
+    assert_eq!(dir, native);
+    let (ok, stdout) = run(&dir, &config.command);
+    assert!(ok, "그 폴더에서 빌드해 돈다");
+    assert!(stdout.contains("note=hello"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "Gradle로 의존 없는 Java 프로젝트를 빌드한다. Java 17 이상과 gradle이 필요하다"]
 fn gradle_하위_폴더_빌드를_그_폴더에서_돌린다() {
     if !require("gradle --version") {
