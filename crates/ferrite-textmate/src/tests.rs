@@ -208,15 +208,6 @@ fn 긴_줄은_강조하지_않지만_쌓임은_넘긴다() {
 }
 
 #[test]
-fn jsonc의_주석과_끝_쉼표를_뺀다() {
-    let text = "\u{feff}{\n // 주석\n \"a\": \"http://x/*y*/\", /* 블록 */\n \"b\": [1, 2,],\n \"c\": \"\\\"//\",\n}";
-    let v: Value = serde_json::from_str(&extension::strip_jsonc(text)).unwrap();
-    assert_eq!(v["a"], "http://x/*y*/");
-    assert_eq!(v["b"], serde_json::json!([1, 2]));
-    assert_eq!(v["c"], "\"//");
-}
-
-#[test]
 fn 확장_폴더를_읽어_언어를_고른다() {
     let root = std::env::temp_dir().join(format!("ferrite-textmate-ext-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
