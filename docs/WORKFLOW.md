@@ -2919,6 +2919,7 @@
   - 검증: 단위 시험(하나, 여럿과 `default-run`, 루트가 라이브러리, 찾지 못함). 실제 cargo(로컬 Windows): 하위 폴더 작업 공간에서 `cargo run`만으로는 실패하고 만든 두 구성은 저마다 제 프로그램을 띄운다. 이 저장소에서는 `cargo run -p ferrite-app --bin ferrite`와 `cargo run -p ferrite-egov --bin ferrite-egov-ls`가 나온다.
   - 한계: 실행 파일이 없는 라이브러리 패키지에도 `cargo run`을 보인다(예전과 같다. 경로 의존으로만 묶인 실행 파일을 놓칠 수 있어 빼지 않는다). 실행 파일이 아주 많은 작업 공간이면 목록이 길다.
   - 확인하지 못한 것: 실제 앱 창의 목록(이름만 길어졌다).
+  - CI 흔들림(코드와 무관, 원인 모름): 수동 `ci.yml`(47018131248)의 `full` ubuntu에서 `gradle_홈이_한글_경로면_windows에서…`가 "보고서가 없음"으로 깨졌다. 빈 Gradle 홈에 JUnit을 새로 받는 시험이라 내려받기가 실패했을 수 있지만, 시험이 Gradle의 출력을 찍지 않아 남은 기록이 없다. 출력을 찍게 했다. 다시 나면 그것부터 본다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
