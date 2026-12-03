@@ -661,6 +661,7 @@ pub struct FerriteApp {
     mcp: crate::mcp_ui::McpPanel,
     /// 에이전트 창(ACP).
     agent: crate::agent_ui::AgentPanel,
+    title_bar: crate::theme::TitleBar,
     /// jsconfig.json을 만들자고 할지 본 문서와 그 결과(웹 프로젝트 폴더, 그 화면 폴더). 문서가 바뀌면 다시 본다.
     jsconfig: Option<(PathBuf, Option<(PathBuf, &'static str)>)>,
     /// jsconfig.json 제안을 닫은 프로젝트 루트(앱이 켜진 동안).
@@ -749,6 +750,7 @@ impl FerriteApp {
             on_save: crate::on_save::OnSave::new(&cc.egui_ctx),
             mcp: crate::mcp_ui::McpPanel::new(mcp_token_path()),
             agent: Default::default(),
+            title_bar: Default::default(),
             jsconfig: None,
             jsconfig_dismissed: Default::default(),
             watcher: FsWatcher::new(cc.egui_ctx.clone()).ok(),
@@ -4316,6 +4318,7 @@ impl eframe::App for FerriteApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.title_bar.tick(ctx);
         self.git
             .tick(ctx, self.docs.iter().map(|d| d.path.clone()).collect());
         self.process_fs_events();

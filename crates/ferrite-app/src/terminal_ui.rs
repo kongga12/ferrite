@@ -388,6 +388,12 @@ fn color(paint: Paint, foreground: Color32, background: Color32) -> Color32 {
     }
 }
 
+/// 글자색을 바탕에 맞춰 고치지 않을 칸: 글이 아니라 그림인 선·블록 글자(진행 막대, 표의 테두리)와, 프로그램이 글자와
+/// 바탕을 같은 색으로 해 숨긴 글.
+fn keeps_color(cell: &Cell) -> bool {
+    cell.fg == cell.bg || matches!(cell.c, '\u{2500}'..='\u{259f}' | '\u{e0a0}'..='\u{e0d7}')
+}
+
 /// 배경, 글자, 밑줄, 커서 순으로 그린다. ASCII 글자는 같은 색끼리 이어 한 번에 그리고, 한글 같은
 /// 넓은 글자는 칸 위치가 어긋나지 않게 하나씩 그린다.
 fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, focused: bool) {
@@ -395,6 +401,29 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
     let (foreground, background) = (visuals.text_color(), visuals.extreme_bg_color);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, background);
+    let fill = |cell: &Cell| {
+        if cell.selected {
+            visuals.selection.bg_fill
+        } else {
+            color(cell.bg, foreground, background)
+        }
+    };
+    // 이웃한 칸은 거의 색이 같다. 같은 짝을 다시 셈하지 않는다.
+    let mut last = None;
+    let mut text_color = |cell: &Cell| {
+        let colors = (color(cell.fg, foreground, background), fill(cell));
+        if keeps_color(cell) {
+            return colors.0;
+        }
+        match last {
+            Some((known, shown)) if known == colors => shown,
+            _ => {
+                let shown = crate::theme::readable(colors.0, colors.1);
+                last = Some((colors, shown));
+                shown
+            }
+        }
+    };
     for line in 0..snapshot.lines {
         let cells = snapshot.line(line);
         for (column, cell) in cells.iter().enumerate() {
@@ -402,11 +431,7 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
                 continue;
             }
             let width = if cell.wide { 2 } else { 1 };
-            let fill = if cell.selected {
-                visuals.selection.bg_fill
-            } else {
-                color(cell.bg, foreground, background)
-            };
+            let fill = fill(cell);
             if fill != background {
                 painter.rect_filled(geometry.cell_rect(line, column, width), 0.0, fill);
             }
@@ -414,7 +439,7 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
                 let r = geometry.cell_rect(line, column, width);
                 painter.line_segment(
                     [r.left_bottom() - Vec2::Y, r.right_bottom() - Vec2::Y],
-                    Stroke::new(1.0, color(cell.fg, foreground, background)),
+                    Stroke::new(1.0, text_color(cell)),
                 );
             }
         }
@@ -437,7 +462,7 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
             if cell.spacer {
                 continue;
             }
-            let fg = text_color(cell, foreground, background);
+            let fg = text_color(cell);
             if cell.c.is_ascii() && !cell.wide {
                 if run.is_empty() {
                     run_start = column;
@@ -491,6 +516,23 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
     }
 }
 
-fn text_color(cell: &Cell, foreground: Color32, background: Color32) -> Color32 {
-    color(cell.fg, foreground, background)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 그림_글자와_숨긴_글만_고른_색_그대로_둔다() {
+        let white = Paint::Rgb(255, 255, 255);
+        let cell = |c, fg, bg| Cell {
+            c,
+            fg,
+            bg,
+            ..Cell::default()
+        };
+        // 밝은 화면에서는 기본 바탕도 흰색이지만 숨기려 한 글이 아니다.
+        assert!(!keeps_color(&cell('가', white, Paint::Background)));
+        assert!(keeps_color(&cell('a', white, white)));
+        assert!(keeps_color(&cell('█', white, Paint::Background)));
+        assert!(keeps_color(&cell('─', white, Paint::Background)));
+    }
 }
