@@ -904,11 +904,15 @@ fn 세션을_버리면_어댑터가_곧바로_연결이_닫힌_것을_안다() {
 
 #[test]
 fn 듣는_어댑터의_표준_출력에_찍힌_대상의_글을_알린다() {
-    // delve와 Windows의 codelldb는 대상이 찍은 글을 자기 표준 출력에 그대로 둔다. 빈 줄과 UTF-8이 아닌 줄이 있어도
+    // delve와 Windows의 codelldb는 대상이 찍은 글을 자기 표준 출력에 그대로 둔다. 빈 줄과 MS949나 깨진 줄이 있어도
     // 연결이 이어지고 그 뒤의 줄까지 온다.
     let dir = std::env::temp_dir().join(format!("ferrite-dap-output-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("output.txt"), b"\n\xc7\xd1\r\nresult 42\n").unwrap();
+    std::fs::write(
+        dir.join("output.txt"),
+        b"\n\xc7\xd1\r\n\xff\xff\nresult 42\n",
+    )
+    .unwrap();
     let (program, shell_arg, show) = if cfg!(windows) {
         ("cmd", "/c", "ping -n 3 127.0.0.1 > nul & type output.txt")
     } else {
@@ -951,7 +955,7 @@ fn 듣는_어댑터의_표준_출력에_찍힌_대상의_글을_알린다() {
             _ => None,
         })
         .collect();
-    assert_eq!(output, "\n\u{fffd}\u{fffd}\nresult 42\n");
+    assert_eq!(output, "\n한\n\u{fffd}\u{fffd}\nresult 42\n");
     session.threads();
     wait_for(
         &mut session,

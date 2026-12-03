@@ -388,14 +388,17 @@ fn handle_pointer(
     let pressed_in_gutter = ui
         .input(|i| i.pointer.press_origin())
         .is_some_and(|p| p.x < geom.text_x());
-    if pressed_in_gutter || (response.double_clicked() && pointer.x < geom.text_x()) {
+    if pressed_in_gutter || (response.clicked() && pointer.x < geom.text_x()) {
         return;
     }
     let pos = hit_test(ui, buffer, geom, pointer);
     if response.double_clicked() {
         buffer.select_word_at(pos);
-    } else if response.is_pointer_button_down_on() {
-        let (pressed, shift) = ui.input(|i| (i.pointer.any_pressed(), i.modifiers.shift));
+        return;
+    }
+    let (pressed, shift) = ui.input(|i| (i.pointer.any_pressed(), i.modifiers.shift));
+    // 터치패드를 톡 치거나 화면이 느리면 누름과 뗌이 한 프레임에 들어와, 눌려 있는 때를 보지 못한다.
+    if response.is_pointer_button_down_on() || (response.clicked() && pressed) {
         buffer.move_to(pos, !pressed || shift);
         // 드래그로 화면 밖까지 선택하면 따라 스크롤한다.
         state.scroll_to_cursor = !pressed;
