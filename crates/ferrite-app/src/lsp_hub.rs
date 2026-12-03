@@ -295,6 +295,8 @@ struct Server {
 /// 문서마다 가지는 동기화 상태.
 #[derive(Default)]
 pub struct DocSync {
+    /// 언어 서버에 열지 않는 문서(디버거가 담아 둔 클래스 소스).
+    pub detached: bool,
     /// 모든 서버의 진단을 합쳐 위치순으로 정렬한 것.
     pub problems: Vec<Problem>,
     /// 서버별 진단(서버, 물어서 받은 것인지). 한 서버가 새로 보내면 그 몫만 바꾼다. 한 서버가 보내 주는
@@ -679,7 +681,7 @@ impl LspHub {
         force: bool,
     ) {
         // 대용량 파일은 서버도 감당하지 못하므로 구문 강조와 같은 기준으로 끈다.
-        if buffer.rope().len_bytes() > MAX_SYNTAX_BYTES {
+        if sync.detached || buffer.rope().len_bytes() > MAX_SYNTAX_BYTES {
             return;
         }
         let language = language_id(lang, path);

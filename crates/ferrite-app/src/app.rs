@@ -625,6 +625,8 @@ pub struct FerriteApp {
     breakpoint_condition: Option<(PathBuf, usize, String)>,
     /// jdt.ls에 묻는 중인 java-debug 시작.
     java_debug: Option<JavaDebugPending>,
+    /// jdt.ls에 소스를 물은 라이브러리 클래스(요청 번호, 주소).
+    class_source: Option<(i64, String)>,
     /// git 상태·소스 제어 창(Ctrl+Shift+G).
     git: crate::git_ui::GitPanel,
     /// 다음 프레임에 에디터로 키보드 포커스를 돌려준다(찾기 막대를 닫은 뒤 등).
@@ -729,6 +731,7 @@ impl FerriteApp {
             breakpoints: Default::default(),
             breakpoint_condition: None,
             java_debug: None,
+            class_source: None,
             git: Default::default(),
             focus_editor: false,
             settings,
@@ -1145,6 +1148,8 @@ impl FerriteApp {
         match Document::open(path.clone(), self.settings.default_indent()) {
             Ok(mut doc) => {
                 doc.set_extension(self.plugins.languages());
+                // 디버거가 담아 둔 클래스 소스는 프로젝트의 것이 아니라 jdt.ls가 오류만 잔뜩 알린다.
+                doc.lsp.detached = doc.lang == Some(Lang::Java) && self.debugger.is_stored(&path);
                 self.docs.push(doc);
                 self.active = Some(self.docs.len() - 1);
                 // 거터 변경 표시의 기준(인덱스 내용)을 바로 읽는다.
@@ -1952,6 +1957,19 @@ impl FerriteApp {
             self.continue_java_debug(next);
             return;
         }
+        if server == JDTLS
+            && let Some((_, uri)) = self.class_source.take_if(|(asked, _)| *asked == id)
+        {
+            match result.as_ref().ok().and_then(Value::as_str) {
+                Some(content) if !content.is_empty() => {
+                    for notice in self.debugger.class_source(&uri, content) {
+                        self.on_debug_notice(notice);
+                    }
+                }
+                _ => self.status = "멈춘 클래스의 소스를 받지 못했습니다".into(),
+            }
+            return;
+        }
         let Some((pending, retry)) = self.pending.remove(&(lang, id)) else {
             return;
         };
@@ -2430,6 +2448,13 @@ impl FerriteApp {
                     doc.buffer.move_to(doc.buffer.line_start(line), false);
                     doc.view.reveal_cursor();
                 }
+            }
+            crate::debug_ui::DebugNotice::ClassSource(uri) => {
+                let arguments = vec![Value::from(uri.as_str())];
+                self.class_source = self
+                    .hub
+                    .execute_command(JDTLS, Lang::Java, "java.decompile", arguments)
+                    .map(|id| (id, uri));
             }
             crate::debug_ui::DebugNotice::Status(text) => self.status = text,
         }
@@ -6659,6 +6684,175 @@ third"
             assert!(!console.contains("[오류]"), "{file}: {console}");
         }
         remove_project(&dir);
+    }
+
+    /// 빌드 도구 없이 `.project`·`.classpath`만 둔 프로젝트(egov에 흔하다)를 앱 그대로 디버그한다: 띄워서 멈추고, JDK
+    /// 안으로 들어가 소스를 보고, 나와서 끝까지 돌린 뒤, 따로 띄운 JVM의 5005 포트에 붙는다.
+    #[test]
+    #[ignore = "jdt.ls(약 53MB)와 java-debug(약 3MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하고 5005 포트를 쓴다"]
+    fn java를_f5로_멈춰_jdk_소스를_보고_5005_포트에도_붙는다() {
+        let (java, _) = ferrite_lsp::java::find_java().unwrap();
+        let dir = std::env::temp_dir().join(format!("ferrite-java-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let needed = ["jdtls", "java-debug"].map(|name| {
+            ferrite_lsp::catalog::all()
+                .find(|server| server.name == name)
+                .unwrap()
+        });
+        let mut servers = servers_root();
+        if needed
+            .iter()
+            .any(|server| ferrite_lsp::install::installed(&servers, server).is_none())
+        {
+            servers = dir.join("servers");
+            for server in needed {
+                ferrite_lsp::install::install(&servers, server, &mut |_, _| {})
+                    .unwrap_or_else(|e| panic!("{} 설치 실패: {e}", server.name));
+            }
+        }
+        // jdt.ls의 작업 자료(수십 MB)가 이 이름으로 설치 폴더에 남는다. 끝나면 지운다.
+        let name = format!("ferrite-java-ui-{}", std::process::id());
+        let project = dir.join(&name);
+        let file = project.join("src/demo/Main.java");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (path, text) in [
+            (
+                project.join(".project"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription><name>demo</name><comment></comment><projects></projects>\
+                 <buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name><arguments></arguments></buildCommand></buildSpec>\
+                 <natures><nature>org.eclipse.jdt.core.javanature</nature></natures></projectDescription>\n",
+            ),
+            (
+                project.join(".classpath"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
+                 <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
+                 <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+            ),
+            (
+                file.clone(),
+                "package demo;\n\npublic class Main {\n    static Integer add(int a, int b) {\n        int total = a + b;\n        Integer boxed = Integer.valueOf(total); // 멈춤\n        return boxed;\n    }\n\n    public static void main(String[] args) {\n        System.out.println();\n        System.out.println(\"합계 \" + add(41, 1));\n        System.err.println(\"오류 출력\");\n    }\n}\n",
+            ),
+        ] {
+            fs::write(path, text).unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 1000.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(project.clone())));
+        isolate_servers(&mut harness, &servers);
+        harness.state_mut().open_file(file.clone());
+        let class = project.join("bin/demo/Main.class");
+        assert!(
+            run_until_slow(&mut harness, |app| app.hub.is_ready(JDTLS)
+                && class.is_file()),
+            "jdt.ls 준비 시간 초과: {}",
+            harness.state().status
+        );
+        let path = harness.state().docs[0].path.clone();
+        harness.state_mut().docs[0].buffer.move_to(0, false);
+        let line = {
+            let buffer = &mut harness.state_mut().docs[0].buffer;
+            let text = buffer.rope().to_string();
+            let line = text.lines().position(|l| l.contains("// 멈춤")).unwrap();
+            let start = buffer.line_start(line);
+            buffer.move_to(start, false);
+            line
+        };
+        harness.key_press(Key::F9);
+        harness.run_ok();
+        harness.key_press(Key::F5);
+        harness.run_ok();
+        harness.get_by_label("Java: 현재 파일(main)");
+        harness.key_press(Key::Enter);
+        wait_debugger(&mut harness, "멈춤", |h| {
+            h.query_by_label("total = 42").is_some()
+        });
+        assert_eq!(
+            harness.state().debugger.location(),
+            Some((path.as_path(), line))
+        );
+
+        // 들어가기(F11): JDK의 클래스다. 그 소스를 읽기 전용으로 열고 멈춘 줄을 보인다.
+        harness.key_press(Key::F11);
+        wait_debugger(&mut harness, "JDK 소스", |h| {
+            h.state()
+                .debugger
+                .location()
+                .is_some_and(|(path, _)| path.ends_with("Integer.java"))
+        });
+        for _ in 0..40 {
+            harness.run_ok();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let app = harness.state();
+        let doc = &app.docs[app.active.unwrap()];
+        let (stopped, at) = app.debugger.location().unwrap();
+        assert_eq!(doc.path, stopped);
+        let shown = doc.buffer.rope().line(at).to_string();
+        assert!(shown.contains("IntegerCache"), "멈춘 줄: {shown:?}");
+        assert!(app.debugger.is_stored(&doc.path), "읽기 전용");
+        assert!(doc.lsp.problems.is_empty(), "{:?}", doc.lsp.problems.len());
+        assert!(app.status.starts_with("멈춤"), "{}", app.status);
+
+        // 나오기(Shift+F11) → 계속(F5).
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::F11);
+        wait_debugger(&mut harness, "나오기", |h| {
+            h.query_by_label_contains("→ ").is_some()
+                && h.state()
+                    .debugger
+                    .location()
+                    .is_some_and(|(at, _)| at == path)
+        });
+        harness.key_press(Key::F5);
+        wait_debugger(&mut harness, "끝", |h| !h.state().debugger.is_active());
+        let console = harness.state().debugger.console();
+        for text in ["합계 42\n", "오류 출력\n"] {
+            assert!(console.contains(text), "{text:?} 없음\n{console}");
+        }
+        assert!(!console.contains("[오류]"), "{console}");
+
+        // 실행의 "디버그 5005"처럼 따로 띄운 JVM에 붙는다(붙기를 기다리며 멈춰 있다).
+        let mut jvm = std::process::Command::new(java)
+            .arg("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005")
+            .args(["-cp", "bin", "demo.Main"])
+            .current_dir(&project)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut listening = String::new();
+        let mut stdout = std::io::BufReader::new(jvm.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut stdout, &mut listening).unwrap();
+        assert!(listening.contains("5005"), "{listening}");
+        let index = harness
+            .state()
+            .docs
+            .iter()
+            .position(|d| d.path == path)
+            .unwrap();
+        harness.state_mut().active = Some(index);
+        harness.run_ok();
+        harness.key_press(Key::F5);
+        harness.run_ok();
+        harness.get_by_label_contains("Java: 5005 포트에 붙기");
+        harness.key_press(Key::ArrowDown);
+        harness.run_ok();
+        harness.key_press(Key::Enter);
+        wait_debugger(&mut harness, "붙어서 멈춤", |h| {
+            h.query_by_label("total = 42").is_some()
+        });
+        harness.key_press(Key::F5);
+        wait_debugger(&mut harness, "붙은 것의 끝", |h| {
+            !h.state().debugger.is_active()
+        });
+        assert!(jvm.wait().unwrap().success());
+        drop(harness);
+        remove_project(&dir);
+        let workspaces = fs::read_dir(servers.join(".workspaces/jdtls"));
+        for entry in workspaces.into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&name) {
+                remove_project(&entry.path());
+            }
+        }
     }
 
     #[test]

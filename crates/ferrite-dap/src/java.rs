@@ -34,6 +34,12 @@ pub enum Next {
     Failed(String),
 }
 
+/// 대상의 표준 출력·오류를 UTF-8로 내게 하는 JVM 옵션. java-debug는 UTF-8로 읽는데 한글 Windows의 Java는 MS949로 내어
+/// 한글이 깨진다. 앞의 둘은 Java 19부터, `sun.`이 붙은 것은 그 앞의 판이 본다. 프로그램이 파일을 읽고 쓰는 기본
+/// 문자셋(`file.encoding`)은 실행할 때와 같게 둔다.
+const UTF8_OUTPUT: &str = "-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 \
+                           -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8";
+
 pub struct JavaStart {
     arguments: Map<String, Value>,
     /// launch에서 메인 클래스를 고를 때 이 파일의 것을 먼저 고른다.
@@ -44,10 +50,19 @@ pub struct JavaStart {
 impl JavaStart {
     /// `arguments`는 구성의 인자(변수를 바꾼 것). attach면 포트만 받는다.
     pub fn new(arguments: Value, attach: bool, file: Option<&Path>) -> Self {
-        let arguments = match arguments {
+        let mut arguments = match arguments {
             Value::Object(map) => map,
             _ => Map::new(),
         };
+        // 사용자가 문자셋(`encoding`)을 정했으면 java-debug가 그것으로 읽는다. JVM 옵션은 뒤의 것이 이기므로 사용자의 것을
+        // 뒤에 둔다.
+        if !attach && !arguments.contains_key("encoding") {
+            let given = arguments.get("vmArgs").cloned().unwrap_or(json!(""));
+            if let Some(given) = given.as_str() {
+                let all = format!("{UTF8_OUTPUT} {given}");
+                arguments.insert("vmArgs".into(), json!(all.trim_end()));
+            }
+        }
         let mut start = Self {
             arguments,
             file: file.map(Path::to_path_buf),
@@ -249,6 +264,23 @@ mod tests {
         assert_eq!(arguments["classPaths"], json!(["/p/bin"]));
         assert_eq!(arguments["javaExec"], "/jdk/bin/java");
         assert_eq!(arguments["cwd"], "/p");
+        assert_eq!(arguments["vmArgs"], UTF8_OUTPUT);
+    }
+
+    #[test]
+    fn 띄운_대상의_출력을_utf8로_받고_사용자가_정한_것은_따른다() {
+        let vm_args = |arguments: Value, attach: bool| {
+            JavaStart::new(arguments, attach, None)
+                .arguments
+                .get("vmArgs")
+                .cloned()
+        };
+        assert_eq!(
+            vm_args(json!({ "vmArgs": "-Xmx1g" }), false),
+            Some(json!(format!("{UTF8_OUTPUT} -Xmx1g")))
+        );
+        assert_eq!(vm_args(json!({ "encoding": "MS949" }), false), None);
+        assert_eq!(vm_args(json!({ "port": 5005 }), true), None);
     }
 
     #[test]
