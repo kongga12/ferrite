@@ -113,7 +113,12 @@ impl QuickOpen {
                         for (i, m) in self.matches.iter().enumerate() {
                             let row = ui.selectable_label(
                                 i == self.selected,
-                                highlighted(ui, &self.files[m.index], &m.positions),
+                                highlighted(
+                                    ui,
+                                    &self.files[m.index],
+                                    &m.positions,
+                                    i == self.selected,
+                                ),
                             );
                             if i == self.selected && (down || up) {
                                 row.scroll_to_me(None);
@@ -134,8 +139,19 @@ impl QuickOpen {
 }
 
 /// 파일 이름(굵게) 다음에 폴더(흐리게). 일치한 글자는 강조색으로 칠한다.
-fn highlighted(ui: &egui::Ui, path: &str, positions: &[u32]) -> LayoutJob {
+fn highlighted(ui: &egui::Ui, path: &str, positions: &[u32], selected: bool) -> LayoutJob {
     let visuals = ui.visuals();
+    // 고른 줄의 바탕색 위에서는 흐린 글과 맞은 글자의 색이 묻힌다. 고른 글의 색으로 두고 맞은 글자는 밑줄로 가른다.
+    let (name, folder, match_color) = if selected {
+        let color = visuals.selection.stroke.color;
+        (color, color, color)
+    } else {
+        (
+            visuals.strong_text_color(),
+            visuals.weak_text_color(),
+            visuals.hyperlink_color,
+        )
+    };
     let font = egui::TextStyle::Body.resolve(ui.style());
     let name_start = path.rfind('/').map_or(0, |i| path[..=i].chars().count());
     let chars: Vec<char> = path.chars().collect();
@@ -145,9 +161,9 @@ fn highlighted(ui: &egui::Ui, path: &str, positions: &[u32]) -> LayoutJob {
             let hit = positions.binary_search(&((range.start + i) as u32)).is_ok();
             let format = egui::TextFormat {
                 font_id: font.clone(),
-                color: if hit { visuals.hyperlink_color } else { base },
+                color: if hit { match_color } else { base },
                 underline: if hit {
-                    egui::Stroke::new(1.0, visuals.hyperlink_color)
+                    egui::Stroke::new(1.0, match_color)
                 } else {
                     egui::Stroke::NONE
                 },
@@ -156,11 +172,7 @@ fn highlighted(ui: &egui::Ui, path: &str, positions: &[u32]) -> LayoutJob {
             job.append(&c.to_string(), 0.0, format);
         }
     };
-    push(
-        &mut job,
-        name_start..chars.len(),
-        visuals.strong_text_color(),
-    );
+    push(&mut job, name_start..chars.len(), name);
     if name_start > 0 {
         job.append(
             "  ",
@@ -170,7 +182,7 @@ fn highlighted(ui: &egui::Ui, path: &str, positions: &[u32]) -> LayoutJob {
                 ..Default::default()
             },
         );
-        push(&mut job, 0..name_start - 1, visuals.weak_text_color());
+        push(&mut job, 0..name_start - 1, folder);
     }
     job
 }

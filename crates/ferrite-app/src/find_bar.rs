@@ -107,7 +107,7 @@ impl FindBar {
             if ui.button("↓").on_hover_text("다음 (F3)").clicked() {
                 action = Some(FindAction::Next);
             }
-            ui.label(self.summary(buffer));
+            ui.label(self.summary(buffer, ui.visuals()));
             if ui.button("×").on_hover_text("닫기 (Esc)").clicked() {
                 action = Some(FindAction::Close);
             }
@@ -139,11 +139,11 @@ impl FindBar {
         action
     }
 
-    fn summary(&self, buffer: &Buffer) -> egui::RichText {
+    fn summary(&self, buffer: &Buffer, visuals: &egui::Visuals) -> egui::RichText {
         if let Some(e) = &self.error {
             let first_line = e.lines().last().unwrap_or(e);
             return egui::RichText::new(format!("정규식 오류: {first_line}"))
-                .color(egui::Color32::RED);
+                .color(visuals.error_fg_color);
         }
         if self.query.pattern.is_empty() {
             return egui::RichText::new("");

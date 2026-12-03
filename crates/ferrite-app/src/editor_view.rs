@@ -582,7 +582,7 @@ pub fn severity_color(visuals: &egui::Visuals, severity: Severity) -> Color32 {
     match severity {
         Severity::Error => visuals.error_fg_color,
         Severity::Warning => visuals.warn_fg_color,
-        Severity::Info => Color32::from_rgb(0x37, 0x94, 0xFF),
+        Severity::Info => crate::theme::info(visuals),
         Severity::Hint => visuals.weak_text_color(),
     }
 }

@@ -409,7 +409,7 @@ fn test_label(ui: &mut egui::Ui, test: Option<&Test>) {
         }
         Some(Test::Passed(version)) => {
             ui.colored_label(
-                egui::Color32::from_rgb(60, 150, 80),
+                crate::theme::passed(ui.visuals()),
                 format!("연결됨: {version}"),
             );
         }

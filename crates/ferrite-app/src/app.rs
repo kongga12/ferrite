@@ -308,6 +308,7 @@ fn apply_settings(ctx: &egui::Context, settings: &Settings) {
         Theme::Dark => egui::ThemePreference::Dark,
         Theme::Light => egui::ThemePreference::Light,
     });
+    crate::theme::apply(ctx);
     let size = settings.font_size;
     ctx.all_styles_mut(|style| {
         if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Monospace) {
@@ -3427,7 +3428,11 @@ impl FerriteApp {
         let mut restart = None;
         let mut install = None;
         egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let narrow = ui.available_width() < 1000.0;
+            if narrow {
+                ui.add(egui::Label::new(&self.status).truncate());
+            }
+            let mut items = |ui: &mut egui::Ui| {
                 self.updater.status_ui(ui);
                 if let Some(doc) = self.active.map(|i| &mut self.docs[i]) {
                     let count = |s| {
@@ -3570,10 +3575,23 @@ impl FerriteApp {
                 }
                 self.git.status_bar(ui);
                 // 남은 폭에 상태 메시지를 둔다. 길면 말줄임으로 잘라 오른쪽 항목과 겹치지 않게 한다.
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(&self.status).truncate());
+                if !narrow {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(&self.status).truncate());
+                    });
+                }
+            };
+            // 창이 좁으면 항목이 줄을 다 써 상태 메시지가 사라진다. 메시지를 윗줄에 따로 두고 항목은 넘치면 줄을 바꾼다
+            // (오른쪽부터 놓는 배치는 줄을 바꾸면 패널이 그만큼 커지지 않아 왼쪽부터 놓는다).
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    // 이름표 가운데("줄 1, 열 / 1")에서 꺾지 않고 통째로 다음 줄로 보낸다.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    items(ui);
                 });
-            });
+            } else {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), items);
+            }
         });
         if let Some((path, lang)) = restart {
             self.hub.restart(&path, lang);
@@ -5101,6 +5119,53 @@ mod tests {
         let app = harness.state_mut();
         app.servers = ServerManager::new(root.to_path_buf());
         app.hub = LspHub::new(ctx, root.to_path_buf());
+    }
+
+    #[test]
+    fn 좁은_창에서도_상태_메시지와_항목이_모두_창_안에_보인다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-status-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Git 상태와 언어 서버 설치 단추까지 나오게 한다(항목이 가장 많은 때).
+        git(&dir, &["init", "-q"]);
+        let file = dir.join("Main.java");
+        fs::write(&file, "class Main {}\n").unwrap();
+        // 가장 좁은 창(main.rs), 150% 배율의 1280 창, 넓은 창.
+        for width in [640.0, 853.0, 1280.0] {
+            let mut harness = harness_builder()
+                .with_size(egui::vec2(width, 500.0))
+                .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+            isolate_servers(&mut harness, &dir.join("servers"));
+            harness.state_mut().open_file(file.clone());
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while harness.query_by_label_contains("Git: ").is_none() {
+                assert!(Instant::now() < deadline, "Git 상태를 읽지 못함");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                harness.run_ok();
+            }
+            let message = "저장했습니다: Main.java";
+            harness.state_mut().status = message.into();
+            harness.run_ok();
+            harness.run_ok();
+            let mut rects: Vec<egui::Rect> =
+                [message, "Java", "줄 1, 열 1", "공백: 4", "오류 0 · 경고 0"]
+                    .into_iter()
+                    .map(|label| harness.get_by_label(label).rect())
+                    .collect();
+            rects.push(harness.get_by_label_contains("Git: ").rect());
+            for (i, rect) in rects.iter().enumerate() {
+                assert!(
+                    rect.min.x >= 0.0 && rect.max.x <= width && rect.max.y <= 500.0,
+                    "{width}: {rects:?}"
+                );
+                assert!(
+                    rects[..i].iter().all(|other| !other.intersects(*rect)),
+                    "{width}: {rects:?}"
+                );
+            }
+            assert!(rects[0].width() > 100.0, "{width}: 메시지가 잘림 {rects:?}");
+        }
+        remove_project(&dir);
     }
 
     #[test]

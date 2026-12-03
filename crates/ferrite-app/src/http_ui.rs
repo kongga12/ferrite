@@ -575,7 +575,7 @@ impl HttpPanel {
         let r = &shown.response;
         ui.horizontal_wrapped(|ui| {
             let color = match r.status {
-                200..=299 => PASSED,
+                200..=299 => crate::theme::passed(ui.visuals()),
                 300..=399 => ui.visuals().hyperlink_color,
                 _ => ui.visuals().error_fg_color,
             };
@@ -606,7 +606,10 @@ impl HttpPanel {
                     format!("테스트 {total}개 중 {failed}개 실패"),
                 );
             } else if total > 0 {
-                ui.colored_label(PASSED, format!("테스트 {total}개 통과"));
+                ui.colored_label(
+                    crate::theme::passed(ui.visuals()),
+                    format!("테스트 {total}개 통과"),
+                );
             }
         }
         if outcomes.is_empty() && self.tab == Tab::Script {
@@ -662,9 +665,6 @@ impl HttpPanel {
     }
 }
 
-/// 2xx 상태와 통과한 테스트의 색.
-const PASSED: egui::Color32 = egui::Color32::from_rgb(60, 170, 90);
-
 /// 응답 스크립트의 테스트(통과·실패와 까닭), 오류, 로그.
 fn script_ui(ui: &mut egui::Ui, outcome: &Outcome) {
     if let Some(error) = &outcome.error {
@@ -673,7 +673,7 @@ fn script_ui(ui: &mut egui::Ui, outcome: &Outcome) {
     for test in &outcome.tests {
         ui.horizontal_wrapped(|ui| {
             match &test.error {
-                None => ui.colored_label(PASSED, "통과"),
+                None => ui.colored_label(crate::theme::passed(ui.visuals()), "통과"),
                 Some(_) => ui.colored_label(ui.visuals().error_fg_color, "실패"),
             };
             ui.label(&test.name);

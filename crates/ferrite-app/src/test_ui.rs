@@ -1068,7 +1068,7 @@ impl TestPanel {
 
 fn outcome_label(ui: &egui::Ui, outcome: Outcome) -> (&'static str, egui::Color32) {
     match outcome {
-        Outcome::Passed => ("통과", egui::Color32::from_rgb(60, 170, 90)),
+        Outcome::Passed => ("통과", crate::theme::passed(ui.visuals())),
         Outcome::Failed => ("실패", ui.visuals().error_fg_color),
         Outcome::Skipped => ("건너뜀", ui.visuals().weak_text_color()),
     }
