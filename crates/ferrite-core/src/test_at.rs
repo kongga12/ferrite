@@ -569,8 +569,9 @@ pub fn debug_config(at: &TestAt, path: &Path, dir: &Path) -> Option<DebugConfig>
                 .find(|dir| dir.join("Cargo.toml").is_file())?;
             // 패키지 폴더에서 빌드한다(`rust-toolchain.toml`·`.cargo/config.toml`을 거기서부터 찾는다).
             build = Some(format!(
-                "cd \"{}\" && cargo test {target} --no-run --message-format=json-render-diagnostics",
-                package.display()
+                "cd \"{}\" && cargo test {target} --no-run {}",
+                package.display(),
+                crate::debug_config::BUILD_MESSAGES
             ));
             let name = if at.name.is_empty() {
                 at.suite.clone()

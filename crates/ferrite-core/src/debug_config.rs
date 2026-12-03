@@ -84,8 +84,11 @@ impl DebugConfig {
     }
 }
 
-/// `program`에 적으면 빌드(`build`)한 뒤 cargo가 알린 테스트 실행 파일로 바뀐다(이름에 해시가 들어 미리 알지 못한다).
-pub const BUILT_PROGRAM: &str = "${cargoTestExecutable}";
+/// `program`에 적으면 빌드(`build`)한 뒤 cargo가 알린 실행 파일로 바뀐다. 어디에 생기는지 미리 알지 못한다: 빌드 폴더는
+/// `CARGO_TARGET_DIR`과 여러 곳의 `.cargo/config.toml`(`target-dir`, `target`)이 바꾸고, 테스트는 이름에 해시가 든다.
+pub const BUILT_PROGRAM: &str = "${cargoExecutable}";
+/// cargo가 빌드한 것을 JSON으로 알리게 하는 옵션(오류와 경고는 글로).
+pub(crate) const BUILD_MESSAGES: &str = "--message-format=json-render-diagnostics";
 
 /// 빌드 출력으로 `BUILT_PROGRAM`을 바꾼다.
 pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), String> {
@@ -95,8 +98,8 @@ pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), Stri
     else {
         return Ok(());
     };
-    let built = crate::test_report::test_executable(output)
-        .ok_or("cargo가 빌드한 테스트 실행 파일을 알리지 않았습니다")?;
+    let built = crate::test_report::built_executable(output)
+        .ok_or("cargo가 빌드한 실행 파일을 알리지 않았습니다")?;
     *program = Value::String(built);
     Ok(())
 }
@@ -282,16 +285,10 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
         Some("rs") => crate::cargo::bins(root, file)
             .into_iter()
             .map(|bin| {
-                let inside = bin.workspace.starts_with(root);
-                let base = if inside {
+                let base = if bin.workspace.starts_with(root) {
                     bin.workspace.as_path()
                 } else {
                     root
-                };
-                let target = if inside {
-                    workspace_path(root, base)
-                } else {
-                    bin.workspace.to_string_lossy().into_owned()
                 };
                 let enter = match base.strip_prefix(root) {
                     Ok(dir) if !dir.as_os_str().is_empty() => {
@@ -300,16 +297,15 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                     _ => String::new(),
                 };
                 DebugConfig {
-                    build: Some(format!("{enter}cargo build {}", bin.select(base))),
+                    build: Some(format!(
+                        "{enter}cargo build {} {BUILD_MESSAGES}",
+                        bin.select(base)
+                    )),
                     ..config(
                         format!("Rust: {} (cargo build 후)", bin.name),
                         "codelldb",
                         json!({
-                            "program": format!(
-                                "{target}/target/debug/{}{}",
-                                bin.name,
-                                std::env::consts::EXE_SUFFIX
-                            ),
+                            "program": BUILT_PROGRAM,
                             "args": [],
                             "cwd": workspace_path(root, base),
                             "sourceLanguages": ["rust"],
@@ -607,17 +603,14 @@ mod tests {
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"my-app\"\n").unwrap();
         let rust = &detect(Some(&root.join("src/main.rs")), &root)[0];
         assert_eq!(rust.adapter, "codelldb");
-        assert_eq!(rust.build.as_deref(), Some("cargo build --bin my-app"));
-        let program = rust.resolved_arguments(&root, None).unwrap()["program"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(
-            program.ends_with(&format!(
-                "target/debug/my-app{}",
-                std::env::consts::EXE_SUFFIX
-            )),
-            "{program}"
+        assert_eq!(
+            rust.build.as_deref(),
+            Some("cargo build --bin my-app --message-format=json-render-diagnostics")
+        );
+        // 실행 파일은 빌드한 뒤 cargo가 알린 것으로 바꾼다.
+        assert_eq!(
+            rust.resolved_arguments(&root, None).unwrap()["program"],
+            BUILT_PROGRAM
         );
 
         let main_go = root.join("cmd").join("main.go");
@@ -676,16 +669,15 @@ mod tests {
             let configs = detect(Some(&root.join(file)), root);
             assert_eq!(configs.len(), 1, "{file}");
             let arguments = configs[0].resolved_arguments(root, None).unwrap();
-            let path = |key: &str| Path::new(arguments[key].as_str().unwrap()).to_path_buf();
+            let build = configs[0].build.as_deref().unwrap();
             (
-                configs[0].build.clone().unwrap(),
-                path("program"),
-                path("cwd"),
+                build
+                    .strip_suffix(BUILD_MESSAGES)
+                    .unwrap()
+                    .trim()
+                    .to_owned(),
+                Path::new(arguments["cwd"].as_str().unwrap()).to_path_buf(),
             )
-        };
-        let program = |dir: &Path, name: &str| {
-            dir.join("target/debug")
-                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
         };
         let native = root.join("my native");
         // 실행 파일의 소스도, 라이브러리의 파일도 작업 공간의 실행 파일로.
@@ -694,7 +686,6 @@ mod tests {
                 made(&root, &format!("my native/{file}")),
                 (
                     "cd \"my native\" && cargo build -p cli --bin cli".to_owned(),
-                    program(&native, "cli"),
                     native.clone()
                 )
             );
@@ -703,19 +694,14 @@ mod tests {
             made(&root, "tool/src/main.rs"),
             (
                 "cd \"tool\" && cargo build --bin tool".to_owned(),
-                program(&root.join("tool"), "tool"),
                 root.join("tool")
             )
         );
-        // 작업 공간의 패키지 폴더만 열면 거기서 빌드하고, 결과는 위의 작업 공간에 있다.
+        // 작업 공간의 패키지 폴더만 열면 거기서 빌드한다.
         let cli = native.join("crates/cli");
         assert_eq!(
             made(&cli, "src/main.rs"),
-            (
-                "cargo build --bin cli".to_owned(),
-                program(&native, "cli"),
-                cli.clone()
-            )
+            ("cargo build --bin cli".to_owned(), cli.clone())
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -870,6 +856,17 @@ mod tests {
         // 빌드가 실행 파일을 알리지 않았다.
         let mut arguments = json!({ "program": BUILT_PROGRAM });
         assert!(use_built_program(&mut arguments, "Finished").is_err());
+        // `cargo build --bin`은 테스트 실행 파일이 없다.
+        let output = "{\"reason\":\"compiler-artifact\",\"profile\":{\"test\":false},\"executable\":null}\n\
+            {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":false},\"executable\":\"/out/demo\"}\n";
+        use_built_program(&mut arguments, output).unwrap();
+        assert_eq!(arguments, json!({ "program": "/out/demo" }));
+    }
+
+    #[test]
+    fn 빌드_출력에서_cargo의_json은_보이지_않는다() {
+        let output =
+            "   Compiling demo\n{\"reason\":\"build-finished\",\"success\":true}\n    Finished\n";
         let shown = crate::test_report::without_json(output);
         assert!(shown.contains("Compiling") && shown.contains("Finished"));
         assert!(!shown.contains("reason"), "{shown}");
