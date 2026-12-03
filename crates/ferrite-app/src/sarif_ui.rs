@@ -221,16 +221,15 @@ impl SarifPanel {
             }
             let mut target = None;
             if !self.maven.is_empty() {
-                let label = "egov 룰셋 넣기";
                 let button = match self.maven.as_slice() {
                     [project] => {
-                        let button = ui.button(label);
+                        let button = ui.button("egov 룰셋 넣기");
                         target = button.clicked().then(|| project.clone());
                         button
                     }
                     // 여럿이면 어느 프로젝트에 넣을지 고른다.
                     projects => {
-                        ui.menu_button(label, |ui| {
+                        ui.menu_button("egov 룰셋 넣기…", |ui| {
                             for project in projects {
                                 let name = if project == root {
                                     "연 폴더".to_owned()

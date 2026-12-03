@@ -145,6 +145,7 @@ impl<T: Choice> Picker<T> {
                             // 자동 구성은 하위 폴더 프로젝트마다 머리를 달고, 이름 끝의 `(폴더)`는 머리가 보이므로 뺀다.
                             let group = (i >= self.custom).then(|| item.group()).flatten();
                             if group.is_some() && group != previous_group {
+                                ui.add_space(4.0);
                                 ui.weak(format!("{}/", group.as_deref().unwrap_or_default()));
                             }
                             let name = group

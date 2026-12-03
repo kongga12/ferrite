@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use ferrite_codegen::project;
 
+/// 프로젝트 안의 경로를 화면에 보일 꼴(`/`로 잇는다). 정해 둔 폴더(`src/main/java`)에 이은 경로는 Windows에서 `/`와
+/// `\`가 섞인다.
+pub fn shown(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 #[derive(Default)]
 pub struct ProjectPick {
     /// 연 폴더.
@@ -58,15 +64,13 @@ impl ProjectPick {
         let (Some(workspace), Some(chosen)) = (&self.workspace, &self.chosen) else {
             return false;
         };
-        let shown = |project: &Path| match project.strip_prefix(workspace) {
-            Ok(relative) if !relative.as_os_str().is_empty() => {
-                relative.to_string_lossy().replace('\\', "/")
-            }
+        let name = |project: &Path| match project.strip_prefix(workspace) {
+            Ok(relative) if !relative.as_os_str().is_empty() => shown(relative),
             _ => "연 폴더".to_owned(),
         };
         if self.projects.len() < 2 {
             if chosen != workspace {
-                ui.label(format!("프로젝트: {}", shown(chosen)));
+                ui.label(format!("프로젝트: {}", name(chosen)));
             }
             return false;
         }
@@ -74,10 +78,10 @@ impl ProjectPick {
         ui.horizontal(|ui| {
             let label = ui.label("프로젝트");
             egui::ComboBox::from_id_salt("egov_project")
-                .selected_text(shown(chosen))
+                .selected_text(name(chosen))
                 .show_ui(ui, |ui| {
                     for project in &self.projects {
-                        ui.selectable_value(&mut next, project.clone(), shown(project));
+                        ui.selectable_value(&mut next, project.clone(), name(project));
                     }
                 })
                 .response

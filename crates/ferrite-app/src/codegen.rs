@@ -8,7 +8,7 @@ use ferrite_codegen::crud::{self, Db, Field, JUnit, Layout, Part, Rte, Spec};
 use ferrite_codegen::{ddl, project};
 use ferrite_core::text_file::{Encoding, LineEnding};
 
-use crate::project_pick::ProjectPick;
+use crate::project_pick::{ProjectPick, shown};
 
 /// 화면에서 고르는 Java 타입.
 const JAVA_TYPES: [&str; 12] = [
@@ -363,9 +363,9 @@ impl CodegenWindow {
                         .collect();
                 ui.end_row();
                 for (i, field) in self.fields.iter_mut().enumerate() {
-                    ui.add(egui::TextEdit::singleline(&mut field.column).desired_width(120.0))
+                    ui.add(table_input(&mut field.column, 120.0))
                         .labelled_by(headers[0]);
-                    ui.add(egui::TextEdit::singleline(&mut field.name).desired_width(110.0))
+                    ui.add(table_input(&mut field.name, 110.0))
                         .labelled_by(headers[1]);
                     egui::ComboBox::from_id_salt(("codegen_type", i))
                         .width(150.0)
@@ -382,7 +382,7 @@ impl CodegenWindow {
                     ui.checkbox(&mut field.not_null, "").labelled_by(headers[4]);
                     let mut length = field.max_length.map(|n| n.to_string()).unwrap_or_default();
                     if ui
-                        .add(egui::TextEdit::singleline(&mut length).desired_width(44.0))
+                        .add(table_input(&mut length, 44.0))
                         .labelled_by(headers[5])
                         .changed()
                     {
@@ -390,7 +390,7 @@ impl CodegenWindow {
                     }
                     let mut comment = field.comment.clone().unwrap_or_default();
                     if ui
-                        .add(egui::TextEdit::singleline(&mut comment).desired_width(160.0))
+                        .add(table_input(&mut comment, 160.0))
                         .labelled_by(headers[6])
                         .changed()
                     {
@@ -422,10 +422,10 @@ impl CodegenWindow {
                 existing += 1;
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("{} (있음, 덮어씀)", path.display()),
+                    format!("{} (있음, 덮어씀)", shown(&path)),
                 );
             } else {
-                ui.monospace(path.display().to_string());
+                ui.monospace(shown(&path));
             }
         }
         if existing > 0 {
@@ -435,6 +435,12 @@ impl CodegenWindow {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
     }
+}
+
+/// 표의 칸에 둘 입력란. egui의 표는 마지막이 아닌 열에서 원하는 너비(`desired_width`)를 무시하고 열 제목만 한 칸으로
+/// 줄인다. 가장 작은 너비로 준다.
+fn table_input(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).min_size(egui::vec2(width, 0.0))
 }
 
 /// 이름표와, 그 이름표로 이름 붙인 입력란(화면 읽기 프로그램이 읽을 수 있게).

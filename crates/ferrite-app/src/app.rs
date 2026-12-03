@@ -5464,6 +5464,14 @@ mod tests {
         harness.get_by_label("DDL 읽기").click();
         harness.run();
         harness.get_by_label("열 2개를 읽었습니다");
+        // 필드 표의 칸에 이름이 들어간다(표가 칸을 열 제목만 하게 줄이지 않는다).
+        for (label, width) in [("열", 120.0), ("필드", 110.0), ("설명", 160.0)] {
+            for cell in harness.get_all_by_role_and_label(Role::TextInput, label) {
+                assert!(cell.rect().width() >= width, "{label}: {}", cell.rect());
+            }
+        }
+        // 만들 파일은 `/`로 이어 보인다(Windows에서도).
+        harness.get_by_label("src/main/java/egovframework/example/notice/service/NoticeVO.java");
         harness.get_by_label("생성").click();
         harness.run();
 
@@ -7759,6 +7767,13 @@ mod tests {
         assert!(run_until(&mut harness, |app| app.http.done()));
         harness.get_by_label("200 OK");
         harness.get_by_label("쿠키 1개 지우기");
+        // 헤더 값은 한 줄로 보인다(좁은 열에서 몇 글자마다 꺾이지 않는다).
+        harness.get_by_label_contains("헤더 (").click();
+        harness.run_ok();
+        let value = harness.get_by_label_contains("application/json").rect();
+        assert!(value.height() < 24.0 && value.width() > 100.0, "{value}");
+        harness.get_by_label("본문").click();
+        harness.run_ok();
 
         // Ctrl+Enter: 커서가 든 요청(둘째)을 보낸다. 개인 환경 파일의 값도 채운다.
         harness
@@ -8397,7 +8412,7 @@ Caused by: java.lang.ClassNotFoundException: com.example.board.CalcTest
             dock::show(&mut app.layout, Pane::Problems);
         }
         harness.run_ok();
-        harness.get_by_label("egov 룰셋 넣기").click();
+        harness.get_by_label("egov 룰셋 넣기…").click();
         harness.run_ok();
         harness.get_by_role_and_label(Role::Button, "web").click();
         harness.run_ok();
