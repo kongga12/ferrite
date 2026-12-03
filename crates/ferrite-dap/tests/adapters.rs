@@ -21,13 +21,13 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ferrite-adapter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // macOS의 임시 폴더(/var)는 /private/var로 가는 링크다. go는 실제 경로로 모듈을 찾으므로(링크 경로면
-    // "모듈 밖 폴더") 실제 경로를 쓴다. 앱은 프로젝트·문서 경로를 이미 실제 경로로 맞춘다.
-    // (Windows의 canonicalize는 `\\?\` 경로를 주므로 macOS에서만 바꾼다.)
-    if cfg!(target_os = "macos") {
-        std::fs::canonicalize(&dir).unwrap()
-    } else {
-        dir
+    // 앱은 프로젝트·문서 경로를 실제 경로로 맞춘다(`real_path`). macOS의 임시 폴더(/var)는 /private/var로 가는 링크라
+    // go가 "모듈 밖 폴더"로 보고, Windows 러너의 임시 폴더는 짧은 이름(`RUNNER~1`)이라 CMake가 긴 이름으로 빌드한
+    // 소스에 중단점이 걸리지 않는다. Windows의 canonicalize가 붙이는 `\\?\`는 뗀다.
+    let real = std::fs::canonicalize(&dir).unwrap();
+    match real.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+        Some(path) => PathBuf::from(path),
+        None => real,
     }
 }
 
@@ -391,25 +391,8 @@ fn codelldb를_설치해_rust를_디버그한다() {
     )
     .unwrap();
     std::fs::copy(&source, &main).unwrap();
-    // 앱처럼 빌드하고, cargo가 알린 실행 파일을 띄울 인자를 만든다.
-    let built_arguments = |config: &ferrite_core::debug_config::DebugConfig| {
-        // CI는 이 저장소의 빌드를 줄이려고 줄 번호만 남긴다(`line-tables-only`). 물려받으면 지역 변수가 없다.
-        let built = shell(config.build.as_deref().unwrap())
-            .current_dir(&project)
-            .env_remove("CARGO_PROFILE_DEV_DEBUG")
-            .output()
-            .unwrap();
-        let output = String::from_utf8_lossy(&built.stdout);
-        assert!(
-            built.status.success(),
-            "{output}{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let mut arguments = config.resolved_arguments(&project, Some(&main)).unwrap();
-        ferrite_core::debug_config::use_built_program(&mut arguments, &output).unwrap();
-        arguments
-    };
-    let arguments = built_arguments(&ferrite_core::debug_config::detect(Some(&main), &project)[0]);
+    let config = &ferrite_core::debug_config::detect(Some(&main), &project)[0];
+    let arguments = built_arguments(config, &project, &main);
     assert_locals(&locals_at_breakpoint(
         &adapter, "codelldb", arguments, &main, 3,
     ));
@@ -421,12 +404,65 @@ fn codelldb를_설치해_rust를_디버그한다() {
     let line = text.lines().position(|l| l.contains("fn 더한다")).unwrap();
     let at = ferrite_core::test_at::test_at(&main, &text, line, &project).expect("커서의 테스트");
     let config = ferrite_core::test_at::debug_config(&at, &main, &project).expect("디버그 구성");
-    let arguments = built_arguments(&config);
+    let arguments = built_arguments(&config, &project, &main);
     assert_locals(&locals_at_breakpoint(
         &adapter, "codelldb", arguments, &main, 3,
     ));
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+#[ignore = "GitHub에서 codelldb(약 45~56MB)를 받는다. CMake와 C++ 컴파일러가 필요하다"]
+fn codelldb로_cmake_프로젝트의_cpp를_디버그한다() {
+    if !require("CMake", find_program("cmake").is_some()) {
+        return;
+    }
+    let (servers, project) = (temp_dir("codelldb-cpp-servers"), temp_dir("codelldb-cpp"));
+    let native = project.join("native");
+    let source = native.join("src/main.cpp");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(
+        native.join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.14)\nproject(demo CXX)\nset(CMAKE_CXX_STANDARD 11)\nadd_executable(${PROJECT_NAME} src/main.cpp)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &source,
+        "#include <chrono>\n#include <cstdio>\n#include <thread>\n\nint add(int a, int b) {\n    int total = a + b;\n    std::printf(\"\\n\");\n    return total;\n}\n\nint main() {\n    int y = add(41, 1);\n    std::printf(\"결과 %d\\n\", y);\n    std::this_thread::sleep_for(std::chrono::seconds(4));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let adapter = install_adapter(&servers, "codelldb", &project);
+    let config = &ferrite_core::debug_config::detect(Some(&source), &project)[0];
+    let arguments = built_arguments(config, &project, &source);
+    assert_locals(&locals_at_breakpoint(
+        &adapter, "codelldb", arguments, &source, 8,
+    ));
+    let _ = std::fs::remove_dir_all(&servers);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// 앱처럼 구성의 명령으로 빌드하고, 빌드한 실행 파일을 띄울 인자를 만든다.
+fn built_arguments(
+    config: &ferrite_core::debug_config::DebugConfig,
+    project: &Path,
+    source: &Path,
+) -> Value {
+    // CI는 이 저장소의 빌드를 줄이려고 줄 번호만 남긴다(`line-tables-only`). 물려받으면 지역 변수가 없다.
+    let built = shell(config.build.as_deref().unwrap())
+        .current_dir(project)
+        .env_remove("CARGO_PROFILE_DEV_DEBUG")
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&built.stdout);
+    assert!(
+        built.status.success(),
+        "{output}{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut arguments = config.resolved_arguments(project, Some(source)).unwrap();
+    ferrite_core::debug_config::use_built_program(&mut arguments, &output).unwrap();
+    arguments
 }
 
 #[test]

@@ -87,19 +87,34 @@ impl DebugConfig {
 /// `program`에 적으면 빌드(`build`)한 뒤 cargo가 알린 실행 파일로 바뀐다. 어디에 생기는지 미리 알지 못한다: 빌드 폴더는
 /// `CARGO_TARGET_DIR`과 여러 곳의 `.cargo/config.toml`(`target-dir`, `target`)이 바꾸고, 테스트는 이름에 해시가 든다.
 pub const BUILT_PROGRAM: &str = "${cargoExecutable}";
+/// `program`에 `${cmakeExecutable:빌드 폴더:대상}`으로 적으면 빌드한 뒤 CMake가 그 빌드 폴더에 적어 둔 실행 파일로 바뀐다.
+/// 어디에 생기는지는 생성기(`Debug/` 아래인지)와 프로젝트의 설정(`RUNTIME_OUTPUT_DIRECTORY`, 이름)이 정한다.
+const CMAKE_PROGRAM: &str = "${cmakeExecutable:";
 /// cargo가 빌드한 것을 JSON으로 알리게 하는 옵션(오류와 경고는 글로).
 pub(crate) const BUILD_MESSAGES: &str = "--message-format=json-render-diagnostics";
 
-/// 빌드 출력으로 `BUILT_PROGRAM`을 바꾼다.
+/// 빌드한 뒤 `BUILT_PROGRAM`(빌드 출력으로)과 `CMAKE_PROGRAM`을 바꾼다.
 pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), String> {
-    let Some(program) = arguments
-        .get_mut("program")
-        .filter(|program| *program == BUILT_PROGRAM)
-    else {
+    let Some(program) = arguments.get_mut("program") else {
         return Ok(());
     };
-    let built = crate::test_report::built_executable(output)
-        .ok_or("cargo가 빌드한 실행 파일을 알리지 않았습니다")?;
+    let built = if *program == BUILT_PROGRAM {
+        crate::test_report::built_executable(output)
+            .ok_or("cargo가 빌드한 실행 파일을 알리지 않았습니다")?
+    } else if let Some((build, name)) = program
+        .as_str()
+        .and_then(|text| text.strip_prefix(CMAKE_PROGRAM)?.strip_suffix('}'))
+        .and_then(|text| text.rsplit_once(':'))
+    {
+        crate::cmake::executable(Path::new(build), name)
+            .ok_or_else(|| {
+                format!("CMake가 {name}의 자리를 알리지 않았습니다(CMake 3.14 이상이 필요합니다)")
+            })?
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        return Ok(());
+    };
     *program = Value::String(built);
     Ok(())
 }
@@ -290,12 +305,7 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                 } else {
                     root
                 };
-                let enter = match base.strip_prefix(root) {
-                    Ok(dir) if !dir.as_os_str().is_empty() => {
-                        format!("cd \"{}\" && ", dir.to_string_lossy().replace('\\', "/"))
-                    }
-                    _ => String::new(),
-                };
+                let enter = enter(root, base);
                 DebugConfig {
                     build: Some(format!(
                         "{enter}cargo build {} {BUILD_MESSAGES}",
@@ -312,6 +322,30 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                         }),
                     )
                 }
+            })
+            .collect(),
+        // CMake로 실행 파일을 빌드한 뒤 띄운다. 작업 폴더는 실행 구성과 같이 프로젝트 폴더다.
+        Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx") => file
+            .and_then(|file| crate::cmake::project(root, file))
+            .into_iter()
+            .flat_map(|project| {
+                let cwd = workspace_path(root, &project.dir);
+                let enter = enter(root, &project.dir);
+                project.executables.into_iter().map(move |name| {
+                    let (build, folder) = crate::cmake::build_command(&project.dir, &name);
+                    DebugConfig {
+                        build: Some(format!("{enter}{build}")),
+                        ..config(
+                            format!("C/C++: {name} (cmake 빌드 후)"),
+                            "codelldb",
+                            json!({
+                                "program": format!("{CMAKE_PROGRAM}{cwd}/{folder}:{name}}}"),
+                                "args": [],
+                                "cwd": cwd,
+                            }),
+                        )
+                    }
+                })
             })
             .collect(),
         // java-debug(jdt.ls 번들): 메인 클래스·클래스패스는 시작할 때 jdt.ls에 묻는다. 톰캣·Boot는 실행의
@@ -369,6 +403,16 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
             browser_configs(root, project)
         }
         _ => Vec::new(),
+    }
+}
+
+/// 빌드 명령을 `dir`에서 돌리게 앞에 붙일 것(명령은 `root`에서 돈다).
+fn enter(root: &Path, dir: &Path) -> String {
+    match dir.strip_prefix(root) {
+        Ok(dir) if !dir.as_os_str().is_empty() => {
+            format!("cd \"{}\" && ", dir.to_string_lossy().replace('\\', "/"))
+        }
+        _ => String::new(),
     }
 }
 
@@ -861,6 +905,57 @@ mod tests {
             {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":false},\"executable\":\"/out/demo\"}\n";
         use_built_program(&mut arguments, output).unwrap();
         assert_eq!(arguments, json!({ "program": "/out/demo" }));
+    }
+
+    #[test]
+    fn c와_cpp_파일은_cmake의_실행_파일을_빌드해_띄운다() {
+        let root = std::env::temp_dir().join(format!("ferrite-debug-cmake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let native = root.join("my native");
+        std::fs::create_dir_all(&native).unwrap();
+        let file = native.join("main.cpp");
+        assert!(
+            detect(Some(&file), &root).is_empty(),
+            "CMake 프로젝트가 아님"
+        );
+        std::fs::write(
+            native.join("CMakeLists.txt"),
+            "add_executable(app main.cpp)",
+        )
+        .unwrap();
+        let config = &detect(Some(&file), &root)[0];
+        assert_eq!(config.adapter, "codelldb");
+        let build = config.build.as_deref().unwrap();
+        assert!(build.starts_with("cd \"my native\" && cmake "), "{build}");
+        let mut arguments = config.resolved_arguments(&root, Some(&file)).unwrap();
+        assert_eq!(Path::new(arguments["cwd"].as_str().unwrap()), native);
+        assert!(use_built_program(&mut arguments, "").is_err(), "빌드 전");
+        // Visual Studio 생성기가 적은 꼴: 다중 구성이고 산출물에 .pdb도 든다. 앞서 구성한 답도 남아 있다.
+        let reply = native.join("build/.cmake/api/v1/reply");
+        std::fs::create_dir_all(&reply).unwrap();
+        for (name, text) in [
+            ("index-2026-01-01T00-00-00-0000.json", "{}"),
+            (
+                "index-2026-12-03T00-00-00-0000.json",
+                r#"{"reply":{"codemodel-v2":{"jsonFile":"codemodel-v2-1.json"}}}"#,
+            ),
+            (
+                "codemodel-v2-1.json",
+                r#"{"configurations":[{"name":"Release","targets":[]},{"name":"Debug","targets":[{"name":"lib","jsonFile":"x"},{"name":"app","jsonFile":"target-app.json"}]}]}"#,
+            ),
+            (
+                "target-app.json",
+                r#"{"nameOnDisk":"my-app.exe","artifacts":[{"path":"bin/Debug/my-app.pdb"},{"path":"bin/Debug/my-app.exe"}]}"#,
+            ),
+        ] {
+            std::fs::write(reply.join(name), text).unwrap();
+        }
+        use_built_program(&mut arguments, "").unwrap();
+        assert_eq!(
+            Path::new(arguments["program"].as_str().unwrap()),
+            native.join("build/bin/Debug/my-app.exe")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

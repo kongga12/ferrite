@@ -3899,6 +3899,73 @@ fn go_한_패키지의_빌드만_깨지면_실패만_다시가_그_패키지의_
 }
 
 #[test]
+#[ignore = "CMake 3.14 이상과 C 컴파일러가 필요하다"]
+fn cmake_디버그_구성은_파일의_실행_파일을_디버그용으로_빌드해_띄운다() {
+    if !require("cmake --version") {
+        return;
+    }
+    let root = temp_dir("cmake-debug");
+    let native = root.join("my native");
+    let show = |name: &str| {
+        format!(
+            "#include <stdio.h>\nconst char *note(void);\nint main(void) {{\n#ifdef NDEBUG\n    puts(\"optimized\");\n#endif\n    printf(\"{name} %s\\n\", note());\n    return 0;\n}}\n"
+        )
+    };
+    for (file, text) in [
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.14)\nproject(demo C)\nadd_library(note STATIC src/note.c)\nset(SOURCES src/main.c)\nadd_executable(${PROJECT_NAME} ${SOURCES})\ntarget_link_libraries(${PROJECT_NAME} note)\nset_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME renamed RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/out)\nadd_subdirectory(tools)\n"
+                .to_owned(),
+        ),
+        (
+            "tools/CMakeLists.txt",
+            "add_executable(tool tool.c)\ntarget_link_libraries(tool note)\n".to_owned(),
+        ),
+        ("src/main.c", show("main")),
+        ("src/note.c", "const char *note(void) { return \"hello\"; }\n".to_owned()),
+        ("tools/tool.c", show("tool")),
+    ] {
+        let path = native.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let output = |file: &str| -> Vec<String> {
+        let file = native.join(file);
+        ferrite_core::debug_config::detect(Some(&file), &root)
+            .iter()
+            .map(|config| {
+                let (ok, built) = run(&root, config.build.as_deref().unwrap());
+                assert!(ok, "{:?}\n{built}", config.build);
+                let mut arguments = config.resolved_arguments(&root, Some(&file)).unwrap();
+                ferrite_core::debug_config::use_built_program(&mut arguments, &built).unwrap();
+                let output = std::process::Command::new(arguments["program"].as_str().unwrap())
+                    .current_dir(arguments["cwd"].as_str().unwrap())
+                    .output()
+                    .unwrap_or_else(|e| panic!("{arguments}: {e}"));
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(output("src/main.c"), ["main hello"]);
+    assert_eq!(output("tools/tool.c"), ["tool hello"]);
+    assert_eq!(
+        output("src/note.c"),
+        ["main hello", "tool hello"],
+        "라이브러리의 파일이면 실행 파일 모두"
+    );
+    // 빌드 폴더를 최적화 빌드로 정해 두었으면 그것은 두고 따로 빌드한다.
+    assert!(run(&native, "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release").0);
+    assert_eq!(output("src/main.c"), ["main hello"]);
+    let cache = std::fs::read_to_string(native.join("build/CMakeCache.txt")).unwrap();
+    assert!(
+        cache.contains("CMAKE_BUILD_TYPE") && !cache.contains("=Debug\n"),
+        "{cache}"
+    );
+    assert!(native.join("build/debug/CMakeCache.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "CMake 3.21 이상이 필요하다"]
 fn ctest_output_junit과_실패만_다시() {
     if !require("ctest --version") {
