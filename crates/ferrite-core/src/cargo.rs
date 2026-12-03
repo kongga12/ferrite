@@ -125,6 +125,19 @@ pub fn test_suite(file: &Path) -> Option<String> {
     with_modules(head(package, "bin", &bins.first()?.name), &src)
 }
 
+/// 이름이 `package`인 패키지의 폴더. `dir`에서 돌린 cargo가 보는 작업 공간에서 찾는다.
+pub fn package_dir(dir: &Path, package: &str) -> Option<PathBuf> {
+    let (base, manifest) = dir.ancestors().find_map(|dir| Some((dir, read(dir)?)))?;
+    members(&workspace_of(base, &manifest))
+        .into_iter()
+        .chain([base.to_path_buf()])
+        .find(|dir| {
+            read(dir)
+                .and_then(|m| Some(m.get("package")?.get("name")?.as_str()? == package))
+                .unwrap_or(false)
+        })
+}
+
 fn read(dir: &Path) -> Option<Table> {
     let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     toml::from_str(text.trim_start_matches('\u{feff}')).ok()
@@ -370,6 +383,14 @@ mod tests {
         );
         let old = at(&root, "crates/old/src/main.rs");
         assert_eq!(old.workspace, old.dir, "뺀 패키지는 따로 선다");
+        let found = |from: &str, package: &str| package_dir(&root.join(from), package);
+        assert_eq!(found("", "cli"), Some(root.join("crates/cli")));
+        assert_eq!(
+            found("crates/core/src", "gen"),
+            Some(root.join("tools/gen"))
+        );
+        assert_eq!(found("crates/old", "old"), Some(root.join("crates/old")));
+        assert_eq!(found("", "old"), None, "뺀 패키지");
         // 패키지 폴더만 열어도 작업 공간은 그 위에서 찾는다.
         assert_eq!(at(&root.join("crates/cli"), "src/main.rs").workspace, root);
         // Cargo 프로젝트가 아닌 폴더.

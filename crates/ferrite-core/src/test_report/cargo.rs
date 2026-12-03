@@ -317,14 +317,67 @@ pub fn parse_cargo(output: &str) -> Vec<Case> {
     cases
 }
 
-/// 시험 도구가 아는 이름(`cargo::tests::이름`). 이름이 빈 것(모듈 전체)은 모듈이다.
 fn full_name(case: &Case) -> String {
-    let (_, module) = split_suite(&case.suite);
-    match (module, case.name.as_str()) {
+    filter(&case.suite, &case.name)
+}
+
+/// 시험 도구가 아는 이름(`cargo::tests::이름`). 이름이 빈 것(모듈 전체)은 모듈이다.
+fn filter(suite: &str, name: &str) -> String {
+    match (split_suite(suite).1, name) {
         ("", name) => name.to_owned(),
         (module, "") => module.to_owned(),
         (module, name) => format!("{module}::{name}"),
     }
+}
+
+/// 테스트(묶음 `suite`·이름 `name`, 빈 이름은 묶음 전체)를 디버거로 띄울 때: 그것이 든 테스트 실행 파일만 빌드하는
+/// 인자(`--lib`)와, 그 실행 파일에 줄 인자. 문서 예제는 실행 파일이 남지 않아 None이다.
+pub(crate) fn debug_arguments(suite: &str, name: &str) -> Option<(String, Vec<String>)> {
+    let (_, target) = selector(split_suite(suite).0).filter(|(_, what)| what != "--doc")?;
+    let filter = filter(suite, name);
+    // 출력을 바로 보이고 한 스레드로 돌린다(다른 테스트가 함께 멈추지 않게).
+    let mut args: Vec<String> = vec!["--nocapture".into(), "--test-threads=1".into()];
+    if !name.is_empty() {
+        // 하나를 고른 것이면 `#[ignore]`여도 돌린다.
+        args.extend(["--exact".into(), "--include-ignored".into()]);
+    }
+    if !filter.is_empty() {
+        args.push(filter);
+    }
+    Some((target, args))
+}
+
+/// 묶음의 패키지.
+pub(crate) fn package(suite: &str) -> &str {
+    let head = split_suite(suite).0;
+    head.split_once('(').map_or(head, |(package, _)| package)
+}
+
+/// `cargo test --no-run --message-format=json-render-diagnostics`의 출력에서 빌드한 테스트 실행 파일.
+pub fn test_executable(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let event: Value = line
+            .starts_with(JSON)
+            .then(|| serde_json::from_str(line).ok())
+            .flatten()?;
+        // 통합 테스트는 패키지의 보통 실행 파일도 함께 빌드한다.
+        event
+            .pointer("/profile/test")
+            .and_then(Value::as_bool)
+            .filter(|test| *test)?;
+        Some(event.get("executable")?.as_str()?.to_owned())
+    })
+}
+
+/// cargo의 JSON 한 줄의 앞.
+const JSON: &str = "{\"reason\":";
+
+/// 사람에게 보일 출력(cargo의 JSON을 뺀다).
+pub fn without_json(output: &str) -> String {
+    output
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(JSON))
+        .collect()
 }
 
 /// 묶음의 앞부분을 고르는 인자(패키지, 무엇). 어느 패키지인지 모르면 None.

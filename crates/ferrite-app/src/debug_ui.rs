@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use ferrite_core::debug_config::{self, CustomAdapter, DebugConfig};
+use ferrite_core::test_report::without_json;
 use ferrite_dap::cdp::{self, Proxy};
 use ferrite_dap::page_lines::{self, PageMap};
 use ferrite_dap::{
@@ -805,15 +806,18 @@ impl Debugger {
             notices.push(DebugNotice::Status(format!("디버그 중: {}", self.name)));
         }
         if let Some(result) = self.pending.as_ref().and_then(|p| p.build.try_recv().ok()) {
-            let Some(pending) = self.pending.take() else {
+            let Some(mut pending) = self.pending.take() else {
                 return notices;
             };
             match result {
                 Ok(output) => {
-                    self.push_console(&output);
-                    if let Err(e) =
-                        self.launch(&pending.adapter, pending.launch, pending.breakpoints)
-                    {
+                    self.push_console(&without_json(&output));
+                    let launched =
+                        debug_config::use_built_program(&mut pending.launch.arguments, &output)
+                            .and_then(|()| {
+                                self.launch(&pending.adapter, pending.launch, pending.breakpoints)
+                            });
+                    if let Err(e) = launched {
                         self.push_console(&format!("[오류] {e}\n"));
                         notices.push(DebugNotice::Status(format!(
                             "디버그를 시작하지 못했습니다: {e}"
@@ -821,7 +825,7 @@ impl Debugger {
                     }
                 }
                 Err(output) => {
-                    self.push_console(&output);
+                    self.push_console(&without_json(&output));
                     notices.push(DebugNotice::Status(
                         "빌드에 실패해 디버그를 시작하지 않았습니다(디버그 출력 참고)".into(),
                     ));

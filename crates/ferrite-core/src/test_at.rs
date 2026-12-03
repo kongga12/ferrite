@@ -519,9 +519,11 @@ fn go(path: &Path, lines: &[&str], line: usize) -> Option<TestAt> {
 
 /// 커서의 테스트(`at`, `path` 파일)를 디버거로 띄우는 구성. Python은 debugpy로 pytest 모듈을 노드 ID와 함께
 /// 띄우고(작업 폴더는 `dir`, 디버그 대상 Python은 어댑터가 사용자의 것으로 채운다), Go는 delve의 test 모드로 그
-/// 패키지 폴더를 `-test.run`과 함께 띄운다. 이름이 빈 것(묶음 전체)은 거르지 않는다. Java·Kotlin은 None이다: 테스트
-/// 창이 테스트 JVM을 디버거를 기다리게 띄우고(`test_report::with_jvm_debug`) `jvm_attach_config`로 붙는다.
+/// 패키지 폴더를 `-test.run`과 함께 띄운다. Rust는 테스트 실행 파일을 빌드한 뒤 codelldb로 그 테스트만 띄운다. 이름이
+/// 빈 것(묶음 전체)은 거르지 않는다. Java·Kotlin은 None이다: 테스트 창이 테스트 JVM을 디버거를 기다리게 띄우고
+/// (`test_report::with_jvm_debug`) `jvm_attach_config`로 붙는다.
 pub fn debug_config(at: &TestAt, path: &Path, dir: &Path) -> Option<DebugConfig> {
+    let mut build = None;
     let (name, adapter, arguments) = match at.lang {
         TestLang::Python => {
             let module = python_module(path, dir).len();
@@ -559,22 +561,47 @@ pub fn debug_config(at: &TestAt, path: &Path, dir: &Path) -> Option<DebugConfig>
             };
             (name, "delve", arguments)
         }
-        // Rust의 테스트 실행 파일은 이름에 해시가 들어 빌드해 보아야 안다.
-        TestLang::Jvm | TestLang::Rust => return None,
+        TestLang::Rust => {
+            let (target, args) = crate::test_report::cargo::debug_arguments(&at.suite, &at.name)?;
+            let package = path
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.join("Cargo.toml").is_file())?;
+            // 패키지 폴더에서 빌드한다(`rust-toolchain.toml`·`.cargo/config.toml`을 거기서부터 찾는다).
+            build = Some(format!(
+                "cd \"{}\" && cargo test {target} --no-run --message-format=json-render-diagnostics",
+                package.display()
+            ));
+            let name = if at.name.is_empty() {
+                at.suite.clone()
+            } else {
+                format!("{}::{}", at.suite, at.name)
+            };
+            // `cargo test`처럼 패키지 폴더에서 돌리고 그 폴더를 환경 변수로도 알린다.
+            let arguments = json!({
+                "program": crate::debug_config::BUILT_PROGRAM,
+                "args": args,
+                "cwd": package,
+                "env": { "CARGO_MANIFEST_DIR": package },
+                "sourceLanguages": ["rust"],
+            });
+            (name, "codelldb", arguments)
+        }
+        TestLang::Jvm => return None,
     };
     Some(DebugConfig {
         name: format!("테스트 디버그: {name}"),
         adapter: adapter.to_owned(),
         request: "launch".to_owned(),
         arguments,
-        build: None,
+        build,
     })
 }
 
 /// 결과 트리의 테스트(묶음 `suite`·이름 `name`, 테스트를 돌린 폴더 `dir`)를 `debug_config`로 띄울 때 넘길 것: 커서의
 /// 테스트와 같은 꼴과 그 파일. Python은 묶음(`tests.test_a.TestX`)의 앞쪽과 맞는 `dir` 아래 `.py` 파일(가장 긴 것),
 /// Go는 `go.mod`의 모듈 경로를 뺀 패키지 폴더의 `_test.go` 파일(`debug_config`는 그 폴더만 쓴다). Go 패키지 결과
-/// (`PACKAGE_CASE`)는 패키지 전체다. 못 찾으면 None. Java·Kotlin은 테스트 창이 띄우므로 None.
+/// (`PACKAGE_CASE`)는 패키지 전체다. Rust는 묶음의 패키지의 Cargo.toml(`debug_config`는 그 폴더만 쓴다). 못 찾으면 None. Java·Kotlin은 테스트 창이 띄우므로 None.
 pub fn debug_target(
     lang: TestLang,
     suite: &str,
@@ -603,7 +630,11 @@ pub fn debug_target(
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .find(|p| p.to_string_lossy().ends_with("_test.go"))?
         }
-        TestLang::Jvm | TestLang::Rust => return None,
+        TestLang::Rust => {
+            crate::cargo::package_dir(dir, crate::test_report::cargo::package(suite))?
+                .join("Cargo.toml")
+        }
+        TestLang::Jvm => return None,
     };
     let name = if name == crate::test_report::PACKAGE_CASE {
         ""
@@ -998,6 +1029,58 @@ class CalcTest {
             debug_target(TestLang::Go, "example.com/boardx", "TestA", &dir),
             None
         );
+        // Rust: 묶음의 패키지 폴더에서 그 테스트 실행 파일을 빌드해 그 테스트만 띄운다.
+        let package = dir.join("crates").join("one");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let rust = |suite: &str, name: &str| {
+            let (at, file) = debug_target(TestLang::Rust, suite, name, &dir)?;
+            debug_config(&at, &file, &dir)
+        };
+        let config = rust("demo::calc::tests", "더한다").unwrap();
+        assert_eq!(
+            config.build.unwrap(),
+            format!(
+                "cd \"{}\" && cargo test --lib --no-run --message-format=json-render-diagnostics",
+                package.display()
+            )
+        );
+        assert_eq!(config.adapter, "codelldb");
+        assert_eq!(config.arguments["cwd"], json!(package));
+        assert_eq!(
+            config.arguments["args"],
+            json!([
+                "--nocapture",
+                "--test-threads=1",
+                "--exact",
+                "--include-ignored",
+                "calc::tests::더한다"
+            ])
+        );
+        // 묶음 전체(모듈, 통합 테스트 파일, 도중에 끝난 실행 파일).
+        let config = rust("demo(bin tool)::args", "").unwrap();
+        assert!(
+            config
+                .build
+                .unwrap()
+                .contains("cargo test --bin tool --no-run")
+        );
+        assert_eq!(
+            config.arguments["args"],
+            json!(["--nocapture", "--test-threads=1", "args"])
+        );
+        let config = rust("demo(test it)", crate::test_report::PACKAGE_CASE).unwrap();
+        assert_eq!(
+            config.arguments["args"],
+            json!(["--nocapture", "--test-threads=1"])
+        );
+        assert_eq!(rust("demo(doc)", "src/lib.rs - add (line 1)"), None);
+        assert_eq!(rust("none::tests", "x"), None, "없는 패키지");
         assert_eq!(debug_target(TestLang::Jvm, "a.B", "c", &dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

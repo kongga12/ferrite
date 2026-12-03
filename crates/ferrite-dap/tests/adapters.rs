@@ -396,6 +396,30 @@ fn codelldb를_설치해_rust를_디버그한다() {
     assert_locals(&locals_at_breakpoint(
         &adapter, "codelldb", arguments, &main, 3,
     ));
+
+    // 커서의 테스트: 앱처럼 테스트 실행 파일을 빌드하고, cargo가 알린 이름으로 그 테스트만 띄워 멈춘다.
+    let text = std::fs::read_to_string(&main).unwrap()
+        + "\n#[test]\nfn 다른_테스트() {\n    panic!(\"돌지 않는다\");\n}\n\n#[test]\nfn 더한다() {\n    main();\n}\n";
+    std::fs::write(&main, &text).unwrap();
+    let line = text.lines().position(|l| l.contains("fn 더한다")).unwrap();
+    let at = ferrite_core::test_at::test_at(&main, &text, line, &project).expect("커서의 테스트");
+    let config = ferrite_core::test_at::debug_config(&at, &main, &project).expect("디버그 구성");
+    let built = shell(config.build.as_deref().unwrap())
+        .current_dir(&project)
+        .env_remove("CARGO_PROFILE_DEV_DEBUG")
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&built.stdout);
+    assert!(
+        built.status.success(),
+        "{output}{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut arguments = config.resolved_arguments(&project, Some(&main)).unwrap();
+    ferrite_core::debug_config::use_built_program(&mut arguments, &output).unwrap();
+    assert_locals(&locals_at_breakpoint(
+        &adapter, "codelldb", arguments, &main, 3,
+    ));
     let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
