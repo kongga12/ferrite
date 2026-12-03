@@ -2971,6 +2971,16 @@
   - 검증: 단위 시험. 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나씩_고른다`: `target-dir`을 작업 공간 밖의 한글 폴더로, `target`을 이 컴퓨터의 것으로 정한 작업 공간에서도 실행 파일 둘을 빌드해 띄운다. 실제 codelldb 시험의 F5 구성도 같은 길로 띄운다(로컬에 codelldb가 없어 CI `adapters.yml`이 본다).
   - 한계: `.ferrite/debug.toml`에 `target/debug`를 적어 둔 구성은 적은 대로 띄운다. 이 컴퓨터에서 돌지 않는 대상(임베디드 등)은 빌드해도 띄우지 못한다.
   - 확인하지 못한 것: 실제 앱 창.
+  - CI: PR의 `adapters`(47051038461)와 수동 `ci.yml`(47051036698) `full` 3개 OS 통과.
+- [x] C·C++ F5 디버그(2026-12-03) — 중간
+  - 까닭: codelldb는 C·C++도 디버그하고 설치 목록에도 그렇게 적혀 있는데, C·C++ 파일에서 F5를 누르면 자동 구성이 하나도 없어 `.ferrite/debug.toml`에 빌드 명령과 실행 파일의 자리를 손으로 적어야 했다.
+  - 고침
+    - `cmake::project`: 열린 파일이 든 CMake 프로젝트(연 폴더 안에서 CMakeLists.txt가 있는 가장 위 폴더)의 `add_executable`을 읽는다. 파일을 소스로 적은 실행 파일이 있으면 그것만, 없으면(라이브러리의 파일, 헤더) 모두 보인다. 목록을 열 때 화면 스레드에서 부르므로 CMake를 돌리지 않는다. 가져온 남의 코드 폴더는 실행 구성처럼 뺀다.
+    - `cmake::build_command`: 실행 구성과 같은 `build` 폴더에서 그 실행 파일만 빌드한다. 생성기가 구성 하나짜리(Make·Ninja)면 정하지 않았을 때 디버그 정보가 없어 `CMAKE_BUILD_TYPE=Debug`로 한다. `build`를 `Release`·`MinSizeRel`로 정해 두었으면 건드리지 않고 `build/debug`에 따로 빌드한다.
+    - 실행 파일의 자리는 빌드한 뒤 CMake가 적은 것(File API의 codemodel)에서 읽는다. 생성기마다 `Debug/` 아래인지가 다르고 프로젝트가 이름과 폴더를 바꿀 수 있어 짐작하지 않는다(`${cmakeExecutable:빌드 폴더:대상}`을 `use_built_program`이 바꾼다).
+  - 검증: 단위 시험(주석·따옴표·변수·`if` 갈래·하위 폴더, 끊긴 글, 끝없이 커지는 변수, 다중 구성의 File API 답). 실제 CMake 3.31과 Visual Studio 2022(로컬 Windows) `cmake_디버그_구성은_파일의_실행_파일을_디버그용으로_빌드해_띄운다`: 이름과 출력 폴더를 바꾼 실행 파일과 하위 폴더의 실행 파일을 빌드해 띄우고, `Release`로 정해 둔 폴더를 바꾸지 않는다. 실제 codelldb `codelldb로_cmake_프로젝트의_cpp를_디버그한다`: 로컬에 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다.
+  - 한계: CMake 3.14 이상이어야 한다. `file(GLOB)`으로 모은 소스는 어느 실행 파일의 것인지 몰라 모두 보이고, 함수·매크로·`foreach`가 만드는 실행 파일과 `include`한 파일의 것은 보이지 않는다. `CMakePresets.json`과 다른 빌드 폴더는 쓰지 않는다. `build/debug`에는 `build`에 준 옵션(`-D`)이 가지 않는다. CMake를 쓰지 않는 프로젝트(Makefile, Visual Studio 프로젝트, 파일 하나)는 여전히 적어야 한다. CTest의 테스트는 디버거로 띄우지 못한다.
+  - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
