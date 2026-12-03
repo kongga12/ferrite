@@ -2322,7 +2322,7 @@ impl FerriteApp {
         // 어댑터 문제(설치 안 됨 등)는 빌드하기 전에 알린다.
         let adapter = match adapter {
             Some(adapter) => Ok(adapter),
-            None => crate::debug_ui::resolve_adapter(&config.adapter, &servers_root(), root),
+            None => crate::debug_ui::resolve_adapter(&config.adapter, self.servers.root(), root),
         };
         let started = adapter.and_then(|adapter| {
             self.debugger
@@ -6565,6 +6565,99 @@ third"
         assert!(harness.state().debugger.location().is_none());
         assert!(harness.state().debugger.console().contains("[멈추는 중…]"));
         drop(harness);
+        remove_project(&dir);
+    }
+
+    /// 시험 어댑터(`ferrite-dap`)는 앱이 멈춘 뒤 보내는 요청을 다 보내지 않아, codelldb가 소스 요청에 죽어 앱에서만
+    /// 세션이 끊기던 것을 몰랐다(2026-12-03). 앱을 그대로 돌려 본다.
+    #[test]
+    #[ignore = "GitHub에서 codelldb(약 45~56MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). CMake와 C++ 컴파일러가 필요하다"]
+    fn codelldb로_rust와_cpp를_f5로_멈춰_변수를_보고_끝까지_간다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-codelldb-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let codelldb = ferrite_dap::adapters::find("codelldb").unwrap();
+        let mut servers = servers_root();
+        if ferrite_lsp::install::installed(&servers, codelldb).is_none() {
+            servers = dir.join("servers");
+            ferrite_lsp::install::install(&servers, codelldb, &mut |_, _| {})
+                .unwrap_or_else(|e| panic!("codelldb 설치 실패: {e}"));
+        }
+        // 먼저 빈 줄을 찍고(Windows에서 DAP에 섞이던 것), 문자열이 든 구조체를 넘긴다.
+        let project = dir.join("demo");
+        for (file, text) in [
+            (
+                "rust/Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            ),
+            (
+                "rust/src/main.rs",
+                "struct Item {\n    name: String,\n    count: i32,\n}\n\nfn add(item: &Item, b: i32) -> i32 {\n    let total = item.count + b;\n    let doubled = total * 2; // 멈춤\n    println!(\"{} {doubled}\", item.name);\n    total\n}\n\nfn main() {\n    println!();\n    let item = Item { name: \"사과\".into(), count: 41 };\n    println!(\"결과 {}\", add(&item, 1));\n}\n",
+            ),
+            (
+                "native/CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.14)\nproject(shapes CXX)\nset(CMAKE_CXX_STANDARD 11)\nif(MSVC)\n  add_compile_options(/utf-8)\nendif()\nadd_executable(shapes main.cpp)\n",
+            ),
+            (
+                "native/main.cpp",
+                "#include <cstdio>\n#include <string>\n\nstruct Item {\n    std::string name;\n    int count;\n};\n\nint add(const Item &item, int b) {\n    int total = item.count + b;\n    int doubled = total * 2; // 멈춤\n    std::printf(\"%s %d\\n\", item.name.c_str(), doubled);\n    return total;\n}\n\nint main() {\n    std::printf(\"\\n\");\n    Item item{\"사과\", 41};\n    std::printf(\"결과 %d\\n\", add(item, 1));\n    return 0;\n}\n",
+            ),
+        ] {
+            let path = project.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        for (file, config) in [
+            ("rust/src/main.rs", "Rust: demo (cargo build 후)"),
+            ("native/main.cpp", "C/C++: shapes (cmake 빌드 후)"),
+        ] {
+            let mut harness = harness_builder()
+                .with_size(egui::vec2(1400.0, 1000.0))
+                .build_eframe(|cc| FerriteApp::new(cc, Some(project.clone())));
+            isolate_servers(&mut harness, &servers);
+            harness.state_mut().open_file(project.join(file));
+            harness.run_ok();
+            let line = {
+                let buffer = &mut harness.state_mut().docs[0].buffer;
+                let text = buffer.rope().to_string();
+                let line = text.lines().position(|l| l.contains("// 멈춤")).unwrap();
+                let start = buffer.line_start(line);
+                buffer.move_to(start, false);
+                line
+            };
+            harness.key_press(Key::F9);
+            harness.run_ok();
+            harness.key_press(Key::F5);
+            harness.run_ok();
+            harness.get_by_label(config);
+            harness.key_press(Key::Enter);
+            wait_debugger(&mut harness, &format!("{file} 멈춤"), |h| {
+                h.query_by_label("total = 42").is_some()
+            });
+            // 어댑터가 뒤늦게 죽지 않는지 잠시 더 본다.
+            let settle = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < settle {
+                harness.run_ok();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let path = harness.state().docs[0].path.clone();
+            let debugger = &harness.state().debugger;
+            assert!(debugger.is_stopped(), "{file}: {}", debugger.console());
+            assert_eq!(debugger.location(), Some((path.as_path(), line)), "{file}");
+
+            harness.key_press(Key::F10);
+            wait_debugger(&mut harness, &format!("{file} 한 줄씩"), |h| {
+                h.query_by_label("doubled = 84").is_some()
+            });
+            harness.key_press(Key::F5);
+            wait_debugger(&mut harness, &format!("{file} 끝"), |h| {
+                !h.state().debugger.is_active()
+            });
+            let console = harness.state().debugger.console();
+            for text in ["사과 84\n", "결과 42\n", "[종료 코드 0]"] {
+                assert!(console.contains(text), "{file}: {text:?} 없음\n{console}");
+            }
+            assert!(!console.contains("[오류]"), "{file}: {console}");
+        }
         remove_project(&dir);
     }
 

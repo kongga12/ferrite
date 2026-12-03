@@ -73,6 +73,11 @@ impl ServerManager {
         }
     }
 
+    /// 언어 서버와 디버그 어댑터를 두는 폴더.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn show(&mut self) {
         self.open = true;
         self.refresh();
