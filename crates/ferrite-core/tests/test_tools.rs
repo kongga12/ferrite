@@ -2833,8 +2833,7 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
         )
     };
     // 보고서가 없으면 까닭이 여기에만 있다(빈 홈이라 JUnit을 새로 받는다).
-    eprintln!("> gradle test
-{output}");
+    eprintln!("> gradle test\n{output}");
     let cases = junit(Tool::Gradle, &root, &root, since);
     let problem = test_report::gradle_path_problem(Tool::Gradle, &root, &home, &cases, &output);
     if cfg!(windows) {
