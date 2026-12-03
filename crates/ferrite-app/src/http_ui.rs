@@ -643,7 +643,9 @@ impl HttpPanel {
                     }
                 }
                 Tab::Headers => {
+                    // 열 수를 알려야 값의 열이 창 너비를 쓴다(아니면 몇 글자마다 꺾인다).
                     egui::Grid::new("http_headers")
+                        .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
                             for (name, value) in &r.headers {

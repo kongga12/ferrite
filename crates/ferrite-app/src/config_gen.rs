@@ -11,7 +11,7 @@ use ferrite_codegen::crud::{Db, Rte};
 use ferrite_codegen::project;
 use ferrite_core::text_file::{Encoding, LineEnding};
 
-use crate::project_pick::ProjectPick;
+use crate::project_pick::{ProjectPick, shown};
 
 pub struct ConfigWindow {
     open: bool,
@@ -282,11 +282,11 @@ impl ConfigWindow {
         if exists {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("{} (있음, 덮어씀)", path.display()),
+                format!("{} (있음, 덮어씀)", shown(&path)),
             );
             ui.checkbox(&mut self.overwrite, "이미 있는 파일 덮어쓰기");
         } else {
-            ui.monospace(path.display().to_string());
+            ui.monospace(shown(&path));
         }
     }
 }
