@@ -504,7 +504,8 @@ fn resolve(colors: &term::color::Colors, color: Color) -> Paint {
     }
 }
 
-/// xterm 256색. 0~15는 어두운·밝은 배경 모두에서 읽기 쉬운 값(VS Code 기본과 비슷하게).
+/// xterm 256색. 0~15는 어두운 배경에서 읽기 쉬운 값(VS Code 기본과 비슷하게). 밝은 배경에서 묻히는 색은 그리는 쪽이
+/// 바탕을 보고 고친다.
 fn palette(index: u8) -> Paint {
     const ANSI: [(u8, u8, u8); 16] = [
         (0, 0, 0),
