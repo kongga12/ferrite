@@ -731,7 +731,11 @@ impl Debugger {
     }
 
     fn push_console(&mut self, text: &str) {
-        self.console.push_str(text);
+        // macOS·Linux의 codelldb는 대상을 터미널처럼 띄워 줄 끝이 `\r\n`이다. 둘이 나뉘어 올 수도 있다.
+        if text.starts_with('\n') && self.console.ends_with('\r') {
+            self.console.pop();
+        }
+        self.console.push_str(&text.replace("\r\n", "\n"));
         if self.console.len() > CONSOLE_LIMIT {
             let mut cut = self.console.len() - CONSOLE_LIMIT;
             while !self.console.is_char_boundary(cut) {
@@ -1015,6 +1019,14 @@ impl Debugger {
                 if let Request::CdpProxy(session) = request {
                     self.proxy_answered(session, None);
                 }
+                return None;
+            }
+            // 변수 등을 읽는 중에 이어 가면 어댑터가 남은 요청을 거둔다(DAP는 "cancelled", codelldb는 "<cancelled>").
+            // 사용자가 친 식이 아니면 알릴 것이 없다.
+            Err(e)
+                if e.trim_matches(['<', '>']) == "cancelled"
+                    && !matches!(request, Request::Evaluate(_)) =>
+            {
                 return None;
             }
             Err(e) => {
@@ -2208,6 +2220,27 @@ mod tests {
             source_reference: reference,
             origin: None,
         }
+    }
+
+    #[test]
+    fn 줄_끝을_맞추고_거둔_요청은_알리지_않는다() {
+        let mut debugger = Debugger::default();
+        for text in ["\r\n사과 84\r\n", "결과", " 42\r", "\n진행 1\r진행 2\n"] {
+            debugger.push_console(text);
+        }
+        assert_eq!(debugger.console(), "\n사과 84\n결과 42\n진행 1\r진행 2\n");
+        debugger.console.clear();
+        for cancelled in ["<cancelled>", "cancelled"] {
+            assert!(
+                debugger
+                    .on_response(Request::Variables(7), Err(cancelled.into()))
+                    .is_none()
+            );
+        }
+        assert_eq!(debugger.console(), "");
+        debugger.on_response(Request::Variables(7), Err("invalid".into()));
+        debugger.on_response(Request::Evaluate("a".into()), Err("<cancelled>".into()));
+        assert_eq!(debugger.console(), "[오류] invalid\n[오류] <cancelled>\n");
     }
 
     #[test]

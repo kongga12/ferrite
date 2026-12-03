@@ -6656,6 +6656,7 @@ third"
             for text in ["사과 84\n", "결과 42\n", "[종료 코드 0]"] {
                 assert!(console.contains(text), "{file}: {text:?} 없음\n{console}");
             }
+            assert!(!console.contains("[오류]"), "{file}: {console}");
         }
         remove_project(&dir);
     }
