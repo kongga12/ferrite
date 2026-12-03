@@ -3120,7 +3120,7 @@ fn cargo_하위_폴더_패키지를_그_폴더에서_돌린다() {
 
 #[test]
 #[ignore = "cargo로 의존 없는 작업 공간을 빌드해 돌린다"]
-fn cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다() {
+fn cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나씩_고른다() {
     if !require("cargo --version") {
         return;
     }
@@ -3190,6 +3190,13 @@ fn cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리�
         ["main hello", "extra hello"],
         "라이브러리의 파일이면 작업 공간의 실행 파일들"
     );
+    // 실행 구성도 실행 파일마다 하나다(`cargo run`만으로는 어느 것인지 몰라 실패한다).
+    assert!(!run(&native, "cargo run").0);
+    for (name, expected) in [("renamed", "main hello"), ("extra", "extra hello")] {
+        let config = subdir_config(&root, &format!("cargo run -p cli --bin {name} (native)"));
+        let (ok, stdout) = run(&config.working_directory(&root), &config.command);
+        assert!(ok && stdout.trim() == expected, "{name}: {stdout}");
+    }
     // 작업 공간의 패키지 폴더만 열었을 때: 작업 폴더는 그 폴더라 greeting.txt가 없다.
     let cli = native.join("crates/cli");
     assert_eq!(output(&cli, &cli.join("src/main.rs")), ["main"]);

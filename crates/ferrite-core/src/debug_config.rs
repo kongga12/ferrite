@@ -282,13 +282,8 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                     }
                     _ => String::new(),
                 };
-                let package = if bin.dir == base {
-                    String::new()
-                } else {
-                    format!("-p {} ", bin.package)
-                };
                 DebugConfig {
-                    build: Some(format!("{enter}cargo build {package}--bin {}", bin.name)),
+                    build: Some(format!("{enter}cargo build {}", bin.select(base))),
                     ..config(
                         format!("Rust: {} (cargo build 후)", bin.name),
                         "codelldb",
