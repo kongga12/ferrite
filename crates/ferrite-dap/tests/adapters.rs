@@ -21,13 +21,13 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ferrite-adapter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // macOS의 임시 폴더(/var)는 /private/var로 가는 링크다. go는 실제 경로로 모듈을 찾으므로(링크 경로면
-    // "모듈 밖 폴더") 실제 경로를 쓴다. 앱은 프로젝트·문서 경로를 이미 실제 경로로 맞춘다.
-    // (Windows의 canonicalize는 `\\?\` 경로를 주므로 macOS에서만 바꾼다.)
-    if cfg!(target_os = "macos") {
-        std::fs::canonicalize(&dir).unwrap()
-    } else {
-        dir
+    // 앱은 프로젝트·문서 경로를 실제 경로로 맞춘다(`real_path`). macOS의 임시 폴더(/var)는 /private/var로 가는 링크라
+    // go가 "모듈 밖 폴더"로 보고, Windows 러너의 임시 폴더는 짧은 이름(`RUNNER~1`)이라 CMake가 긴 이름으로 빌드한
+    // 소스에 중단점이 걸리지 않는다. Windows의 canonicalize가 붙이는 `\\?\`는 뗀다.
+    let real = std::fs::canonicalize(&dir).unwrap();
+    match real.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+        Some(path) => PathBuf::from(path),
+        None => real,
     }
 }
 
