@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::version::compare;
 use super::{Dependency, Ecosystem, Finding, Severity};
+use crate::retry;
 
 /// 온라인 조회 주소.
 pub const API: &str = "https://api.osv.dev/v1";
@@ -325,9 +326,24 @@ fn agent() -> ureq::Agent {
 }
 
 /// 온라인으로 묻는다: 의존성 이름·버전만 api.osv.dev에 보내 해당 레코드를 받는다. 같은
-/// (생태계, 이름, 버전)은 한 번만 묻는다.
+/// (생태계, 이름, 버전)은 한 번만 묻는다. 레코드마다 따로 물으므로, 잠깐의 서버 오류면 그 물음만 기다렸다 다시
+/// 한다(`retry::run`).
 pub fn query_online(dependencies: &[Dependency]) -> Result<Vec<Advisory>, String> {
+    query_from(API, &retry::DELAYS, dependencies)
+}
+
+pub(super) fn query_from(
+    api: &str,
+    delays: &[Duration],
+    dependencies: &[Dependency],
+) -> Result<Vec<Advisory>, String> {
     let agent = agent();
+    // 답을 끝까지 읽는 것까지가 한 번이다(읽다 끊겨도 다시 묻는다).
+    let read = |response: ureq::http::Response<ureq::Body>| {
+        let mut bytes = Vec::new();
+        response.into_body().into_reader().read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
     let mut keys: Vec<(Ecosystem, String, String)> = dependencies
         .iter()
         .map(|d| (d.ecosystem, d.name.clone(), d.version.clone()))
@@ -343,15 +359,17 @@ pub fn query_online(dependencies: &[Dependency]) -> Result<Vec<Advisory>, String
                 |(e, n, v)| json!({ "package": { "name": n, "ecosystem": e.osv() }, "version": v }),
             )
             .collect();
-        let body: Value = agent
-            .post(format!("{API}/querybatch"))
-            .header("content-type", "application/json")
-            .send(json!({ "queries": queries }).to_string())
-            .map_err(|e| format!("OSV에 묻지 못했습니다: {e}"))
-            .and_then(|mut r| {
-                serde_json::from_reader(r.body_mut().as_reader())
-                    .map_err(|e| format!("OSV 응답을 읽지 못했습니다: {e}"))
-            })?;
+        let query = json!({ "queries": queries }).to_string();
+        let bytes = retry::run(delays, || {
+            agent
+                .post(format!("{api}/querybatch"))
+                .header("content-type", "application/json")
+                .send(&query)
+                .and_then(read)
+        })
+        .map_err(|e| format!("OSV에 묻지 못했습니다: {e}"))?;
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("OSV 응답을 읽지 못했습니다: {e}"))?;
         for result in body["results"].as_array().into_iter().flatten() {
             for vuln in result["vulns"].as_array().into_iter().flatten() {
                 if let Some(id) = vuln["id"].as_str()
@@ -364,14 +382,12 @@ pub fn query_online(dependencies: &[Dependency]) -> Result<Vec<Advisory>, String
     }
     let mut advisories = Vec::new();
     for id in ids {
-        let record: Value = agent
-            .get(format!("{API}/vulns/{id}"))
-            .call()
-            .map_err(|e| format!("OSV에서 {id}를 받지 못했습니다: {e}"))
-            .and_then(|mut r| {
-                serde_json::from_reader(r.body_mut().as_reader())
-                    .map_err(|e| format!("OSV의 {id}를 읽지 못했습니다: {e}"))
-            })?;
+        let bytes = retry::run(delays, || {
+            agent.get(format!("{api}/vulns/{id}")).call().and_then(read)
+        })
+        .map_err(|e| format!("OSV에서 {id}를 받지 못했습니다: {e}"))?;
+        let record: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("OSV의 {id}를 읽지 못했습니다: {e}"))?;
         advisories.extend(Advisory::parse(&record));
     }
     Ok(advisories)
@@ -620,9 +636,19 @@ pub fn import_database(source: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// 생태계 DB 묶음을 받아 `dest`에 둔다(받는 동안은 옆의 `.download`). 진행(받은, 전체).
+/// 생태계 DB 묶음을 받아 `dest`에 둔다(받는 동안은 옆의 `.download`). 잠깐의 서버 오류나 끊김이면 기다렸다 처음부터
+/// 다시 받는다(`retry::run`). 진행(받은, 전체).
 pub fn download_database(
     ecosystem: Ecosystem,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    download_from(&database_url(ecosystem), &retry::DELAYS, dest, progress)
+}
+
+pub(super) fn download_from(
+    url: &str,
+    delays: &[Duration],
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
@@ -630,34 +656,11 @@ pub fn download_database(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let partial = dest.with_extension("zip.download");
+    let agent = agent();
     let result = (|| -> Result<(), String> {
-        let mut response = agent()
-            .get(database_url(ecosystem))
-            .call()
-            .map_err(|e| format!("받지 못했습니다: {e}"))?;
-        let total = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let mut body = response.body_mut().as_reader();
-        let mut file = std::fs::File::create(&partial).map_err(|e| e.to_string())?;
-        let mut buf = vec![0; 64 * 1024];
-        let mut received = 0;
-        loop {
-            let n = body
-                .read(&mut buf)
-                .map_err(|e| format!("받다가 끊겼습니다: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            received += n as u64;
-            progress(received, total);
-        }
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
+        retry::run(delays, || download_once(&agent, url, &partial, progress))
+            .map_err(|e| format!("받지 못했습니다: {e}"))?
+            .map_err(|e| e.to_string())?;
         // 받은 것이 zip인지 보고 바꾼다.
         zip::ZipArchive::new(std::fs::File::open(&partial).map_err(|e| e.to_string())?)
             .map_err(|e| format!("받은 파일이 zip이 아닙니다: {e}"))?;
@@ -665,4 +668,38 @@ pub fn download_database(
     })();
     let _ = std::fs::remove_file(&partial);
     result
+}
+
+/// 한 번 받는다. 바깥은 네트워크 오류, 안쪽은 파일을 쓰지 못한 오류다(디스크가 찬 것은 다시 받아도 같다).
+fn download_once(
+    agent: &ureq::Agent,
+    url: &str,
+    partial: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<std::io::Result<()>, ureq::Error> {
+    let mut response = agent.get(url).call()?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = response.body_mut().as_reader();
+    let mut file = match std::fs::File::create(partial) {
+        Ok(file) => file,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut buf = vec![0; 64 * 1024];
+    let mut received = 0;
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            return Ok(file.sync_all());
+        }
+        if let Err(e) = file.write_all(&buf[..n]) {
+            return Ok(Err(e));
+        }
+        received += n as u64;
+        progress(received, total);
+    }
 }
