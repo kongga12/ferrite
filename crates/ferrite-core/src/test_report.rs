@@ -1,5 +1,5 @@
-//! 테스트 결과 보고서: JUnit XML(Maven·Gradle·pytest·CTest)과 `go test -json`을 읽어 테스트 하나하나의
-//! 결과로 바꾼다. 테스트 명령에 보고서 옵션을 붙이고, 이번 실행이 남긴 보고서를 찾고, 실패한 것만 다시
+//! 테스트 결과 보고서: JUnit XML(Maven·Gradle·pytest·CTest), `go test -json`, `cargo test`의 출력을 읽어 테스트
+//! 하나하나의 결과로 바꾼다. 테스트 명령에 보고서 옵션을 붙이고, 이번 실행이 남긴 보고서를 찾고, 실패한 것만 다시
 //! 돌리는 명령을 만들고, 실패 스택에서 프로젝트의 소스 줄을 찾는다.
 
 use std::path::{Path, PathBuf};
@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime};
 use regex::Regex;
 use serde_json::Value;
 
+pub(crate) mod cargo;
+pub use cargo::parse_cargo;
+
 /// 결과를 읽을 수 있는 테스트 도구.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -17,6 +20,7 @@ pub enum Tool {
     Pytest,
     Ctest,
     Go,
+    Cargo,
 }
 
 impl Tool {
@@ -41,6 +45,15 @@ impl Tool {
             _ if words.windows(2).any(|w| w[0] == "-m" && w[1] == "pytest") => Some(Tool::Pytest),
             "ctest" => Some(Tool::Ctest),
             "go" if words.get(1).is_some_and(|w| w == "test") => Some(Tool::Go),
+            // `cargo +nightly test`, 줄인 이름 `cargo t`.
+            "cargo"
+                if words[1..]
+                    .iter()
+                    .find(|w| !w.starts_with('+'))
+                    .is_some_and(|w| w == "test" || w == "t") =>
+            {
+                Some(Tool::Cargo)
+            }
             _ => None,
         }
     }
@@ -57,7 +70,7 @@ pub enum Outcome {
 /// 테스트 하나의 결과.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Case {
-    /// 묶음: Java 클래스, pytest 모듈, Go 패키지, CTest 이름.
+    /// 묶음: Java 클래스, pytest 모듈, Go 패키지, CTest 이름, Cargo는 패키지와 모듈(`cargo`).
     pub suite: String,
     pub name: String,
     pub outcome: Outcome,
@@ -138,6 +151,7 @@ pub fn merge_rerun(cases: &mut Vec<Case>, found: Vec<Case>) {
 /// - pytest: 그 테스트의 파일을 모으지 못하지 않았다(문법 오류 등, `pytest_collect_error`). 다른 파일은
 ///   `with_report`가 붙인 `--continue-on-collection-errors`로 돈다. `--lf`는 지난 실패를 하나도 찾지 못하면
 ///   모두 돌린다.
+/// - Cargo: 무엇이든 돌기 시작했다(모두 빌드한 뒤에 돌린다).
 /// - CTest: 늘 돈 것으로 본다. `--rerun-failed`는 번호로 골라 이름을 바꾼 뒤 같은 번호의 다른 테스트를 돌린다.
 pub fn apply_rerun(
     tool: Tool,
@@ -163,7 +177,9 @@ fn targeted(target: &Case, case: &Case) -> bool {
             && case
                 .suite
                 .strip_prefix(target.suite.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '$']))
+                .is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with(['.', '$']) || rest.starts_with("::")
+                })
     } else {
         target.same_test(case)
             || (target.task.is_none() && target.suite == case.suite && target.name == case.name)
@@ -200,6 +216,7 @@ pub fn apply_selected(
             .iter()
             .any(|f| f.suite == c.suite && f.name == PACKAGE_CASE),
         Tool::Pytest => !found.iter().any(|f| pytest_collect_error(f, c)),
+        Tool::Cargo => cargo::built(output),
         Tool::Ctest => true,
     };
     cases.retain_mut(|c| {
@@ -539,6 +556,7 @@ pub fn with_report(tool: Tool, command: &str, dir: &Path) -> String {
             format!("{command} --output-junit \"{}\"", path("ctest.xml"))
         }
         Tool::Go if !has(&["-json"]) => command.replacen("test", "test -json", 1),
+        Tool::Cargo => cargo::with_report(command),
         Tool::Gradle => {
             let mut line = gradle_with_task_lines(command);
             if !has(&["--continue"]) {
@@ -1101,7 +1119,7 @@ pub fn report_files(tool: Tool, root: &Path, dir: &Path, since: SystemTime) -> V
             .map(|e| e.path())
             .filter(|p| fresh(p))
             .collect(),
-        Tool::Go => Vec::new(),
+        Tool::Go | Tool::Cargo => Vec::new(),
     };
     files.sort();
     files
@@ -1220,7 +1238,7 @@ fn pytest_node_id(case: &Case, dir: &Path) -> Option<String> {
 }
 
 /// 실패한 것만 다시 돌리는 명령: Maven `-Dtest`(통합 테스트는 `-Dit.test`), Gradle `--tests`, pytest `--lf`,
-/// CTest `--rerun-failed`, Go `-run`.
+/// CTest `--rerun-failed`, Go `-run`, Cargo는 패키지 고르기와 시험 도구의 거르기.
 pub fn rerun(tool: Tool, command: &str, failed: &[&Case]) -> Option<String> {
     if failed.is_empty() {
         return None;
@@ -1348,6 +1366,7 @@ pub fn rerun(tool: Tool, command: &str, failed: &[&Case]) -> Option<String> {
             line
         }
         Tool::Pytest => format!("{command} --lf"),
+        Tool::Cargo => cargo::rerun(command, failed),
         Tool::Ctest => format!("{command} --rerun-failed"),
         Tool::Go => {
             let mut packages: Vec<&str> = Vec::new();
@@ -1421,6 +1440,14 @@ static PYTHON_FRAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GO_FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s+([\w./-]+\.go):(\d+):").unwrap());
+/// Rust의 패닉 자리(`panicked at src/lib.rs:11:43:`, 1.73 전에는 `panicked at '글', src/lib.rs:11:43`), 터지지 않은
+/// `should_panic`의 자리, `RUST_BACKTRACE`의 프레임(`at ./src/lib.rs:11:43`).
+static RUST_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:panicked at (?:'.*', )?|did not panic as expected at |^\s+at )((?:[A-Za-z]:)?[^:']+\.rs):(\d+)",
+    )
+    .unwrap()
+});
 
 /// 실패 스택·출력의 소스 줄들(보고서가 위치를 알려 주면 그것이 먼저).
 pub fn frames(case: &Case) -> Vec<Frame> {
@@ -1444,8 +1471,11 @@ pub fn frames(case: &Case) -> Vec<Frame> {
             };
             Some((file.to_owned(), line.parse().ok(), None))
         } else {
+            // 표준 라이브러리의 프레임(`/rustc/…`)은 열 수 없다.
             GO_FRAME
                 .captures(text)
+                .or_else(|| RUST_FRAME.captures(text))
+                .filter(|c| !c[1].starts_with("/rustc/"))
                 .map(|c| (c[1].to_owned(), c[2].parse().ok(), None))
         };
         if let Some((file, Some(line), class)) = frame {
@@ -1569,9 +1599,19 @@ pub fn resolve(root: &Path, dir: &Path, frame: &Frame) -> Option<PathBuf> {
             crate::files::find_suffix(root, &parts.join("/"))
         });
     }
-    let direct = dir.join(&frame.file);
-    if direct.is_file() {
-        return Some(direct);
+    // Rust는 자리를 작업 공간의 폴더 기준으로 적는다. 패키지 폴더만 열고 돌렸으면 그 위에 있다.
+    let above = if frame.file.ends_with(".rs") {
+        usize::MAX
+    } else {
+        1
+    };
+    let direct = dir
+        .ancestors()
+        .take(above)
+        .map(|base| base.join(&frame.file))
+        .find(|path| path.is_file());
+    if direct.is_some() {
+        return direct;
     }
     crate::files::find_suffix(root, &frame.file.replace('\\', "/"))
 }

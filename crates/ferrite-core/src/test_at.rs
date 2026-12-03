@@ -3,6 +3,7 @@
 //! 메서드 밖이면 묶음 전체(이름이 빈 것)다: Java·Kotlin은 클래스, Python은 품은 `Test` 클래스나 파일, Go는 패키지.
 //! - Java·Kotlin: `@Test`류 어노테이션이 붙은 메서드. 묶음은 `패키지.클래스`(커서 위로 가장 가까운 클래스).
 //! - Python: `test`로 시작하는 함수. 묶음은 돌린 폴더 기준 모듈(`tests.test_a`)과 품은 클래스(`.TestX`).
+//! - Rust: `#[test]`류 속성이 붙은 함수. 묶음은 패키지와 모듈(`test_report::cargo`)이다.
 //! - Go: `func TestX(t *testing.T)`. 묶음은 `go.mod`의 모듈 경로와 폴더(`example.com/board/calc`).
 
 use std::path::Path;
@@ -20,6 +21,7 @@ pub enum TestLang {
     Jvm,
     Python,
     Go,
+    Rust,
 }
 
 impl TestLang {
@@ -29,6 +31,7 @@ impl TestLang {
             "java" | "kt" => Some(TestLang::Jvm),
             "py" => Some(TestLang::Python),
             "go" => Some(TestLang::Go),
+            "rs" => Some(TestLang::Rust),
             _ => None,
         }
     }
@@ -61,6 +64,112 @@ pub fn test_at(path: &Path, text: &str, line: usize, dir: &Path) -> Option<TestA
         }),
         TestLang::Python => python(path, &lines, line, dir),
         TestLang::Go => go(path, &lines, line),
+        TestLang::Rust => rust(path, text, line),
+    }
+}
+
+static RUST_TEST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#\[\s*(?:\w+\s*::\s*)*(test|rstest|test_case)\b").unwrap());
+
+/// Rust 소스의 테스트 함수나 모듈: 속성·주석까지의 줄들과 그것을 가리키는 모듈 경로, 이름(모듈이면 빈 글).
+struct RustItem {
+    rows: std::ops::RangeInclusive<usize>,
+    modules: Vec<String>,
+    name: String,
+}
+
+/// 커서를 품은 테스트 함수. 아니면 테스트가 든 가장 안쪽 모듈(`mod tests`), 그것도 아니면 파일의 모듈 전체다. 글자열과
+/// 수명(`'a`) 때문에 중괄호를 세지 않고 구문 나무로 본다.
+fn rust(path: &Path, text: &str, line: usize) -> Option<TestAt> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(text, None)?;
+    let (mut tests, mut modules) = (Vec::new(), Vec::new());
+    rust_items(tree.root_node(), text, &[], &mut tests, &mut modules);
+    if tests.is_empty() {
+        return None;
+    }
+    let found = tests.iter().find(|t| t.rows.contains(&line)).or_else(|| {
+        modules
+            .iter()
+            .filter(|m| m.rows.contains(&line))
+            .filter(|m| tests.iter().any(|t| t.modules.starts_with(&m.modules)))
+            .max_by_key(|m| m.modules.len())
+    });
+    let mut suite = crate::cargo::test_suite(path)?;
+    for module in found.into_iter().flat_map(|item| &item.modules) {
+        suite.push_str("::");
+        suite.push_str(module);
+    }
+    Some(TestAt {
+        lang: TestLang::Rust,
+        suite,
+        name: found.map(|item| item.name.clone()).unwrap_or_default(),
+    })
+}
+
+fn rust_items(
+    parent: tree_sitter::Node,
+    text: &str,
+    path: &[String],
+    tests: &mut Vec<RustItem>,
+    modules: &mut Vec<RustItem>,
+) {
+    let source = |node: tree_sitter::Node| text.get(node.byte_range()).unwrap_or_default();
+    // 다음 항목에 붙을 속성·주석이 시작한 줄과 테스트 속성(`test`·`rstest`·`test_case`).
+    let mut start = None;
+    let mut attributes: Vec<String> = Vec::new();
+    let mut previous = None;
+    let mut cursor = parent.walk();
+    for node in parent.named_children(&mut cursor) {
+        match node.kind() {
+            "attribute_item" | "line_comment" | "block_comment" => {
+                // 앞 항목의 줄 끝에 단 주석은 다음 항목의 것이 아니다.
+                if previous != Some(node.start_position().row) {
+                    start.get_or_insert(node.start_position().row);
+                }
+                attributes.extend(RUST_TEST.captures(source(node)).map(|c| c[1].to_owned()));
+                continue;
+            }
+            kind @ ("function_item" | "mod_item") => {
+                let first = start.unwrap_or(node.start_position().row);
+                let rows = first..=node.end_position().row;
+                let name = node.child_by_field_name("name").map(source);
+                let name = name.unwrap_or_default().to_owned();
+                let mut inner = path.to_vec();
+                if kind == "mod_item" {
+                    inner.push(name);
+                    if let Some(body) = node.child_by_field_name("body") {
+                        rust_items(body, text, &inner, tests, modules);
+                        modules.push(RustItem {
+                            rows,
+                            modules: inner,
+                            name: String::new(),
+                        });
+                    }
+                } else if !attributes.is_empty() {
+                    // 값마다 테스트를 만드는 속성은 함수 이름의 모듈에 `case_1` 등으로 남는다. 그 모듈 전체를 고른다.
+                    let many = attributes.iter().any(|a| a != "test");
+                    let name = if many {
+                        inner.push(name);
+                        String::new()
+                    } else {
+                        name
+                    };
+                    tests.push(RustItem {
+                        rows,
+                        modules: inner,
+                        name,
+                    });
+                }
+            }
+            _ => {}
+        }
+        previous = Some(node.end_position().row);
+        start = None;
+        attributes.clear();
     }
 }
 
@@ -450,7 +559,8 @@ pub fn debug_config(at: &TestAt, path: &Path, dir: &Path) -> Option<DebugConfig>
             };
             (name, "delve", arguments)
         }
-        TestLang::Jvm => return None,
+        // Rust의 테스트 실행 파일은 이름에 해시가 들어 빌드해 보아야 안다.
+        TestLang::Jvm | TestLang::Rust => return None,
     };
     Some(DebugConfig {
         name: format!("테스트 디버그: {name}"),
@@ -493,7 +603,7 @@ pub fn debug_target(
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .find(|p| p.to_string_lossy().ends_with("_test.go"))?
         }
-        TestLang::Jvm => return None,
+        TestLang::Jvm | TestLang::Rust => return None,
     };
     let name = if name == crate::test_report::PACKAGE_CASE {
         ""
@@ -917,5 +1027,62 @@ class CalcTest {
             })
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rust_테스트_함수와_모듈() {
+        let dir = std::env::temp_dir().join(format!("ferrite-test-at-rust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        let file = dir.join("src/calc.rs");
+        let source = r##"pub fn add<'a>(a: &'a str) -> String { // A
+    format!("{{{a}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*; // B
+
+    /// 설명 C
+    #[test]
+    #[should_panic]
+    fn 더한다() {
+        let text = "여러 줄
+            } 닫힘 아님"; // D
+    }
+
+    mod deep {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn waits() {} // E
+        fn helper() {} // F
+    }
+
+    #[rstest]
+    #[case(1)]
+    fn cases(#[case] n: i32) {} // G
+}
+
+#[test]
+fn top() {} // H
+"##;
+        let at = |marker: &str| {
+            let line = source.lines().position(|l| l.contains(marker)).unwrap();
+            let found = test_at(&file, source, line, &dir).unwrap();
+            assert_eq!(found.lang, TestLang::Rust);
+            (found.suite, found.name)
+        };
+        let expected = |suite: &str, name: &str| (suite.to_owned(), name.to_owned());
+        assert_eq!(at("// A"), expected("demo::calc", ""), "파일의 모듈 전체");
+        assert_eq!(at("// B"), expected("demo::calc::tests", ""), "모듈 전체");
+        assert_eq!(at("설명 C"), expected("demo::calc::tests", "더한다"));
+        assert_eq!(at("// D"), expected("demo::calc::tests", "더한다"));
+        assert_eq!(at("// E"), expected("demo::calc::tests::deep", "waits"));
+        assert_eq!(at("// F"), expected("demo::calc::tests::deep", ""));
+        assert_eq!(at("// G"), expected("demo::calc::tests::cases", ""));
+        assert_eq!(at("// H"), expected("demo::calc", "top"));
+        assert_eq!(test_at(&file, "fn main() {}\n", 0, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

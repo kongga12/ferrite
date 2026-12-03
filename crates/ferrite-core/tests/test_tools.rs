@@ -3206,6 +3206,157 @@ fn cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나�
 }
 
 #[test]
+#[ignore = "cargo로 의존 없는 작업 공간의 테스트를 빌드해 돌린다"]
+fn cargo_test의_결과를_읽고_실패만_고른_것만_다시_돌린다() {
+    if !require("cargo --version") {
+        return;
+    }
+    // 폴더와 이름이 다른 패키지(라이브러리·실행 파일·통합 테스트·문서 예제)와 다른 패키지 하나.
+    let root = temp_dir("cargo-test");
+    let write = |file: &str, text: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    write("crates/one/Cargo.toml", &package("calc-lib"));
+    write("crates/two/Cargo.toml", &package("two"));
+    write("crates/two/src/lib.rs", "#[test]\nfn 다른_패키지() {}\n");
+    let library = |expected: i32| {
+        format!(
+            "/// ```\n/// assert_eq!(calc_lib::add(1, 2), {expected});\n/// ```\npub fn add(a: i32, b: i32) -> i32 {{\n    a + b\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn 더한다() {{\n        println!(\"숨은 출력\");\n        assert_eq!(super::add(1, 2), {expected}, \"합\");\n    }}\n    #[test]\n    fn 맞는다() {{}}\n    #[test]\n    #[ignore = \"느림\"]\n    fn 건너뛴다() {{}}\n}}\n"
+        )
+    };
+    write("crates/one/src/lib.rs", &library(4));
+    write(
+        "crates/one/src/main.rs",
+        "fn main() {}\n\n#[test]\nfn 실행_파일의_테스트() {}\n",
+    );
+    write(
+        "crates/one/tests/crash.rs",
+        "#[test]\nfn 중단한다() {\n    std::process::abort();\n}\n",
+    );
+    let config = ferrite_core::run::detect(&root)
+        .into_iter()
+        .find(|c| Tool::of(&c.command) == Some(Tool::Cargo))
+        .expect("cargo test 구성");
+    let test = |line: &str| {
+        let line = test_report::with_report(Tool::Cargo, line, &root);
+        let (_, output) = run(&root, &line);
+        (test_report::parse_cargo(&output), output)
+    };
+    let places = |cases: &[Case]| {
+        let mut found: Vec<(String, String, Outcome)> = cases
+            .iter()
+            .map(|c| (c.suite.clone(), c.name.clone(), c.outcome))
+            .collect();
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        found
+    };
+    let case = |suite: &str, name: &str, outcome| (suite.to_owned(), name.to_owned(), outcome);
+    let (mut cases, output) = test(&config.command);
+    let doc = cases
+        .iter()
+        .find(|c| c.suite == "calc-lib(doc)")
+        .unwrap_or_else(|| panic!("문서 예제: {output}"))
+        .clone();
+    assert_eq!(
+        places(&cases),
+        [
+            case(
+                "calc-lib(bin calc-lib)",
+                "실행_파일의_테스트",
+                Outcome::Passed
+            ),
+            case("calc-lib(doc)", &doc.name, Outcome::Failed),
+            case(
+                "calc-lib(test crash)",
+                test_report::PACKAGE_CASE,
+                Outcome::Failed
+            ),
+            case("calc-lib::tests", "건너뛴다", Outcome::Skipped),
+            case("calc-lib::tests", "더한다", Outcome::Failed),
+            case("calc-lib::tests", "맞는다", Outcome::Passed),
+            case("two", "다른_패키지", Outcome::Passed),
+        ],
+        "{output}"
+    );
+    // 실패한 줄: 패닉한 줄과 문서 예제가 시작하는 줄. 패키지 폴더만 열었어도 찾는다.
+    let source = root.join("crates/one/src/lib.rs");
+    let wrong = cases.iter().find(|c| c.name == "더한다").unwrap().clone();
+    assert_eq!(
+        wrong.message.as_deref(),
+        Some("assertion `left == right` failed: 합")
+    );
+    assert!(wrong.detail.contains("숨은 출력"), "{}", wrong.detail);
+    for (failed, line) in [(&wrong, 13), (&doc, 1)] {
+        let frames = test_report::frames(failed);
+        let frame = &frames[test_report::test_frame(failed, &frames).expect("자리")];
+        assert_eq!(frame.line, line, "{frames:?}");
+        for opened in [&root, &root.join("crates/one")] {
+            let found = test_report::resolve(opened, opened, frame).expect("소스 파일");
+            assert_eq!(
+                found.canonicalize().unwrap(),
+                source.canonicalize().unwrap(),
+                "{}",
+                opened.display()
+            );
+        }
+    }
+
+    // 고친 뒤 실패만 다시: 그 패키지의 실패한 것만 돌아 통과로 바뀐다(도중에 끝난 실행 파일은 테스트를 고쳤다).
+    write("crates/one/src/lib.rs", &library(3));
+    write("crates/one/tests/crash.rs", "#[test]\nfn 안_끝난다() {}\n");
+    let failed: Vec<&Case> = cases
+        .iter()
+        .filter(|c| c.outcome == Outcome::Failed)
+        .collect();
+    assert_eq!(failed.len(), 3);
+    let line = test_report::rerun(Tool::Cargo, &config.command, &failed).unwrap();
+    let (found, output) = test(&line);
+    assert!(
+        !output.contains("crates/two") && !output.contains("crates\\two"),
+        "{output}"
+    );
+    test_report::apply_rerun(Tool::Cargo, Some(0), &output, &mut cases, found);
+    assert!(
+        cases.iter().all(|c| c.outcome != Outcome::Failed),
+        "{cases:?}"
+    );
+    assert!(cases.iter().any(|c| c.name == "안_끝난다"), "{cases:?}");
+
+    // 에디터의 커서가 든 테스트와 모듈만.
+    let text = std::fs::read_to_string(&source).unwrap();
+    let only = |marker: &str| {
+        let line = text.lines().position(|l| l.contains(marker)).unwrap();
+        let at = ferrite_core::test_at::test_at(&source, &text, line, &root).unwrap();
+        let picked = Case {
+            suite: at.suite,
+            name: at.name,
+            ..wrong.clone()
+        };
+        let line = test_report::run_only(Tool::Cargo, &config.command, &[&picked], &root).unwrap();
+        let mut names: Vec<String> = test(&line).0.into_iter().map(|c| c.name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(only("fn 맞는다"), ["맞는다"]);
+    assert_eq!(only("mod tests"), ["건너뛴다", "더한다", "맞는다"]);
+
+    // 빌드가 깨지면 결과가 없고 앞 결과를 남긴다.
+    write("crates/one/src/lib.rs", "깨진 줄\n");
+    let (found, output) = test(&config.command);
+    assert!(found.is_empty(), "{output}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "Gradle로 의존 없는 Java 프로젝트를 빌드한다. Java 17 이상과 gradle이 필요하다"]
 fn gradle_하위_폴더_빌드를_그_폴더에서_돌린다() {
     if !require("gradle --version") {

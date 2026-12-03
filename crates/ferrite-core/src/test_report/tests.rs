@@ -122,7 +122,9 @@ fn 명령으로_테스트_도구를_알아낸다() {
     assert_eq!(Tool::of("ctest --test-dir build"), Some(Tool::Ctest));
     assert_eq!(Tool::of("go test ./..."), Some(Tool::Go));
     assert_eq!(Tool::of("go build ./..."), None);
-    assert_eq!(Tool::of("cargo test"), None);
+    assert_eq!(Tool::of("cargo test --workspace"), Some(Tool::Cargo));
+    assert_eq!(Tool::of("cargo +nightly t"), Some(Tool::Cargo));
+    assert_eq!(Tool::of("cargo build"), None);
 }
 
 #[test]
@@ -1901,4 +1903,275 @@ fn 이름의_셸_글자는_와일드카드로_적고_감싼다() {
         rerun(Tool::Maven, "mvn test", &[&case("echo[a|b]")]).unwrap(),
         "mvn test \"-Dtest=EchoTest#echo[a|b]\" -Dsurefire.failIfNoSpecifiedTests=false"
     );
+}
+
+/// `cargo test --no-fail-fast --color never --message-format=json-render-diagnostics 2>&1`(Cargo 1.9x, Windows)의
+/// 출력. JSON은 읽는 항목만 남겼다.
+const CARGO: &str = r#"   Compiling demo v0.1.0 (C:\work\my-demo)
+{"reason":"compiler-artifact","package_id":"path+file:///C:/work/my-demo#demo@0.1.0","target":{"kind":["lib"],"name":"demo"},"executable":null}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/work/my-demo#demo@0.1.0","target":{"kind":["test"],"name":"it"},"executable":"C:\\work\\my-demo\\target\\debug\\deps\\it-4c2a7c64d4a525da.exe"}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/work/my-demo#demo@0.1.0","target":{"kind":["bin"],"name":"tool"},"executable":"C:\\work\\my-demo\\target\\debug\\deps\\tool-bf68ede2eb0790a4.exe"}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/work/my-demo#demo@0.1.0","target":{"kind":["lib"],"name":"demo"},"executable":"C:\\work\\my-demo\\target\\debug\\deps\\demo-e676c9e0056291bb.exe"}
+{"reason":"build-finished","success":true}
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.75s
+     Running unittests src\lib.rs (target\debug\deps\demo-e676c9e0056291bb.exe)
+
+running 6 tests
+test tests::건너뜀 ... ignored, 느림
+test tests::err ... FAILED
+test tests::ok ... ok
+test tests::안_터짐 - should panic ... FAILED
+test tests::터짐 - should panic ... ok
+test tests::틀림 ... FAILED
+
+failures:
+
+---- tests::err stdout ----
+Error: "나쁨"
+
+---- tests::안_터짐 stdout ----
+note: test did not panic as expected at src\lib.rs:12:32
+---- tests::틀림 stdout ----
+출력
+
+thread 'tests::틀림' (25108) panicked at src\lib.rs:11:43:
+assertion `left == right` failed: 합
+  left: 3
+ right: 4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::err
+    tests::안_터짐
+    tests::틀림
+
+test result: FAILED. 2 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+     Running unittests src\bin\tool.rs (target\debug\deps\tool-bf68ede2eb0790a4.exe)
+
+running 1 test
+test bin_test ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\it.rs (target\debug\deps\it-4c2a7c64d4a525da.exe)
+
+running 2 tests
+error: test failed, to rerun pass `--test it`
+
+Caused by:
+  process didn't exit successfully: `C:\work\my-demo\target\debug\deps\it-4c2a7c64d4a525da.exe` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)
+note: test exited abnormally; to see the full output pass --no-capture to the harness.
+   Doc-tests demo
+
+running 2 tests
+test src\lib.rs - add (line 1) ... ok
+test src\lib.rs - add (line 4) ... FAILED
+
+failures:
+
+---- src\lib.rs - add (line 4) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (14424) panicked at C:\Temp\rustdoctest8f123H\doctest_bundle_2024.rs:14:1:
+assertion `left == right` failed
+  left: 3
+ right: 4
+
+
+failures:
+    src\lib.rs - add (line 4)
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+error: doctest failed, to rerun pass `--doc`
+"#;
+
+#[test]
+fn cargo_test의_출력을_읽고_실패_자리를_안다() {
+    let cases = parse_cargo(CARGO);
+    let seen: Vec<(&str, &str, Outcome)> = cases
+        .iter()
+        .map(|c| (c.suite.as_str(), c.name.as_str(), c.outcome))
+        .collect();
+    use Outcome::{Failed, Passed, Skipped};
+    assert_eq!(
+        seen,
+        [
+            ("demo::tests", "건너뜀", Skipped),
+            ("demo::tests", "err", Failed),
+            ("demo::tests", "ok", Passed),
+            ("demo::tests", "안_터짐", Failed),
+            ("demo::tests", "터짐", Passed),
+            ("demo::tests", "틀림", Failed),
+            ("demo(bin tool)", "bin_test", Passed),
+            // 도중에 끝난 실행 파일.
+            ("demo(test it)", PACKAGE_CASE, Failed),
+            ("demo(doc)", "src\\lib.rs - add (line 1)", Passed),
+            ("demo(doc)", "src\\lib.rs - add (line 4)", Failed),
+        ]
+    );
+    let message = |i: usize| cases[i].message.as_deref().unwrap_or_default();
+    assert_eq!(message(0), "느림");
+    assert_eq!(message(1), "Error: \"나쁨\"");
+    assert_eq!(message(5), "assertion `left == right` failed: 합");
+    assert!(
+        message(7).contains("STATUS_STACK_BUFFER_OVERRUN"),
+        "{}",
+        message(7)
+    );
+    let place = |i: usize| {
+        let found = frames(&cases[i]);
+        let first = test_frame(&cases[i], &found)?;
+        Some((found[first].file.clone(), found[first].line))
+    };
+    assert_eq!(place(1), None, "`Err`를 돌려준 테스트는 자리를 적지 않는다");
+    assert_eq!(place(3), Some(("src\\lib.rs".into(), 12)));
+    assert_eq!(place(5), Some(("src\\lib.rs".into(), 11)));
+    assert_eq!(
+        place(9),
+        Some(("src\\lib.rs".into(), 4)),
+        "문서 예제는 문서의 줄"
+    );
+    assert!(cases[5].detail.contains("출력") && !cases[5].detail.contains("failures:"));
+}
+
+#[test]
+fn cargo_test의_다른_꼴도_읽는다() {
+    // 예전 패닉 꼴, 색, 먼저 적힌 이름(`--test-threads=1 --nocapture`), JSON이 없는 명령, 맺은 실행 파일.
+    let cases = parse_cargo(
+        "     Running unittests src/lib.rs (target/debug/deps/my_lib-0123456789abcdef)\n\n\
+         running 3 tests\n\
+         test a ... \u{1b}[32mok\u{1b}[0m\n\
+         test b ... 시험이 찍은 글\n\
+         ok <0.012s>\n\
+         test c ... FAILED\n\n\
+         failures:\n\n\
+         ---- c stdout ----\n\
+         thread 'c' panicked at 'index: it's 3', src/deep/x.rs:5:9\n\
+         stack backtrace:\n\
+         \u{20}  0: std::panicking::begin_panic\n\
+         \u{20}            at /rustc/abc/library/std/src/panicking.rs:1:2\n\
+         \u{20}  1: my_lib::c\n\
+         \u{20}            at ./src/deep/x.rs:5:9\n\n\
+         failures:\n    c\n\n\
+         test result: FAILED. 2 passed; 1 failed; 0 ignored\n",
+    );
+    let seen: Vec<(&str, &str, Outcome)> = cases
+        .iter()
+        .map(|c| (c.suite.as_str(), c.name.as_str(), c.outcome))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("my_lib(?)", "a", Outcome::Passed),
+            ("my_lib(?)", "b", Outcome::Passed),
+            ("my_lib(?)", "c", Outcome::Failed)
+        ]
+    );
+    assert_eq!(cases[2].message.as_deref(), Some("index: it's 3"));
+    let found = frames(&cases[2]);
+    let places: Vec<(&str, u32)> = found.iter().map(|f| (f.file.as_str(), f.line)).collect();
+    assert_eq!(places, [("src/deep/x.rs", 5), ("./src/deep/x.rs", 5)]);
+    // 빌드가 깨지면 결과가 없다. 테스트를 두지 않은 실행 파일(harness = false)도 실패로 세지 않는다.
+    assert!(parse_cargo("error: could not compile `demo` (lib test)\n").is_empty());
+    assert!(parse_cargo("     Running benches/x.rs (target/debug/deps/x-01)\nhello\n").is_empty());
+}
+
+#[test]
+fn cargo_test의_명령에_옵션을_붙이고_고른_것만_돌린다() {
+    let dir = Path::new("/tmp/report");
+    assert_eq!(
+        with_report(Tool::Cargo, "cargo test", dir),
+        "cargo test --no-fail-fast --color never --message-format=json-render-diagnostics 2>&1"
+    );
+    let line = with_report(
+        Tool::Cargo,
+        "cargo test -q -p a -- --quiet --nocapture",
+        dir,
+    );
+    assert_eq!(
+        line,
+        "cargo test -p a --no-fail-fast --color never --message-format=json-render-diagnostics -- --nocapture 2>&1"
+    );
+    assert_eq!(
+        with_report(Tool::Cargo, &line, dir),
+        line,
+        "두 번 붙이지 않는다"
+    );
+
+    let cases = parse_cargo(CARGO);
+    let only = |command: &str, picked: &[usize]| {
+        let picked: Vec<&Case> = picked.iter().map(|&i| &cases[i]).collect();
+        rerun(Tool::Cargo, command, &picked).unwrap()
+    };
+    assert_eq!(
+        only("cargo test", &[5, 1]),
+        "cargo test -p demo --lib -- --exact \"tests::틀림\" \"tests::err\""
+    );
+    // 여러 실행 파일, 시험 도구의 인자를 둔 명령.
+    assert_eq!(
+        only("cargo test --release -- --nocapture", &[5, 6]),
+        "cargo test --release -p demo --lib --bin tool -- --nocapture --exact \"tests::틀림\" \"bin_test\""
+    );
+    // 도중에 끝난 실행 파일은 통째로. 문서 예제는 다른 것과 함께 고르지 못한다.
+    assert_eq!(only("cargo test", &[7]), "cargo test -p demo --test it");
+    assert_eq!(
+        only("cargo test", &[9]),
+        "cargo test -p demo --doc -- --exact \"src\\lib.rs - add (line 4)\""
+    );
+    assert_eq!(
+        only("cargo test", &[5, 9]),
+        "cargo test -p demo -- --exact \"tests::틀림\" \"src\\lib.rs - add (line 4)\""
+    );
+    // 명령이 무엇을 돌릴지 정했으면 그대로 둔다.
+    assert_eq!(
+        only("cargo test --workspace", &[5]),
+        "cargo test --workspace -- --exact \"tests::틀림\""
+    );
+    // 모듈 전체(에디터에서 고름).
+    let mut module = cases[5].clone();
+    module.name.clear();
+    assert_eq!(
+        rerun(Tool::Cargo, "cargo test", &[&module]).unwrap(),
+        "cargo test -p demo --lib -- \"tests\""
+    );
+    // 명령 줄에 다 들지 않으면 전체를 돌린다.
+    let many: Vec<Case> = (0..500)
+        .map(|i| Case {
+            name: format!("아주_긴_이름의_테스트_{i}"),
+            ..cases[5].clone()
+        })
+        .collect();
+    let many: Vec<&Case> = many.iter().collect();
+    assert_eq!(
+        rerun(Tool::Cargo, "cargo test", &many).unwrap(),
+        "cargo test"
+    );
+}
+
+#[test]
+fn cargo_실패만_다시는_지운_테스트를_빼고_빌드가_깨지면_남긴다() {
+    let run = |output: &str| {
+        let mut cases = parse_cargo(CARGO);
+        let found = parse_cargo(output);
+        apply_rerun(Tool::Cargo, Some(101), output, &mut cases, found);
+        cases
+            .iter()
+            .filter(|c| c.outcome == Outcome::Failed)
+            .map(|c| (c.name.clone(), c.previous))
+            .collect::<Vec<_>>()
+    };
+    let broken = run("error: could not compile `demo` (lib test) due to 1 previous error\n");
+    assert_eq!(broken.len(), 5);
+    assert!(broken.iter().all(|(_, previous)| *previous));
+    // 하나만 남기고 지웠다.
+    let left = run(
+        "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///C:/work/my-demo#demo@0.1.0\",\"target\":{\"kind\":[\"lib\"],\"name\":\"demo\"},\"executable\":\"C:\\\\d\\\\demo-01.exe\"}\n     Running unittests src\\lib.rs (target\\debug\\deps\\demo-01.exe)\n\nrunning 1 test\ntest tests::err ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\n",
+    );
+    assert_eq!(left, [("err".to_owned(), false)]);
 }
