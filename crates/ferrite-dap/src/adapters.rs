@@ -2,6 +2,7 @@
 //! 쓴다(`ferrite_lsp::catalog::ADAPTERS`, `ferrite_lsp::install`). Ferrite가 설치한 것이 없으면 PATH에서
 //! 찾는다.
 
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,19 @@ pub fn resolve(name: &str, servers: &Path, cwd: &Path) -> Result<Adapter, String
         }
     }
     let (program, mut args, cwd) = (command.program, command.args, Some(cwd.to_path_buf()));
+    // Windows의 codelldb는 디버그 대상에 자기 표준 입출력을 물려준다. 그것으로 DAP를 주고받으면 대상이 찍은 글이
+    // 메시지 사이에 섞여, 빈 줄 하나(Rust 테스트의 첫 줄)에도 연결이 끊긴다. TCP로 주고받고 출력은 대상의 것으로 읽는다.
+    if cfg!(windows) && name == "codelldb" {
+        let address = free_address().map_err(|e| format!("빈 포트를 얻지 못했습니다: {e}"))?;
+        args.extend(["--port".to_owned(), address.port().to_string()]);
+        return Ok(Adapter::Listening {
+            program,
+            args,
+            cwd,
+            env,
+            address: Some(address),
+        });
+    }
     // 빈 포트로 듣게 하고, 알린 주소로 붙는다(정해 둔 포트가 이미 쓰이는 일이 없다).
     let listen: &[&str] = match name {
         "delve" => &["--listen=127.0.0.1:0"],
@@ -68,6 +82,13 @@ pub fn resolve(name: &str, servers: &Path, cwd: &Path) -> Result<Adapter, String
             env,
         }
     })
+}
+
+/// 지금 비어 있는 이 컴퓨터의 주소. codelldb는 듣는 포트를 알리지 않아 미리 정해 준다.
+// ponytail: 닫고 어댑터가 열기까지의 짧은 사이에 다른 프로그램이 가져가면 붙지 못한다. 그런 일이 있으면 codelldb의
+// `--connect`(어댑터가 이쪽으로 붙음)로 바꾼다.
+fn free_address() -> std::io::Result<SocketAddr> {
+    TcpListener::bind("127.0.0.1:0")?.local_addr()
 }
 
 /// 이 앱 프로세스가 디버그 어댑터에 임시 폴더로 주는 폴더들의 부모. 앱을 닫을 때 지운다.

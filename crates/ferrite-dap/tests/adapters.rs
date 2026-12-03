@@ -132,6 +132,7 @@ fn locals_at(
     line: usize,
 ) -> Vec<(String, String)> {
     adapters::complete_arguments(adapter_id, &mut arguments);
+    let prints_result = std::fs::read_to_string(source).is_ok_and(|text| text.contains("\"결과"));
     let launch = Launch {
         adapter_id: adapter_id.into(),
         attach,
@@ -200,10 +201,12 @@ fn locals_at(
     // 한 줄에 걸 자리가 여럿이면(Rust의 println! 펼침) 다시 멈출 수 있어 그때마다 이어 간다.
     session.resume(thread);
     let mut ended = false;
-    let step = |session: &mut DebugSession, ended: &mut bool| -> Vec<DebugEvent> {
+    let mut output = String::new();
+    let mut step = |session: &mut DebugSession, ended: &mut bool| -> Vec<DebugEvent> {
         let mut rest = Vec::new();
         for event in session.poll() {
             match event {
+                DebugEvent::Output { text, .. } => output.push_str(&text),
                 DebugEvent::Stopped(again) => session.resume(again.thread_id.unwrap_or(thread)),
                 DebugEvent::Terminated | DebugEvent::Exited { .. } | DebugEvent::Closed(_) => {
                     *ended = true
@@ -252,6 +255,10 @@ fn locals_at(
         step(&mut session, &mut ended);
     }
     assert!(ended, "끝나지 않음");
+    // 대상이 찍은 글이 디버그 출력에 온다. delve와 Windows의 codelldb는 DAP로 주지 않고 표준 출력에 그대로 쓴다.
+    if matches!(adapter_id, "codelldb" | "delve") && prints_result {
+        assert!(output.contains("결과 42"), "{adapter_id} 출력: {output:?}");
+    }
     variables
         .into_iter()
         .map(|v| (v.name.trim_start_matches('$').to_owned(), v.value))

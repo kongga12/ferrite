@@ -2959,6 +2959,8 @@
     - `test_at::debug_config`: 패키지 폴더에서 그 테스트가 든 것만 빌드하는 명령(`cargo test --lib --no-run --message-format=json-render-diagnostics`)과, codelldb로 그 테스트만 띄우는 인자(`--exact`, 하나를 고른 것이면 `#[ignore]`여도 돌게 `--include-ignored`)를 만든다. 작업 폴더와 `CARGO_MANIFEST_DIR`은 `cargo test`처럼 패키지 폴더다.
     - `debug_config::use_built_program`: 프로그램 자리에 적어 둔 `${cargoTestExecutable}`을 빌드가 끝나면 cargo의 JSON이 알린 테스트 실행 파일로 바꾼다. 디버그 출력 창에는 그 JSON을 보이지 않는다.
     - 결과 트리: 묶음의 패키지 이름으로 작업 공간에서 폴더를 찾는다(`cargo::package_dir`).
+    - Windows의 codelldb는 TCP로 말한다(`adapters::resolve`). 첫 CI(47043923420)에서 Windows만 중단점에 닿기 전에 연결이 끊겼다. codelldb 1.12.3의 소스를 보면 Windows의 디버그 대상은 codelldb의 표준 입출력을 물려받는데, 그것으로 DAP를 주고받고 있어 Rust 테스트가 처음 찍는 빈 줄이 메시지 틀을 깬 것으로 보았다. F5로 띄운 Rust·C 프로그램도 빈 줄을 찍으면 같은 일을 겪는다.
+    - 듣는 어댑터(delve, js-debug, Windows의 codelldb)의 표준 출력·오류를 디버그 출력에 보인다. 대상이 찍은 글이 거기에 오는데 지금까지 버렸다(Go 프로그램의 출력도 보이지 않았다). UTF-8이 아닌 줄에서 읽기를 그만두어 파이프가 차던 것도 고쳤다.
   - 검증: 단위 시험(구성, 실행 파일 고르기, 패키지 찾기). 실제 cargo(로컬 Windows): 구성의 빌드로 얻은 실행 파일을 구성의 인자로 띄우면 라이브러리·실행 파일·통합 테스트·`#[ignore]` 테스트가 하나씩만 돈다. 앱 시험: 커서에서 단축키로 시작해 실제로 빌드하고, 가짜 어댑터가 받은 `launch`의 프로그램이 있는 파일이다. 실제 codelldb(`codelldb를_설치해_rust를_디버그한다`)에 커서의 테스트를 더했다: 로컬에 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다.
   - 한계: 테스트 구성의 옵션(`--features`, `--release`)은 쓰지 않는다. 문서 예제는 실행 파일이 남지 않아 띄우지 못한다. 경로 의존으로만 묶인 패키지는 결과 트리에서 폴더를 찾지 못한다(커서에서는 된다). `cargo test`가 주는 다른 환경 변수(`CARGO_PKG_NAME` 등)는 실행 중에 읽으면 없다.
   - 확인하지 못한 것: 실제 앱 창.
