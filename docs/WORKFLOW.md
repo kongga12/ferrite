@@ -2883,7 +2883,7 @@
   - 고침
     - `cargo.rs`의 `bins`: 열린 파일이 든 패키지의 실행 파일(`[[bin]]`, `src/main.rs`, `src/bin/`, `default-run` 먼저)을 Cargo.toml만 읽어 찾는다. 파일이 한 실행 파일의 소스면 그것만, 라이브러리의 파일이면 그 작업 공간(`members`의 글롭·`exclude`)의 실행 파일들이다. 작업 공간은 cargo처럼 연 폴더 위까지 올라가며 찾는다.
     - `debug_config.rs`: 실행 파일마다 구성을 만들고 `cargo build -p 패키지 --bin 이름`으로 그것만 빌드한다. 빌드와 작업 폴더는 실행 구성(`cargo run (native)`)과 같은 작업 공간의 폴더다.
-  - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그_구성은_빌드한_실행_파일을_가리킨다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다. 첫 실행은 멈추기까지는 했으나 지역 변수를 읽지 못했다: 시험의 `cargo build`가 CI의 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`를 물려받았다. 시험에서 그 변수를 뺐다.
+  - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나씩_고른다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다. 첫 실행은 멈추기까지는 했으나 지역 변수를 읽지 못했다: 시험의 `cargo build`가 CI의 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`를 물려받았다. 시험에서 그 변수를 뺐다.
   - 한계: `target`의 자리를 바꿨으면(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`·`build.target`) 프로그램을 찾지 못한다(예전과 같다. `.ferrite/debug.toml`에 적는다). `examples/`와 시험은 띄우지 않는다. `required-features`가 있는 실행 파일은 빌드가 그 기능을 켜라고 알리며 실패한다. 경로 의존으로만 묶인 패키지는 라이브러리의 파일에서 찾지 않는다.
   - 확인하지 못한 것: 실제 앱 창.
   - CI: 수동 `ci.yml`(46840968354) `full` 3개 OS와 PR의 `adapters`(46842661227) 3개 OS 통과(codelldb가 하위 폴더 작업 공간의 중단점에서 지역 변수를 읽었다).
@@ -2910,8 +2910,16 @@
     - 만들 파일의 경로에 Windows에서 `/`와 `\`가 섞였다(`src/main/java\egovframework/…`). `/`로 보인다.
     - 프로젝트가 여럿이라 목록을 펴는 룰셋 단추를 "egov 룰셋 넣기…"로 했다(하나면 예전처럼 바로 넣는다). 실행 구성의 폴더 머리 위를 조금 띄웠다.
   - 검증: 앱 시험에 칸의 너비, 헤더 값의 높이, 경로의 글자를 더했다(너비와 높이 시험은 고치기 전 코드에서 깨진다). 고친 앱을 다시 띄워 필드 표·경로·헤더·폴더 머리를 화면으로 보았다.
-  - 남은 것: 실행 파일이 여럿인 작업 공간(이 저장소도 그렇다)에서는 자동 구성의 `cargo run`이 "could not determine which binary to run"으로 실패한다.
+  - 남은 것: 실행 파일이 여럿인 작업 공간(이 저장소도 그렇다)에서는 자동 구성의 `cargo run`이 "could not determine which binary to run"으로 실패한다(뒤에 백로그 "cargo run 실행 파일 고르기"(2026-12-03)에서 고쳤다).
   - 확인하지 못한 것: 어두운 화면, 150%·200% 배율, macOS·Linux의 화면.
+  - CI: 수동 `ci.yml`(47013801073) `full` 3개 OS 통과(칸의 너비와 헤더 높이 시험 포함).
+- [x] cargo run 실행 파일 고르기(2026-12-03) — 작음
+  - 까닭: 위 "새 화면 눈으로 확인"에서 찾았다. 실행 파일이 여럿이면 자동 구성의 `cargo run`이 "could not determine which binary to run"으로 실패한다. 이 저장소도 `ferrite`와 `ferrite-egov-ls`가 있어 실패했다.
+  - 고침(`run.rs`): "작업 공간·하위 폴더 Rust 디버그"의 `cargo::bins`로 실행 파일을 찾아, 여럿이면 하나씩 `cargo run --bin 이름`(다른 패키지의 것이면 `-p 패키지 --bin 이름`) 구성을 만든다. `default-run`이 맨 앞이다. 루트 패키지의 것 하나뿐이면 예전처럼 `cargo run`이다. 인자는 디버그의 `cargo build`와 같은 함수(`Bin::select`)로 만든다.
+  - 검증: 단위 시험(하나, 여럿과 `default-run`, 루트가 라이브러리, 찾지 못함). 실제 cargo(로컬 Windows): 하위 폴더 작업 공간에서 `cargo run`만으로는 실패하고 만든 두 구성은 저마다 제 프로그램을 띄운다. 이 저장소에서는 `cargo run -p ferrite-app --bin ferrite`와 `cargo run -p ferrite-egov --bin ferrite-egov-ls`가 나온다.
+  - 한계: 실행 파일이 없는 라이브러리 패키지에도 `cargo run`을 보인다(예전과 같다. 경로 의존으로만 묶인 실행 파일을 놓칠 수 있어 빼지 않는다). 실행 파일이 아주 많은 작업 공간이면 목록이 길다.
+  - 확인하지 못한 것: 실제 앱 창의 목록(이름만 길어졌다).
+  - CI 흔들림(코드와 무관, 원인 모름): 수동 `ci.yml`(47018131248)의 `full` ubuntu에서 `gradle_홈이_한글_경로면_windows에서…`가 "보고서가 없음"으로 깨졌다. 빈 Gradle 홈에 JUnit을 새로 받는 시험이라 내려받기가 실패했을 수 있지만, 시험이 Gradle의 출력을 찍지 않아 남은 기록이 없다. 출력을 찍게 했다. 다시 나면 그것부터 본다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

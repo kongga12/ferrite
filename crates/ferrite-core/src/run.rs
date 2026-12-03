@@ -267,7 +267,17 @@ fn detect_in(root: &Path, python: &str, top: Option<&Path>) -> Vec<RunConfig> {
 
     // Cargo·CMake는 루트가 같은 도구면 하위 폴더를 보지 않는다(작업 공간의 멤버, add_subdirectory로 묶은 폴더).
     if has("Cargo.toml") && !top_has("Cargo.toml") {
-        commands.extend(["cargo run", "cargo test", "cargo build"].map(String::from));
+        // 실행 파일이 여럿이면 `cargo run`은 어느 것을 돌릴지 몰라 실패한다. 하나라도 작업 공간의 다른 패키지에 있으면
+        // 고르지 못할 수 있다(루트가 라이브러리 패키지일 때). 찾지 못했으면(경로 의존으로만 묶인 패키지) 그대로 둔다.
+        match crate::cargo::bins(root, None).as_slice() {
+            [] => commands.push("cargo run".into()),
+            [bin] if bin.dir == root => commands.push("cargo run".into()),
+            bins => commands.extend(
+                bins.iter()
+                    .map(|bin| format!("cargo run {}", bin.select(root))),
+            ),
+        }
+        commands.extend(["cargo test", "cargo build"].map(String::from));
     }
     if has("go.mod") && !top_has("go.mod") {
         commands.extend(["go run .", "go test ./...", "go build ./..."].map(String::from));
@@ -1077,6 +1087,41 @@ mod tests {
         // 루트가 Gradle 빌드면 하위 폴더의 설정 파일(포함 빌드 등)은 루트 구성이 돌린다.
         std::fs::write(dir.join("settings.gradle"), "includeBuild 'backend'").unwrap();
         assert!(detect(&dir).iter().all(|c| c.cwd.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cargo_실행_파일이_여럿이면_하나씩_고른다() {
+        let dir = project(
+            "cargo-bins",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"app\"\ndefault-run = \"server\"\n[workspace]\nmembers = [\"tool\"]",
+                ),
+                ("src/main.rs", ""),
+                ("tool/Cargo.toml", "[package]\nname = \"tool\""),
+                ("tool/src/main.rs", ""),
+            ],
+        );
+        let runs = || -> Vec<String> {
+            detect(&dir)
+                .into_iter()
+                .map(|c| c.command)
+                .filter(|c| c.starts_with("cargo run"))
+                .collect()
+        };
+        // 루트 패키지의 실행 파일이 하나면 예전처럼. 멤버의 것은 `cargo run`이 고르지 않는다.
+        assert_eq!(runs(), ["cargo run"]);
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(dir.join("src/bin/server.rs"), "").unwrap();
+        assert_eq!(runs(), ["cargo run --bin server", "cargo run --bin app"]);
+        // 루트가 라이브러리 패키지면 멤버의 것을 패키지와 함께 고른다.
+        std::fs::remove_dir_all(dir.join("src")).unwrap();
+        assert_eq!(runs(), ["cargo run -p tool --bin tool"]);
+        // 실행 파일을 찾지 못하면 그대로 둔다.
+        std::fs::remove_dir_all(dir.join("tool/src")).unwrap();
+        assert_eq!(runs(), ["cargo run"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

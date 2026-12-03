@@ -1,5 +1,5 @@
-//! 열린 Rust 파일로 디버그할 Cargo 실행 파일을 찾는다. `cargo metadata`를 돌리지 않고 Cargo.toml만 읽는다
-//! (F5를 누를 때 화면 스레드에서 부른다).
+//! 디버그(열린 Rust 파일)와 실행 구성이 고를 Cargo 실행 파일을 찾는다. `cargo metadata`를 돌리지 않고 Cargo.toml만
+//! 읽는다(목록을 열 때 화면 스레드에서 부른다).
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,15 @@ pub struct Bin {
 }
 
 impl Bin {
+    /// `dir`에서 돌리는 `cargo build`·`cargo run`이 이것만 고르게 하는 인자.
+    pub fn select(&self, dir: &Path) -> String {
+        if self.dir == dir {
+            format!("--bin {}", self.name)
+        } else {
+            format!("-p {} --bin {}", self.package, self.name)
+        }
+    }
+
     /// `file`이 이 실행 파일만의 소스인지: 그 소스 파일이거나, `src/bin/이름/main.rs` 옆의 모듈.
     fn owns(&self, file: &Path) -> bool {
         file == self.source
@@ -32,7 +41,7 @@ impl Bin {
 
 /// `file`로 띄울 실행 파일. 파일이 든 패키지(파일 폴더부터 `root`까지 올라가며 Cargo.toml이 있는 첫 폴더)의 것을
 /// 찾고, 파일이 한 실행 파일의 소스면 그것만 준다. 라이브러리 패키지나 묶기만 하는 작업 공간의 파일이면 그 작업
-/// 공간의 실행 파일들이다. `file`이 `root` 밖(의존 패키지의 소스)이면 `root`의 것이다.
+/// 공간의 실행 파일들이다. `file`이 없거나 `root` 밖(의존 패키지의 소스)이면 `root`의 것이다.
 pub fn bins(root: &Path, file: Option<&Path>) -> Vec<Bin> {
     let start = file
         .and_then(Path::parent)
