@@ -31,6 +31,9 @@ pub struct Source {
     /// 0보다 크면 어댑터에 `source`로 내용을 물어야 한다(로컬 파일이 없는 페이지 스크립트 등).
     #[serde(default, rename = "sourceReference")]
     pub source_reference: i64,
+    /// 어디서 온 소스인지. codelldb는 소스가 없는 함수에 기계어를 주며 "disassembly"라고 적는다.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl Source {

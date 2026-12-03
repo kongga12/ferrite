@@ -6306,6 +6306,57 @@ mod tests {
     }
 
     #[test]
+    fn 한_프레임에_누르고_떼도_커서를_옮긴다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-tap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(
+            &file,
+            "first
+second
+third
+",
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(file.clone())));
+        harness.run_ok();
+        let rect = harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .rect();
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
+        // 터치패드를 톡 친 것처럼 누름과 뗌을 같은 프레임에 넣는다.
+        let mut tap = |x: f32| {
+            let pos = egui::pos2(rect.min.x + x, rect.min.y + row * 2.5);
+            harness.hover_at(pos);
+            harness.run_ok();
+            for pressed in [true, false] {
+                harness.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            harness.run_ok();
+            let app = harness.state();
+            (app.docs[0].buffer.selection(), app.breakpoints.len())
+        };
+        // 거터는 중단점만 켜고 커서를 옮기지 않는다.
+        assert_eq!(tap(4.0), (Selection::caret(0), 1));
+        let end = "first
+second
+third"
+            .len();
+        assert_eq!(tap(600.0), (Selection::caret(end), 1));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 거터를_눌러_중단점을_켜고_조건을_단다() {
         let dir = std::env::temp_dir().join(format!("ferrite-gutter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

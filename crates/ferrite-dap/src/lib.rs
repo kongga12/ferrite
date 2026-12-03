@@ -1032,7 +1032,7 @@ fn spawn(
 }
 
 /// 어댑터 출력을 줄 단위로 읽어 마지막 몇 줄을 남긴다(연결이 끊겼을 때 이유로 보인다). 비우지 않으면
-/// 파이프가 가득 차 어댑터가 멈춘다. 그래서 UTF-8이 아닌 줄(디버그 대상이 찍은 MS949 등)도 건너뛰지 않고 읽는다.
+/// 파이프가 가득 차 어댑터가 멈춘다. 그래서 UTF-8이 아닌 줄도 건너뛰지 않고, 디버그 대상이 MS949로 찍은 것(한글 Windows의 C·C++)은 그것으로 읽는다.
 /// `each`는 줄마다 불린다.
 fn keep_tail(
     output: impl std::io::Read + Send + 'static,
@@ -1042,7 +1042,9 @@ fn keep_tail(
     let tail = tail.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(&line)
+            let line = ferrite_core::text_file::decode(&line)
+                .map(|content| content.text)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&line).into_owned())
                 .trim_end_matches('\r')
                 .to_owned();
             each(&line);

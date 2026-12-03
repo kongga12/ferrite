@@ -55,9 +55,14 @@ pub fn sources_dir() -> PathBuf {
     std::env::temp_dir().join(format!("ferrite-debug-sources-{}", std::process::id()))
 }
 
-/// 어댑터에 내용을 물어야 하는 소스(로컬 파일이 없다).
+/// 디버그 창이 이만큼 넓으면 호출 스택과 변수를 나란히 둔다.
+const SIDE_BY_SIDE: f32 = 600.0;
+
+/// 어댑터에 내용을 물어야 하는 소스(로컬 파일이 없다). 기계어는 묻지 않는다: 호출 스택에 늘 있는 C 런타임 함수의 것을
+/// 물으면 codelldb(1.12.3, Windows)가 접근 위반으로 죽어 세션이 끊긴다.
 fn is_remote(source: &Source) -> bool {
     source.source_reference > 0
+        && source.origin.as_deref() != Some("disassembly")
         && !source
             .path
             .as_ref()
@@ -1619,6 +1624,7 @@ impl Debugger {
             name: Some(key.to_owned()),
             path: Some(PathBuf::from(key)),
             source_reference: live.source_reference,
+            origin: None,
         };
         let local = match self.store(&named, &page_lines::assemble(blocks)) {
             Ok(local) => local,
@@ -1791,36 +1797,31 @@ impl Debugger {
         ui.separator();
 
         let mut notice = None;
-        ui.strong("호출 스택");
-        let mut picked = None;
-        for (i, frame) in self.frames.iter().enumerate() {
-            let place = frame
-                .source
-                .as_ref()
-                .and_then(|s| {
-                    s.name.clone().or_else(|| {
-                        s.path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                    })
-                })
-                .unwrap_or_default();
-            let text = format!("{}  {}:{}", frame.name, shown(&place), frame.line);
-            if ui.selectable_label(i == self.frame, text).clicked() {
-                picked = Some(i);
-            }
-        }
+        let mut load = Vec::new();
+        // 스택이 깊어도(Rust는 main 아래로 20칸쯤) 변수가 보이게 나란히 두고 따로 굴린다. 좁으면 위아래로 나눈다.
+        let picked = if ui.available_width() >= SIDE_BY_SIDE {
+            ui.columns(2, |columns| {
+                let picked = self.stack_ui(&mut columns[0], f32::INFINITY);
+                self.scopes_ui(&mut columns[1], &mut load);
+                picked
+            })
+        } else {
+            let picked = self.stack_ui(ui, ui.available_height() / 2.0);
+            ui.separator();
+            self.scopes_ui(ui, &mut load);
+            picked
+        };
         if let Some(i) = picked.filter(|&i| i != self.frame) {
             self.frame = i;
             self.scopes.clear();
             self.children.clear();
+            // 앞 프레임의 변수는 더 묻지 않는다.
+            load.clear();
             self.send(Request::Scopes);
             notice = self.reveal_frame();
         } else if picked.is_some() {
             notice = self.reveal_frame();
         }
-        ui.separator();
 
         if let Some(source) = script {
             let key = source_key(&source);
@@ -1833,9 +1834,47 @@ impl Debugger {
             }
         }
 
+        for reference in load {
+            self.send(Request::Variables(reference));
+        }
+        notice
+    }
+
+    /// 호출 스택. 누른 프레임의 자리를 돌려준다.
+    fn stack_ui(&self, ui: &mut egui::Ui, max_height: f32) -> Option<usize> {
+        ui.strong("호출 스택");
+        let mut picked = None;
+        egui::ScrollArea::both()
+            .id_salt("debug_stack")
+            .max_height(max_height)
+            .auto_shrink([false, max_height.is_finite()])
+            .show(ui, |ui| {
+                for (i, frame) in self.frames.iter().enumerate() {
+                    let place = frame
+                        .source
+                        .as_ref()
+                        .and_then(|s| {
+                            s.name.clone().or_else(|| {
+                                s.path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| n.to_string_lossy().into_owned())
+                            })
+                        })
+                        .unwrap_or_default();
+                    let text = format!("{}  {}:{}", frame.name, shown(&place), frame.line);
+                    if ui.selectable_label(i == self.frame, text).clicked() {
+                        picked = Some(i);
+                    }
+                }
+            });
+        picked
+    }
+
+    /// 고른 프레임의 변수. 펼쳤는데 아직 받지 않은 것은 `load`에 담는다.
+    fn scopes_ui(&self, ui: &mut egui::Ui, load: &mut Vec<i64>) {
         ui.strong("변수");
-        let mut load = Vec::new();
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("debug_variables")
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -1849,15 +1888,11 @@ impl Debugger {
                                 scope.variables_reference,
                                 &self.children,
                                 &self.requests,
-                                &mut load,
+                                load,
                             );
                         });
                 }
             });
-        for reference in load {
-            self.send(Request::Variables(reference));
-        }
-        notice
     }
 
     /// 디버그 출력에서 식을 계산할 수 있는지: 대상을 띄웠고 끝내는 중이 아니며, 멈춰 있거나 멈추지 않아도 계산하는
@@ -2171,6 +2206,54 @@ mod tests {
             name: Some(path.into()),
             path: Some(path.into()),
             source_reference: reference,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn 스택이_깊어도_변수가_보인다() {
+        use egui_kittest::kittest::Queryable;
+        let debugger = || Debugger {
+            frames: (0..25)
+                .map(|i| {
+                    serde_json::from_value(json!({
+                        "id": i, "line": i, "name": format!("frame{i}::{}", "long".repeat(60)),
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            scopes: types::scopes(&json!({
+                "scopes": [{ "name": "Local", "variablesReference": 7, "expensive": false }],
+            })),
+            children: HashMap::from([(
+                7,
+                types::variables(&json!({
+                    "variables": [{ "name": "sum", "value": "42", "variablesReference": 0 }],
+                })),
+            )]),
+            ..Debugger::default()
+        };
+        // 에디터 아래의 넓고 낮은 창과, 옆에 붙인 좁은 창.
+        for size in [egui::vec2(1100.0, 220.0), egui::vec2(320.0, 400.0)] {
+            // 한글 글꼴은 다음 화면부터 쓰이므로 첫 화면은 글꼴만 둔다(앱은 시작할 때 둔다).
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(size)
+                .build_ui_state(
+                    |ui, (fonts, debugger): &mut (bool, Debugger)| {
+                        if !std::mem::replace(fonts, true) {
+                            crate::fonts::install_korean_font(ui.ctx());
+                            return;
+                        }
+                        debugger.panel_ui(ui);
+                    },
+                    (false, debugger()),
+                );
+            harness.run();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for label in ["호출 스택", "변수", "sum = 42"] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(window.contains_rect(rect), "{size}: {label} {rect}");
+            }
         }
     }
 
@@ -2191,6 +2274,12 @@ mod tests {
         let here = std::env::current_dir().unwrap().join("Cargo.toml");
         assert!(!is_remote(&source(&here.to_string_lossy(), 3)));
         assert!(!is_remote(&source("x.js", 0)));
+        // codelldb가 소스 없는 함수에 주는 꼴.
+        let disassembly: Source = serde_json::from_value(json!({
+            "name": "@invoke_main", "origin": "disassembly", "sourceReference": 1002,
+        }))
+        .unwrap();
+        assert!(!is_remote(&disassembly));
         // 인라인 스크립트는 블록 자리(`꞉5:9`)를 뗀 화면 주소로 묶고, 다른 소스는 경로 그대로다.
         assert_eq!(source_key(&page), "127.0.0.1\u{a789}8080/app/list.do");
         assert_eq!(
