@@ -901,3 +901,64 @@ fn 세션을_버리면_어댑터가_곧바로_연결이_닫힌_것을_안다() {
     let closed = read_message(&mut reader);
     assert!(matches!(closed, Ok(None)), "{closed:?}");
 }
+
+#[test]
+fn 듣는_어댑터의_표준_출력에_찍힌_대상의_글을_알린다() {
+    // delve와 Windows의 codelldb는 대상이 찍은 글을 자기 표준 출력에 그대로 둔다. 빈 줄과 UTF-8이 아닌 줄이 있어도
+    // 연결이 이어지고 그 뒤의 줄까지 온다.
+    let dir = std::env::temp_dir().join(format!("ferrite-dap-output-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("output.txt"), b"\n\xc7\xd1\r\nresult 42\n").unwrap();
+    let (program, shell_arg, show) = if cfg!(windows) {
+        ("cmd", "/c", "ping -n 3 127.0.0.1 > nul & type output.txt")
+    } else {
+        ("sh", "-c", "sleep 2; cat output.txt")
+    };
+    let (address, fake) = spawn_fake(|f| {
+        let initialize = f.expect("initialize");
+        f.respond(&initialize, json!({}));
+        let launch = f.expect("launch");
+        f.event("initialized", json!({}));
+        f.respond(&launch, json!({}));
+        // 글이 온 뒤에도 요청이 닿는다.
+        let threads = f.expect("threads");
+        f.respond(&threads, json!({ "threads": [] }));
+    });
+    let adapter = Adapter::Listening {
+        program: program.into(),
+        args: vec![shell_arg.into(), show.into()],
+        cwd: Some(dir.clone()),
+        env: Vec::new(),
+        address: Some(address),
+    };
+    let launch = Launch {
+        adapter_id: "fake".into(),
+        attach: false,
+        arguments: json!({}),
+    };
+    let mut session = DebugSession::start(&adapter, launch, BTreeMap::new(), || {}).unwrap();
+    let mut log = Log::default();
+    wait_for(
+        &mut session,
+        &mut log,
+        |e| matches!(e, DebugEvent::Output { text, .. } if text == "result 42\n"),
+    );
+    let output: String = log
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            DebugEvent::Output { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(output, "\n\u{fffd}\u{fffd}\nresult 42\n");
+    session.threads();
+    wait_for(
+        &mut session,
+        &mut log,
+        |e| matches!(e, DebugEvent::Response { command, .. } if command == "threads"),
+    );
+    fake.join().expect("가짜 어댑터 각본이 어긋남");
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}

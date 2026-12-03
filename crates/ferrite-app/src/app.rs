@@ -1689,11 +1689,6 @@ impl FerriteApp {
         }
         match debug_config(&at, &path, &dir) {
             Some(config) => self.start_debug(&config, ctx),
-            None if at.lang == TestLang::Rust => {
-                self.status =
-                    "Rust 테스트는 아직 디버거로 띄우지 못합니다(실행 파일은 F5로 디버그합니다)"
-                        .into();
-            }
             None => self.status = "이 테스트를 디버거로 띄우지 못했습니다".into(),
         }
     }
@@ -1736,7 +1731,8 @@ impl FerriteApp {
             }
             Tool::Pytest => TestLang::Python,
             Tool::Go => TestLang::Go,
-            Tool::Ctest | Tool::Cargo => return,
+            Tool::Cargo => TestLang::Rust,
+            Tool::Ctest => return,
         };
         match debug_target(lang, &case.suite, &case.name, dir)
             .and_then(|(at, file)| debug_config(&at, &file, dir))
@@ -4857,7 +4853,7 @@ mod tests {
     /// 조건이 맞을 때까지(최대 2분) 프레임을 돌린다. 첫 실행 rust-analyzer는 준비가 오래 걸린다.
     fn run_until_slow(
         harness: &mut Harness<'_, FerriteApp>,
-        done: impl Fn(&FerriteApp) -> bool,
+        mut done: impl FnMut(&FerriteApp) -> bool,
     ) -> bool {
         for _ in 0..1200 {
             harness.run_ok();
@@ -8245,6 +8241,129 @@ mod tests {
         let doc = &app.docs[app.active.unwrap()];
         assert!(doc.path.ends_with("lib.rs"), "{}", doc.path.display());
         assert_eq!(doc.buffer.pos_to_line_col(doc.buffer.selection().head).0, 4);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    /// 첫 `launch` 요청의 인자를 보내는 가짜 디버그 어댑터(TCP). 주소와 받는 쪽을 돌려준다.
+    fn fake_adapter() -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, launched) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length:") {
+                        length = value.trim().parse().unwrap();
+                    } else if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let command = request["command"].as_str().unwrap_or_default().to_owned();
+                if command == "launch" {
+                    let _ = tx.send(request["arguments"].clone());
+                }
+                let response = serde_json::json!({
+                    "seq": 1, "type": "response", "request_seq": request["seq"],
+                    "success": true, "command": command, "body": {},
+                })
+                .to_string();
+                if write!(
+                    stream,
+                    "Content-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        (address, launched)
+    }
+
+    #[test]
+    fn 커서의_rust_테스트를_빌드한_실행_파일로_디버거에_띄운다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-cargo-debug-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join(".ferrite")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let file = dir.join("src/lib.rs");
+        fs::write(
+            &file,
+            "#[test]\nfn 더한다() {\n    assert_eq!(1 + 2, 3);\n}\n",
+        )
+        .unwrap();
+        // 설치한 codelldb 대신 가짜 어댑터에 붙는다(사용자 어댑터가 먼저다).
+        let (address, launched) = fake_adapter();
+        fs::write(
+            dir.join(ferrite_core::debug_config::CUSTOM_FILE),
+            format!("[[adapter]]\nname = \"codelldb\"\naddress = \"{address}\"\n"),
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 1000.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        isolate_servers(&mut harness, &dir.join("servers"));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        {
+            let doc = &mut harness.state_mut().docs[0];
+            let pos = doc.buffer.line_col_to_pos(2, 4);
+            doc.buffer.set_selection(Selection::caret(pos));
+        }
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F9);
+        let mut arguments = None;
+        assert!(
+            run_until_slow(&mut harness, |_| {
+                if arguments.is_none() {
+                    arguments = launched.try_recv().ok();
+                }
+                arguments.is_some()
+            }),
+            "{}\n{}",
+            harness.state().status,
+            harness.state().debugger.console()
+        );
+        let arguments = arguments.unwrap();
+        let program = Path::new(arguments["program"].as_str().unwrap());
+        assert!(program.is_file(), "{arguments}");
+        assert!(
+            arguments["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "더한다"),
+            "{arguments}"
+        );
+        let console = harness.state().debugger.console();
+        assert!(
+            console.contains("[빌드: ") && !console.contains("\"reason\""),
+            "{console}"
+        );
         drop(harness);
         remove_project(&dir);
     }

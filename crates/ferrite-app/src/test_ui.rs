@@ -868,7 +868,7 @@ impl TestPanel {
             && self
                 .last
                 .as_ref()
-                .is_some_and(|(_, tool, _)| !matches!(tool, Tool::Ctest | Tool::Cargo));
+                .is_some_and(|(_, tool, _)| *tool != Tool::Ctest);
         let mut suites: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (i, case) in self.cases.iter().enumerate() {
             suites.entry(&case.suite).or_default().push(i);

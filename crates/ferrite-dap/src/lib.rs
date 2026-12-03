@@ -43,7 +43,7 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 어댑터에 닿는 방법.
 #[derive(Clone, Debug)]
 pub enum Adapter {
-    /// 표준 입출력으로 말하는 어댑터 프로세스를 띄운다(debugpy, codelldb, vscode-php-debug).
+    /// 표준 입출력으로 말하는 어댑터 프로세스를 띄운다(debugpy, vscode-php-debug, Windows가 아닌 곳의 codelldb).
     Stdio {
         program: PathBuf,
         args: Vec<String>,
@@ -54,7 +54,8 @@ pub enum Adapter {
     Tcp(SocketAddr),
     /// 어댑터를 띄우고, 표준 출력에 알리는 주소("… listening at: 127.0.0.1:PORT")로 붙는다
     /// (delve `dlv dap --listen=127.0.0.1:0`). `address`를 주면 그 주소가 열릴 때까지 다시 붙어 본다
-    /// (사용자가 적은 어댑터).
+    /// (사용자가 적은 어댑터, Windows의 codelldb). 디버그 대상이 어댑터의 표준 출력을 물려받아 쓰는 일이 있어
+    /// (delve, Windows의 codelldb), 시작한 뒤의 출력은 [`DebugEvent::Output`]으로 알린다.
     Listening {
         program: PathBuf,
         args: Vec<String>,
@@ -159,6 +160,11 @@ enum Pending {
 
 enum Incoming {
     Message(Value),
+    /// 듣는 어댑터([`Adapter::Listening`])의 표준 출력·오류 한 줄(줄바꿈 포함).
+    Output {
+        category: &'static str,
+        text: String,
+    },
     Closed,
 }
 
@@ -245,6 +251,7 @@ impl DebugSession {
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let mut address = None;
         let mut socket = None;
+        let (tx, incoming) = channel();
         let (child, reader, writer): (
             Option<Child>,
             Box<dyn BufRead + Send>,
@@ -283,12 +290,23 @@ impl DebugSession {
                     let _ = child.kill();
                     return Err("디버그 어댑터의 출력을 열지 못했습니다".into());
                 };
-                keep_tail(stderr, &stderr_tail, |_| {});
+                let forward = |category| {
+                    let (tx, wake) = (tx.clone(), wake.clone());
+                    move |line: &str| {
+                        let text = format!("{line}\n");
+                        if tx.send(Incoming::Output { category, text }).is_ok() {
+                            wake();
+                        }
+                    }
+                };
+                keep_tail(stderr, &stderr_tail, forward("stderr"));
                 let (announce, announced) = channel();
+                let shown = forward("stdout");
                 keep_tail(stdout, &stderr_tail, move |line| {
                     if let Some(address) = listening_address(line) {
                         let _ = announce.send(address);
                     }
+                    shown(line);
                 });
                 let found = match fixed {
                     Some(found) => *found,
@@ -352,7 +370,6 @@ impl DebugSession {
             }
         };
 
-        let (tx, incoming) = channel();
         let reader_wake = wake.clone();
         thread::spawn(move || {
             let wake = reader_wake;
@@ -743,6 +760,14 @@ impl DebugSession {
         while let Ok(incoming) = self.incoming.try_recv() {
             match incoming {
                 Incoming::Message(message) => self.handle(&message, events),
+                // 대상이 돌기 전의 글은 어댑터의 안내("… listening at")다. 시작하지 못하면 `Closed`의 사유로 보인다.
+                Incoming::Output { category, text } if self.configured => {
+                    events.push(DebugEvent::Output {
+                        category: category.to_owned(),
+                        text,
+                    });
+                }
+                Incoming::Output { .. } => {}
                 Incoming::Closed => {
                     self.state = State::Terminated;
                     let tail: Vec<String> = lock(&self.stderr_tail).iter().cloned().collect();
@@ -1007,7 +1032,8 @@ fn spawn(
 }
 
 /// 어댑터 출력을 줄 단위로 읽어 마지막 몇 줄을 남긴다(연결이 끊겼을 때 이유로 보인다). 비우지 않으면
-/// 파이프가 가득 차 어댑터가 멈춘다. `each`는 줄마다 불린다.
+/// 파이프가 가득 차 어댑터가 멈춘다. 그래서 UTF-8이 아닌 줄(디버그 대상이 찍은 MS949 등)도 건너뛰지 않고 읽는다.
+/// `each`는 줄마다 불린다.
 fn keep_tail(
     output: impl std::io::Read + Send + 'static,
     tail: &Arc<Mutex<VecDeque<String>>>,
@@ -1015,7 +1041,10 @@ fn keep_tail(
 ) {
     let tail = tail.clone();
     thread::spawn(move || {
-        for line in BufReader::new(output).lines().map_while(Result::ok) {
+        for line in BufReader::new(output).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line)
+                .trim_end_matches('\r')
+                .to_owned();
             each(&line);
             let mut tail = lock(&tail);
             if tail.len() == STDERR_TAIL_LINES {

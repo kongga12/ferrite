@@ -84,6 +84,23 @@ impl DebugConfig {
     }
 }
 
+/// `program`에 적으면 빌드(`build`)한 뒤 cargo가 알린 테스트 실행 파일로 바뀐다(이름에 해시가 들어 미리 알지 못한다).
+pub const BUILT_PROGRAM: &str = "${cargoTestExecutable}";
+
+/// 빌드 출력으로 `BUILT_PROGRAM`을 바꾼다.
+pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), String> {
+    let Some(program) = arguments
+        .get_mut("program")
+        .filter(|program| *program == BUILT_PROGRAM)
+    else {
+        return Ok(());
+    };
+    let built = crate::test_report::test_executable(output)
+        .ok_or("cargo가 빌드한 테스트 실행 파일을 알리지 않았습니다")?;
+    *program = Value::String(built);
+    Ok(())
+}
+
 fn resolve(value: &Value, root: &Path, file: Option<&Path>) -> Result<Value, String> {
     Ok(match value {
         Value::String(text) => {
@@ -829,6 +846,33 @@ mod tests {
         assert_eq!(got["webRoot"], json!(root.to_string_lossy()));
         assert_eq!(got["url"], "http://localhost:8080/app");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 빌드한_테스트_실행_파일로_프로그램을_바꾼다() {
+        let output = "   Compiling demo v0.1.0\n\
+            {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":true},\"executable\":\"/t/deps/it-01\"}\n\
+            {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":false},\"executable\":\"/t/demo\"}\n\
+            {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":true},\"executable\":null}\n\
+            {\"reason\":\"build-finished\",\"success\":true}\n\
+                Finished `test` profile\n";
+        let mut arguments = json!({ "program": BUILT_PROGRAM, "args": ["x"] });
+        use_built_program(&mut arguments, output).unwrap();
+        assert_eq!(
+            arguments,
+            json!({ "program": "/t/deps/it-01", "args": ["x"] })
+        );
+        // 다른 구성은 건드리지 않는다.
+        let mut other = json!({ "program": "/a/b" });
+        use_built_program(&mut other, "").unwrap();
+        assert_eq!(other, json!({ "program": "/a/b" }));
+        use_built_program(&mut json!({}), "").unwrap();
+        // 빌드가 실행 파일을 알리지 않았다.
+        let mut arguments = json!({ "program": BUILT_PROGRAM });
+        assert!(use_built_program(&mut arguments, "Finished").is_err());
+        let shown = crate::test_report::without_json(output);
+        assert!(shown.contains("Compiling") && shown.contains("Finished"));
+        assert!(!shown.contains("reason"), "{shown}");
     }
 
     #[test]

@@ -3349,6 +3349,51 @@ fn cargo_test의_결과를_읽고_실패만_고른_것만_다시_돌린다() {
     assert_eq!(only("fn 맞는다"), ["맞는다"]);
     assert_eq!(only("mod tests"), ["건너뛴다", "더한다", "맞는다"]);
 
+    // 디버그: 구성의 빌드가 알린 테스트 실행 파일을 구성의 인자로 띄우면 그 테스트만 돈다(`#[ignore]`여도).
+    let debugged = |suite: &str, name: &str| {
+        let (at, file) = ferrite_core::test_at::debug_target(
+            ferrite_core::test_at::TestLang::Rust,
+            suite,
+            name,
+            &root,
+        )
+        .expect("패키지");
+        let config = ferrite_core::test_at::debug_config(&at, &file, &root).expect("구성");
+        let (ok, output) = run(&root, config.build.as_deref().unwrap());
+        assert!(ok, "{output}");
+        let mut arguments = config.arguments.clone();
+        ferrite_core::debug_config::use_built_program(&mut arguments, &output).unwrap();
+        let args: Vec<&str> = arguments["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        let output = Command::new(arguments["program"].as_str().unwrap())
+            .args(args)
+            .current_dir(arguments["cwd"].as_str().unwrap())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for (suite, name, shown) in [
+        ("calc-lib::tests", "더한다", "숨은 출력"),
+        ("calc-lib::tests", "건너뛴다", "tests::건너뛴다"),
+        (
+            "calc-lib(bin calc-lib)",
+            "실행_파일의_테스트",
+            "실행_파일의_테스트",
+        ),
+        ("calc-lib(test crash)", "안_끝난다", "안_끝난다"),
+    ] {
+        let output = debugged(suite, name);
+        assert!(
+            output.contains("1 passed; 0 failed; 0 ignored") && output.contains(shown),
+            "{suite} {name}: {output}"
+        );
+    }
+    assert!(debugged("calc-lib::tests", "").contains("2 passed; 0 failed; 1 ignored"));
+
     // 빌드가 깨지면 결과가 없고 앞 결과를 남긴다.
     write("crates/one/src/lib.rs", "깨진 줄\n");
     let (found, output) = test(&config.command);
