@@ -353,20 +353,24 @@ pub(crate) fn package(suite: &str) -> &str {
     head.split_once('(').map_or(head, |(package, _)| package)
 }
 
-/// `cargo test --no-run --message-format=json-render-diagnostics`의 출력에서 빌드한 테스트 실행 파일.
-pub fn test_executable(output: &str) -> Option<String> {
-    output.lines().rev().find_map(|line| {
-        let event: Value = line
-            .starts_with(JSON)
-            .then(|| serde_json::from_str(line).ok())
-            .flatten()?;
-        // 통합 테스트는 패키지의 보통 실행 파일도 함께 빌드한다.
-        event
-            .pointer("/profile/test")
-            .and_then(Value::as_bool)
-            .filter(|test| *test)?;
-        Some(event.get("executable")?.as_str()?.to_owned())
-    })
+/// `cargo build`·`cargo test --no-run`에 `--message-format=json-render-diagnostics`를 준 출력에서 빌드한 실행 파일.
+/// 통합 테스트는 패키지의 보통 실행 파일도 함께 빌드하므로 테스트 실행 파일이 있으면 그것이다.
+pub fn built_executable(output: &str) -> Option<String> {
+    let built: Vec<(bool, String)> = output
+        .lines()
+        .filter(|line| line.starts_with(JSON))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|event| {
+            let test = event.pointer("/profile/test").and_then(Value::as_bool);
+            let executable = event.get("executable")?.as_str()?;
+            Some((test == Some(true), executable.to_owned()))
+        })
+        .collect();
+    built
+        .iter()
+        .rfind(|(test, _)| *test)
+        .or(built.last())
+        .map(|(_, executable)| executable.clone())
 }
 
 /// cargo의 JSON 한 줄의 앞.

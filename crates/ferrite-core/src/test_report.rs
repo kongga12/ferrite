@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 
 pub(crate) mod cargo;
-pub use cargo::{parse_cargo, test_executable, without_json};
+pub use cargo::{built_executable, parse_cargo, without_json};
 
 /// 결과를 읽을 수 있는 테스트 도구.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

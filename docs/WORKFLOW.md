@@ -2884,7 +2884,7 @@
     - `cargo.rs`의 `bins`: 열린 파일이 든 패키지의 실행 파일(`[[bin]]`, `src/main.rs`, `src/bin/`, `default-run` 먼저)을 Cargo.toml만 읽어 찾는다. 파일이 한 실행 파일의 소스면 그것만, 라이브러리의 파일이면 그 작업 공간(`members`의 글롭·`exclude`)의 실행 파일들이다. 작업 공간은 cargo처럼 연 폴더 위까지 올라가며 찾는다.
     - `debug_config.rs`: 실행 파일마다 구성을 만들고 `cargo build -p 패키지 --bin 이름`으로 그것만 빌드한다. 빌드와 작업 폴더는 실행 구성(`cargo run (native)`)과 같은 작업 공간의 폴더다.
   - 검증: 단위 시험(이름을 바꾼 것·`src/bin`·`default-run`·`autobins`, 라이브러리, `exclude`, 패키지 폴더만 연 것, 빈칸이 든 폴더). 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나씩_고른다`: 자동 구성의 명령으로 빌드하고 구성이 가리키는 프로그램을 띄운다. 이 저장소에서 `ferrite-core`의 파일로 찾으면 `ferrite`·`ferrite-egov-ls`가 나오고 1~6ms 걸린다(디버그 빌드). 실제 codelldb 시험(`codelldb를_설치해_rust를_디버그한다`)에 하위 폴더 작업 공간을 더했다: 로컬에는 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다. 첫 실행은 멈추기까지는 했으나 지역 변수를 읽지 못했다: 시험의 `cargo build`가 CI의 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`를 물려받았다. 시험에서 그 변수를 뺐다.
-  - 한계: `target`의 자리를 바꿨으면(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`·`build.target`) 프로그램을 찾지 못한다(예전과 같다. `.ferrite/debug.toml`에 적는다). `examples/`와 시험은 띄우지 않는다. `required-features`가 있는 실행 파일은 빌드가 그 기능을 켜라고 알리며 실패한다. 경로 의존으로만 묶인 패키지는 라이브러리의 파일에서 찾지 않는다.
+  - 한계: `target`의 자리를 바꿨으면(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`·`build.target`) 프로그램을 찾지 못한다(예전과 같다. 뒤에 백로그 "Rust F5의 빌드 폴더"(2026-12-03)에서 고쳤다). `examples/`와 시험은 띄우지 않는다. `required-features`가 있는 실행 파일은 빌드가 그 기능을 켜라고 알리며 실패한다. 경로 의존으로만 묶인 패키지는 라이브러리의 파일에서 찾지 않는다.
   - 확인하지 못한 것: 실제 앱 창.
   - CI: 수동 `ci.yml`(46840968354) `full` 3개 OS와 PR의 `adapters`(46842661227) 3개 OS 통과(codelldb가 하위 폴더 작업 공간의 중단점에서 지역 변수를 읽었다).
 - [x] 앱 업데이트 받기 재시도(2026-12-03) — 작음
@@ -2957,12 +2957,19 @@
   - 까닭: 커서의 테스트 디버그(`Ctrl+Shift+F9`)와 결과 트리의 [이 테스트 디버그]는 Java·Kotlin·Python·Go만 됐다. Rust의 테스트 실행 파일은 이름에 해시가 들어(`demo-e676c9e0056291bb`) 빌드해 보아야 안다.
   - 고침
     - `test_at::debug_config`: 패키지 폴더에서 그 테스트가 든 것만 빌드하는 명령(`cargo test --lib --no-run --message-format=json-render-diagnostics`)과, codelldb로 그 테스트만 띄우는 인자(`--exact`, 하나를 고른 것이면 `#[ignore]`여도 돌게 `--include-ignored`)를 만든다. 작업 폴더와 `CARGO_MANIFEST_DIR`은 `cargo test`처럼 패키지 폴더다.
-    - `debug_config::use_built_program`: 프로그램 자리에 적어 둔 `${cargoTestExecutable}`을 빌드가 끝나면 cargo의 JSON이 알린 테스트 실행 파일로 바꾼다. 디버그 출력 창에는 그 JSON을 보이지 않는다.
+    - `debug_config::use_built_program`: 프로그램 자리에 적어 둔 `${cargoTestExecutable}`(뒤에 `${cargoExecutable}`)을 빌드가 끝나면 cargo의 JSON이 알린 테스트 실행 파일로 바꾼다. 디버그 출력 창에는 그 JSON을 보이지 않는다.
     - 결과 트리: 묶음의 패키지 이름으로 작업 공간에서 폴더를 찾는다(`cargo::package_dir`).
     - Windows의 codelldb는 TCP로 말한다(`adapters::resolve`). 첫 CI(47043923420)에서 Windows만 중단점에 닿기 전에 연결이 끊겼다. codelldb 1.12.3의 소스를 보면 Windows의 디버그 대상은 codelldb의 표준 입출력을 물려받는데, 그것으로 DAP를 주고받고 있어 Rust 테스트가 처음 찍는 빈 줄이 메시지 틀을 깬 것으로 보았다. F5로 띄운 Rust·C 프로그램도 빈 줄을 찍으면 같은 일을 겪는다.
     - 듣는 어댑터(delve, js-debug, Windows의 codelldb)의 표준 출력·오류를 디버그 출력에 보인다. 대상이 찍은 글이 거기에 오는데 지금까지 버렸다(Go 프로그램의 출력도 보이지 않았다). UTF-8이 아닌 줄에서 읽기를 그만두어 파이프가 차던 것도 고쳤다.
   - 검증: 단위 시험(구성, 실행 파일 고르기, 패키지 찾기). 실제 cargo(로컬 Windows): 구성의 빌드로 얻은 실행 파일을 구성의 인자로 띄우면 라이브러리·실행 파일·통합 테스트·`#[ignore]` 테스트가 하나씩만 돈다. 앱 시험: 커서에서 단축키로 시작해 실제로 빌드하고, 가짜 어댑터가 받은 `launch`의 프로그램이 있는 파일이다. 실제 codelldb(`codelldb를_설치해_rust를_디버그한다`)에 커서의 테스트를 더했다: 로컬에 codelldb가 없어 CI(`adapters.yml`, 3개 OS)가 처음 본다.
   - 한계: 테스트 구성의 옵션(`--features`, `--release`)은 쓰지 않는다. 문서 예제는 실행 파일이 남지 않아 띄우지 못한다. 경로 의존으로만 묶인 패키지는 결과 트리에서 폴더를 찾지 못한다(커서에서는 된다). `cargo test`가 주는 다른 환경 변수(`CARGO_PKG_NAME` 등)는 실행 중에 읽으면 없다.
+  - 확인하지 못한 것: 실제 앱 창.
+  - CI: PR의 `adapters`(47046273377)와 수동 `ci.yml`(47046268439) `full` 3개 OS 통과. 실제 codelldb가 커서의 테스트에서 멈췄고 Rust·Go 예제의 출력이 디버그 출력에 왔다.
+- [x] Rust F5의 빌드 폴더(2026-12-03) — 작음
+  - 까닭: 위 "작업 공간과 하위 폴더의 Rust 디버그"의 한계. F5의 자동 구성은 실행 파일이 작업 공간의 `target/debug`에 있다고 보았다. 빌드 폴더를 옮기거나(`CARGO_TARGET_DIR`, `.cargo/config.toml`의 `target-dir`) 대상을 정해 둔(`build.target`) 프로젝트는 빌드하고도 프로그램을 찾지 못했다.
+  - 고침: 자동 구성도 Rust 테스트 디버그처럼 빌드 명령에 `--message-format=json-render-diagnostics`를 주고, cargo가 알린 실행 파일을 띄운다(`debug_config::BUILT_PROGRAM`, 이름은 `${cargoExecutable}`). 설정 파일을 찾아 읽지 않으므로 cargo가 정하는 방식이 무엇이든 맞는다.
+  - 검증: 단위 시험. 실제 cargo(로컬 Windows) `cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나씩_고른다`: `target-dir`을 작업 공간 밖의 한글 폴더로, `target`을 이 컴퓨터의 것으로 정한 작업 공간에서도 실행 파일 둘을 빌드해 띄운다. 실제 codelldb 시험의 F5 구성도 같은 길로 띄운다(로컬에 codelldb가 없어 CI `adapters.yml`이 본다).
+  - 한계: `.ferrite/debug.toml`에 `target/debug`를 적어 둔 구성은 적은 대로 띄운다. 이 컴퓨터에서 돌지 않는 대상(임베디드 등)은 빌드해도 띄우지 못한다.
   - 확인하지 못한 것: 실제 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.

@@ -3168,9 +3168,10 @@ fn cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나�
         ferrite_core::debug_config::detect(Some(file), root)
             .iter()
             .map(|config| {
-                let (ok, _) = run(root, config.build.as_deref().unwrap());
+                let (ok, built) = run(root, config.build.as_deref().unwrap());
                 assert!(ok, "{:?}", config.build);
-                let arguments = config.resolved_arguments(root, Some(file)).unwrap();
+                let mut arguments = config.resolved_arguments(root, Some(file)).unwrap();
+                ferrite_core::debug_config::use_built_program(&mut arguments, &built).unwrap();
                 let output = std::process::Command::new(arguments["program"].as_str().unwrap())
                     .current_dir(arguments["cwd"].as_str().unwrap())
                     .output()
@@ -3202,6 +3203,25 @@ fn cargo_작업_공간의_디버그와_실행_구성은_실행_파일을_하나�
     // 작업 공간의 패키지 폴더만 열었을 때: 작업 폴더는 그 폴더라 greeting.txt가 없다.
     let cli = native.join("crates/cli");
     assert_eq!(output(&cli, &cli.join("src/main.rs")), ["main"]);
+    // 빌드 폴더와 대상을 정해 두어 실행 파일이 `target/debug`에 없는 프로젝트.
+    let (_, version) = run(&root, "rustc -vV");
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    std::fs::create_dir_all(native.join(".cargo")).unwrap();
+    std::fs::write(
+        native.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"../빌드 결과\"\ntarget = \"{host}\"\n"),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(native.join("target")).unwrap();
+    assert_eq!(
+        output(&root, &native.join("crates/core/src/lib.rs")),
+        ["main hello", "extra hello"]
+    );
+    assert!(!native.join("target").exists());
+    assert!(root.join("빌드 결과").join(host).is_dir());
     let _ = std::fs::remove_dir_all(&root);
 }
 
