@@ -622,17 +622,10 @@ fn entry_ui(ui: &mut egui::Ui, entry: &Entry) {
 }
 
 fn diff_ui(ui: &mut egui::Ui, lines: &[(char, String)]) {
-    let (add, remove) = if ui.visuals().dark_mode {
-        (
-            egui::Color32::from_rgb(0x7e, 0xe7, 0x87),
-            egui::Color32::from_rgb(0xff, 0x7b, 0x72),
-        )
-    } else {
-        (
-            egui::Color32::from_rgb(0x1a, 0x7f, 0x37),
-            egui::Color32::from_rgb(0xcf, 0x22, 0x2e),
-        )
-    };
+    let (add, remove) = (
+        crate::theme::passed(ui.visuals()),
+        ui.visuals().error_fg_color,
+    );
     if lines.is_empty() {
         ui.weak("(바뀐 내용 없음)");
     }

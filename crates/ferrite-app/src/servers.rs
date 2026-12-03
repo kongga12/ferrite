@@ -190,6 +190,9 @@ impl ServerManager {
         egui::Window::new("언어 서버")
             .open(&mut open)
             .default_width(620.0)
+            // 줄이 많아 작은 화면이나 큰 배율에서는 다 들어가지 않는다.
+            .default_height(620.0)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.weak(format!("설치 위치: {}", self.root.display()));
                 ui.add_space(4.0);

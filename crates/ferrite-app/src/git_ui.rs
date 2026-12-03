@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, text::LayoutJob};
+use eframe::egui::{self, text::LayoutJob};
 use ferrite_core::git::{Change, Entry, Repo, Status};
 use ferrite_core::text_file;
 
@@ -444,11 +444,11 @@ fn diff_ui(ui: &mut egui::Ui, diff: &str) {
         let color = if line.starts_with("+++") || line.starts_with("---") {
             plain
         } else if line.starts_with('+') {
-            Color32::from_rgb(70, 170, 90)
+            crate::theme::passed(ui.visuals())
         } else if line.starts_with('-') {
-            Color32::from_rgb(210, 80, 80)
+            ui.visuals().error_fg_color
         } else if line.starts_with("@@") {
-            Color32::from_rgb(70, 130, 210)
+            crate::theme::info(ui.visuals())
         } else {
             plain
         };
