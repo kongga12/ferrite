@@ -69,6 +69,62 @@ pub fn bins(root: &Path, file: Option<&Path>) -> Vec<Bin> {
     own
 }
 
+/// `file`의 테스트가 결과에 남는 묶음(`test_report::cargo`의 꼴, 파일의 모듈까지). 파일이 든 패키지에서 통합 테스트
+/// (`tests/`), 실행 파일, 라이브러리의 차례로 고른다. 라이브러리와 실행 파일이 함께 쓰는 모듈은 라이브러리의 것으로 본다.
+pub fn test_suite(file: &Path) -> Option<String> {
+    use crate::test_report::cargo::head;
+    let (dir, manifest) = file
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| Some((dir, read(dir)?)))?;
+    let package = manifest.get("package")?.get("name")?.as_str()?;
+    // `base` 폴더 아래 모듈들을 앞부분에 잇는다(`a/b.rs`·`a/b/mod.rs` → `a::b`).
+    let with_modules = |head: String, base: &Path| {
+        let relative = file.strip_prefix(base).ok()?.with_extension("");
+        let mut suite = head;
+        let parts: Vec<_> = relative.iter().filter_map(|p| p.to_str()).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            if !(last && (*part == "mod" || i == 0 && matches!(*part, "lib" | "main"))) {
+                suite.push_str("::");
+                suite.push_str(part);
+            }
+        }
+        Some(suite)
+    };
+    let tests = dir.join("tests");
+    if let Ok(relative) = file.strip_prefix(&tests) {
+        let first = relative.iter().next()?.to_str()?;
+        return match first.strip_suffix(".rs") {
+            Some(name) => Some(head(package, "test", name)),
+            // `tests/이름/main.rs`와 그 옆의 모듈. `main.rs`가 없으면 함께 쓰는 모듈이라 저만의 테스트가 없다.
+            None => tests
+                .join(first)
+                .join("main.rs")
+                .is_file()
+                .then(|| with_modules(head(package, "test", first), &tests.join(first)))
+                .flatten(),
+        };
+    }
+    let src = dir.join("src");
+    let bins = package_bins(dir, &manifest, dir);
+    if let Some(bin) = bins.iter().find(|bin| bin.owns(file)) {
+        let name = head(package, "bin", &bin.name);
+        return if file == bin.source {
+            Some(name)
+        } else {
+            with_modules(name, bin.source.parent()?)
+        };
+    }
+    if !file.starts_with(&src) {
+        return None;
+    }
+    if src.join("lib.rs").is_file() {
+        return with_modules(package.to_owned(), &src);
+    }
+    with_modules(head(package, "bin", &bins.first()?.name), &src)
+}
+
 fn read(dir: &Path) -> Option<Table> {
     let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     toml::from_str(text.trim_start_matches('\u{feff}')).ok()
@@ -318,6 +374,41 @@ mod tests {
         assert_eq!(at(&root.join("crates/cli"), "src/main.rs").workspace, root);
         // Cargo 프로젝트가 아닌 폴더.
         assert!(bins(&root.join("web"), None).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일의_테스트가_남을_묶음을_안다() {
+        let root = project(
+            "suite",
+            &[
+                ("Cargo.toml", "[package]\nname = \"my-app\"\n"),
+                ("src/lib.rs", ""),
+                ("src/main.rs", ""),
+                ("src/bin/tool/main.rs", ""),
+                ("tests/big/main.rs", ""),
+                ("only/Cargo.toml", "[package]\nname = \"only\"\n"),
+                ("only/src/main.rs", ""),
+            ],
+        );
+        let suite = |file: &str| test_suite(&root.join(file));
+        for (file, expected) in [
+            ("src/lib.rs", "my-app"),
+            ("src/calc.rs", "my-app::calc"),
+            ("src/calc/mod.rs", "my-app::calc"),
+            ("src/calc/tests.rs", "my-app::calc::tests"),
+            ("src/main.rs", "my-app(bin my-app)"),
+            ("src/bin/tool/main.rs", "my-app(bin tool)"),
+            ("src/bin/tool/args.rs", "my-app(bin tool)::args"),
+            ("tests/it.rs", "my-app(test it)"),
+            ("tests/big/main.rs", "my-app(test big)"),
+            ("tests/big/part.rs", "my-app(test big)::part"),
+            ("only/src/calc.rs", "only(bin only)::calc"),
+        ] {
+            assert_eq!(suite(file).as_deref(), Some(expected), "{file}");
+        }
+        assert_eq!(suite("tests/common/mod.rs"), None, "함께 쓰는 모듈");
+        assert_eq!(suite("build.rs"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

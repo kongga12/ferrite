@@ -1,5 +1,5 @@
 //! "테스트" 창: 실행 구성의 테스트 명령을 직접 띄워 출력을 보이고, 끝나면 보고서(JUnit XML, `go test
-//! -json`)를 읽어 결과 트리로 보인다. 실패를 누르면 스택의 테스트 줄로 가고, 실패한 것만 다시 돌린다.
+//! -json`, `cargo test`의 출력)를 읽어 결과 트리로 보인다. 실패를 누르면 스택의 테스트 줄로 가고, 실패한 것만 다시 돌린다.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -100,7 +100,7 @@ struct Running {
     whole: bool,
     /// 결과에서 고른 테스트만 돌리는 중(그 테스트들). 결과에 없으면 지운 것으로 볼 테스트가 이것뿐이다.
     targets: Option<Vec<Case>>,
-    /// `go test -json`의 표준 출력.
+    /// `go test -json`·`cargo test`의 표준 출력.
     json: String,
     /// 사용자가 멈췄다(끝난 테스트의 결과만 있다).
     stopped: bool,
@@ -285,10 +285,12 @@ impl TestPanel {
         loop {
             match running.rx.try_recv() {
                 Ok(Msg::Line(line, stdout)) => {
-                    // `go test -json`의 표준 출력은 사건(JSON)이다. 모아 두고 그 안의 출력만 보인다.
-                    let shown = if running.tool == Tool::Go && stdout {
+                    if matches!(running.tool, Tool::Go | Tool::Cargo) && stdout {
                         running.json.push_str(&line);
                         running.json.push('\n');
+                    }
+                    // `go test -json`의 표준 출력은 사건(JSON)이다. 그 안의 출력만 보인다.
+                    let shown = if running.tool == Tool::Go && stdout {
                         match serde_json::from_str::<Value>(&line) {
                             Ok(event) => event
                                 .get("Output")
@@ -297,6 +299,9 @@ impl TestPanel {
                                 .to_owned(),
                             Err(_) => format!("{line}\n"),
                         }
+                    } else if running.tool == Tool::Cargo && line.starts_with("{\"reason\":") {
+                        // cargo가 빌드한 것을 알리는 JSON.
+                        String::new()
                     } else {
                         format!("{line}\n")
                     };
@@ -328,6 +333,7 @@ impl TestPanel {
         }
         let found = match running.tool {
             Tool::Go => test_report::parse_go_json(&running.json),
+            Tool::Cargo => test_report::parse_cargo(&running.json),
             tool => {
                 let mut cases = Vec::new();
                 let mut files =
@@ -479,7 +485,7 @@ impl TestPanel {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, root: Option<&Path>) -> Option<TestAction> {
         let Some(root) = root else {
-            ui.weak("폴더를 열면 프로젝트의 테스트 명령(mvn test·gradle test·pytest·ctest·go test)을 돌립니다");
+            ui.weak("폴더를 열면 프로젝트의 테스트 명령(mvn test·gradle test·pytest·ctest·go test·cargo test)을 돌립니다");
             return None;
         };
         if self.root.as_deref() != Some(root) {
@@ -727,6 +733,7 @@ impl TestPanel {
             TestLang::Jvm => matches!(tool, Tool::Maven | Tool::Gradle),
             TestLang::Python => tool == Tool::Pytest,
             TestLang::Go => tool == Tool::Go,
+            TestLang::Rust => tool == Tool::Cargo,
         };
         if self.root.as_deref() != Some(root) || self.configs.is_empty() {
             self.refresh(root);
@@ -777,8 +784,8 @@ impl TestPanel {
         if self.is_running() {
             return Err("테스트가 돌고 있습니다. 끝나거나 멈춘 뒤에 다시 하세요".into());
         }
-        let lang =
-            TestLang::of(path).ok_or("Java·Kotlin·Python·Go 테스트 파일에서 돌릴 수 있습니다")?;
+        let lang = TestLang::of(path)
+            .ok_or("Java·Kotlin·Python·Go·Rust 테스트 파일에서 돌릴 수 있습니다")?;
         if debug && lang != TestLang::Jvm {
             return Err("테스트 창은 Java·Kotlin 테스트만 디버거를 기다리게 띄웁니다".into());
         }
@@ -786,12 +793,13 @@ impl TestPanel {
             jdwp_free()?;
         }
         let config = self.config_for(root, path, lang).ok_or(
-            "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test)이 없습니다",
+            "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test·cargo test)이 없습니다",
         )?;
         let tool = Tool::of(&config.command).ok_or("테스트 구성이 아닙니다")?;
         let dir = config.working_directory(root);
-        let found = test_at(path, text, line, &dir)
-            .ok_or("이 파일에서 테스트(@Test 메서드, test 함수, TestX)를 찾지 못했습니다")?;
+        let found = test_at(path, text, line, &dir).ok_or(
+            "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test])를 찾지 못했습니다",
+        )?;
         let case = Case {
             suite: found.suite,
             name: found.name,
@@ -860,7 +868,7 @@ impl TestPanel {
             && self
                 .last
                 .as_ref()
-                .is_some_and(|(_, tool, _)| *tool != Tool::Ctest);
+                .is_some_and(|(_, tool, _)| !matches!(tool, Tool::Ctest | Tool::Cargo));
         let mut suites: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (i, case) in self.cases.iter().enumerate() {
             suites.entry(&case.suite).or_default().push(i);

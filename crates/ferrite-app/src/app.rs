@@ -1675,7 +1675,8 @@ impl FerriteApp {
         };
         let Some(at) = test_at(&path, &text, line, &dir) else {
             self.status =
-                "이 파일에서 테스트(@Test 메서드, test 함수, TestX)를 찾지 못했습니다".into();
+                "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test])를 찾지 못했습니다"
+                    .into();
             return;
         };
         if at.lang == TestLang::Jvm {
@@ -1688,6 +1689,11 @@ impl FerriteApp {
         }
         match debug_config(&at, &path, &dir) {
             Some(config) => self.start_debug(&config, ctx),
+            None if at.lang == TestLang::Rust => {
+                self.status =
+                    "Rust 테스트는 아직 디버거로 띄우지 못합니다(실행 파일은 F5로 디버그합니다)"
+                        .into();
+            }
             None => self.status = "이 테스트를 디버거로 띄우지 못했습니다".into(),
         }
     }
@@ -1730,7 +1736,7 @@ impl FerriteApp {
             }
             Tool::Pytest => TestLang::Python,
             Tool::Go => TestLang::Go,
-            Tool::Ctest => return,
+            Tool::Ctest | Tool::Cargo => return,
         };
         match debug_target(lang, &case.suite, &case.name, dir)
             .and_then(|(at, file)| debug_config(&at, &file, dir))
@@ -8189,6 +8195,56 @@ mod tests {
             doc.buffer.pos_to_line_col(doc.buffer.selection().head).0,
             15
         );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 커서의_rust_테스트를_돌려_결과를_보이고_실패한_줄로_간다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-cargo-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let file = dir.join("src/lib.rs");
+        fs::write(
+            &file,
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn 틀린다() {\n        assert_eq!(1 + 2, 4, \"합\");\n    }\n\n    #[test]\n    fn 맞는다() {}\n}\n",
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 1000.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        isolate_servers(&mut harness, &dir.join("servers"));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        {
+            let doc = &mut harness.state_mut().docs[0];
+            let pos = doc.buffer.line_col_to_pos(4, 10);
+            doc.buffer.set_selection(Selection::caret(pos));
+        }
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F10);
+        harness.run_ok();
+        assert!(
+            harness.state().tests.is_running(),
+            "{}",
+            harness.state().status
+        );
+        assert!(run_until(&mut harness, |app| !app.tests.is_running()));
+        harness.run_ok();
+        // 커서의 테스트만 돌았고 묶음은 패키지와 모듈이다.
+        harness.get_by_label("demo::tests (실패 1/1)");
+        harness.get_by_label("assertion `left == right` failed: 합");
+        assert!(harness.query_by_label_contains("맞는다").is_none());
+        harness.get_by_label_contains("panicked at src").click();
+        harness.run_ok();
+        let app = harness.state();
+        let doc = &app.docs[app.active.unwrap()];
+        assert!(doc.path.ends_with("lib.rs"), "{}", doc.path.display());
+        assert_eq!(doc.buffer.pos_to_line_col(doc.buffer.selection().head).0, 4);
         drop(harness);
         remove_project(&dir);
     }
