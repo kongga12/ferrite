@@ -1,5 +1,5 @@
-//! 잠깐의 서버 오류로 실패한 내려받기를 기다렸다 다시 한다. 언어 서버·템플릿 받기(ferrite-lsp)와 앱 업데이트
-//! (ferrite-update)가 함께 쓴다.
+//! 잠깐의 서버 오류로 실패한 내려받기를 기다렸다 다시 한다. 언어 서버·템플릿·SchemaStore 목록 받기(ferrite-lsp),
+//! 앱 업데이트(ferrite-update), 취약점 조회(`vuln::osv`)가 함께 쓴다.
 
 use std::io;
 use std::time::Duration;

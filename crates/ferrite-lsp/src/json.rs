@@ -10,6 +10,7 @@
 
 use std::path::Path;
 
+use ferrite_core::retry;
 use serde_json::{Value, json};
 
 use crate::uri::path_to_uri;
@@ -179,16 +180,13 @@ pub fn associations(catalog: &str) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
-/// SchemaStore 목록을 받는다(약 0.5MB). 망이 막혔으면 오류.
+/// SchemaStore 목록을 받는다(약 0.5MB). 잠깐의 서버 오류면 기다렸다 다시 받고, 망이 막혔으면 오류.
 pub fn fetch_catalog() -> Result<String, String> {
-    let mut response = crate::install::agent()
-        .get(CATALOG_URL)
-        .call()
-        .map_err(|e| format!("SchemaStore 목록을 받지 못했습니다: {e}"))?;
-    response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("SchemaStore 목록을 받지 못했습니다: {e}"))
+    let agent = crate::install::agent();
+    retry::run(&retry::DELAYS, || {
+        agent.get(CATALOG_URL).call()?.body_mut().read_to_string()
+    })
+    .map_err(|e| format!("SchemaStore 목록을 받지 못했습니다: {e}"))
 }
 
 #[cfg(test)]

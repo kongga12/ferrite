@@ -753,3 +753,128 @@ fn 여러_db에_있는_같은_취약점은_하나로_합친다() {
     assert_eq!(merged.summary, "Buffer overflow in SmallVec::insert_many");
     assert!(merged.aliases.contains(&"GHSA-43w2-9j62-hq99".to_owned()));
 }
+
+/// 차례로 답하는 서버. 주소와, 받은 요청 줄(`GET /vulns/A`)을 받을 자리를 돌려준다. 답은 (상태, 본문, 보낼 길이):
+/// 본문보다 짧게 보내면 받다 끊긴 것이다.
+fn serve(
+    answers: Vec<(&'static str, Vec<u8>, usize)>,
+) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, body, sent) in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() <= 2 {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            // 읽지 않은 본문을 두고 닫으면 답이 닿기 전에 연결이 끊길 수 있다.
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let words: Vec<&str> = first.split_whitespace().take(2).collect();
+            tx.send(words.join(" ")).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body[..sent]).unwrap();
+        }
+    });
+    (address, requests)
+}
+
+const NOW: [std::time::Duration; 3] = [std::time::Duration::ZERO; 3];
+
+#[test]
+fn 온라인_조회는_잠깐의_서버_오류면_그_물음만_다시_한다() {
+    let whole = |body: serde_json::Value| {
+        let body = body.to_string().into_bytes();
+        let length = body.len();
+        ("200 OK", body, length)
+    };
+    let record = |id: &str| json!({ "id": id, "affected": [] });
+    let batch = json!({ "results": [{ "vulns": [{ "id": "A" }, { "id": "B" }] }] });
+    let mut cut = whole(record("B"));
+    cut.2 = 4;
+    let busy = ("504 Gateway Timeout", Vec::new(), 0);
+    let deps = [dep(Ecosystem::Maven, "g:a", "1.0")];
+
+    let (api, requests) = serve(vec![
+        busy.clone(),
+        whole(batch.clone()),
+        whole(record("A")),
+        cut,
+        whole(record("B")),
+    ]);
+    let advisories = osv::query_from(&api, &NOW, &deps).unwrap();
+    let ids: Vec<&str> = advisories.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["A", "B"]);
+    assert_eq!(
+        requests.iter().collect::<Vec<_>>(),
+        [
+            "POST /querybatch",
+            "POST /querybatch",
+            "GET /vulns/A",
+            "GET /vulns/B",
+            "GET /vulns/B"
+        ],
+        "이미 받은 것은 다시 묻지 않는다"
+    );
+
+    // 서버 오류가 이어지면 어느 것을 받지 못했는지 알린다.
+    let (api, _requests) = serve(vec![
+        whole(batch),
+        busy.clone(),
+        busy.clone(),
+        busy.clone(),
+        busy,
+    ]);
+    let error = osv::query_from(&api, &NOW, &deps).unwrap_err();
+    assert!(error.contains("A를") && error.contains("504"), "{error}");
+}
+
+#[test]
+fn db_묶음은_받다_끊기면_처음부터_다시_받는다() {
+    let root = temp_root("download");
+    let source = root.join("source.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+    zip.start_file("A.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut zip, b"{}").unwrap();
+    zip.finish().unwrap();
+    let bytes = std::fs::read(&source).unwrap();
+    let size = bytes.len();
+    let dest = root.join("db/all.zip");
+
+    let (url, requests) = serve(vec![
+        ("200 OK", bytes.clone(), size / 2),
+        ("200 OK", bytes.clone(), size),
+    ]);
+    let mut last = (0, 0);
+    osv::download_from(&url, &NOW, &dest, &mut |got, total| last = (got, total)).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert_eq!(last, (size as u64, size as u64));
+    assert_eq!(requests.iter().count(), 2);
+
+    // 못 받으면 앞서 받아 둔 묶음은 그대로다.
+    let (url, _requests) = serve(vec![("404 Not Found", Vec::new(), 0)]);
+    let error = osv::download_from(&url, &NOW, &dest, &mut |_, _| {}).unwrap_err();
+    assert!(error.contains("404"), "{error}");
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert!(!root.join("db/all.zip.download").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
