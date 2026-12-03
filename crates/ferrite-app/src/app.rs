@@ -8227,16 +8227,16 @@ mod tests {
             doc.buffer.set_selection(Selection::caret(pos));
         }
         harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F10);
+        // 돌기 시작한 것은 묻지 않는다. 느린 PC에서는 화면을 그리는 사이에 끝난다. 시작하지 못했으면 아래 결과가 없다.
         harness.run_ok();
-        assert!(
-            harness.state().tests.is_running(),
-            "{}",
-            harness.state().status
-        );
-        assert!(run_until(&mut harness, |app| !app.tests.is_running()));
+        assert!(run_until_slow(&mut harness, |app| !app.tests.is_running()));
         harness.run_ok();
         // 커서의 테스트만 돌았고 묶음은 패키지와 모듈이다.
-        harness.get_by_label("demo::tests (실패 1/1)");
+        assert!(
+            harness.query_by_label("demo::tests (실패 1/1)").is_some(),
+            "{}",
+            harness.state().tests.report()
+        );
         harness.get_by_label("assertion `left == right` failed: 합");
         assert!(harness.query_by_label_contains("맞는다").is_none());
         harness.get_by_label_contains("panicked at src").click();

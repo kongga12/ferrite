@@ -1055,6 +1055,16 @@ impl TestPanel {
         }
     }
 
+    /// 시험용: 상태와 출력(시험이 깨졌을 때 까닭을 적는다).
+    #[cfg(test)]
+    pub fn report(&self) -> String {
+        format!(
+            "{:?}
+{}",
+            self.status, self.output
+        )
+    }
+
     /// 시험용: 이 결과를 받은 것처럼 보인다.
     #[cfg(test)]
     pub fn show_results(
