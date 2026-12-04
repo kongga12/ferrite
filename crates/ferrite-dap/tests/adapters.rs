@@ -20,11 +20,15 @@ use serde_json::{Value, json};
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ferrite-adapter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    make_dir(&dir)
+}
+
+fn make_dir(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
     // 앱은 프로젝트·문서 경로를 실제 경로로 맞춘다(`real_path`). macOS의 임시 폴더(/var)는 /private/var로 가는 링크라
     // go가 "모듈 밖 폴더"로 보고, Windows 러너의 임시 폴더는 짧은 이름(`RUNNER~1`)이라 CMake가 긴 이름으로 빌드한
     // 소스에 중단점이 걸리지 않는다. Windows의 canonicalize가 붙이는 `\\?\`는 뗀다.
-    let real = std::fs::canonicalize(&dir).unwrap();
+    let real = std::fs::canonicalize(dir).unwrap();
     match real.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
         Some(path) => PathBuf::from(path),
         None => real,
@@ -705,18 +709,28 @@ fn execute(
 }
 
 /// jdt.ls와 java-debug를 받아 설치하고, java-debug를 실은 jdt.ls를 `project`에 띄워 준비될 때까지 기다린다.
-fn start_jdtls(servers: &Path, project: &Path) -> ferrite_lsp::client::LanguageServer {
+fn start_jdtls(project: &Path) -> ferrite_lsp::client::LanguageServer {
     let jdtls = ferrite_lsp::catalog::SERVERS
         .iter()
         .find(|s| s.name == "jdtls")
         .unwrap();
-    install::install(servers, jdtls, &mut |_, _| {}).expect("jdt.ls 설치");
-    install::install(
-        servers,
-        adapters::find("java-debug").unwrap(),
-        &mut |_, _| {},
-    )
-    .expect("java-debug 설치");
+    // Java 시험들은 한 번 받은 것을 함께 쓴다. 시험마다 받았더니(53MB씩 다섯 번, 3개 OS) 받는 서버가 429로
+    // 거절했다(2026-12-04). 이름이 같은 폴더라 로컬에서 다시 돌려도 새로 받지 않는다.
+    static CLEANED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let servers = &make_dir(&std::env::temp_dir().join("ferrite-adapter-java-servers"));
+    {
+        let mut cleaned = CLEANED.lock().unwrap_or_else(|e| e.into_inner());
+        // 앞서 돌린 시험의 프로젝트마다 남은 작업 자료(수십 MB씩)는 지운다.
+        if !std::mem::replace(&mut *cleaned, true) {
+            let _ = std::fs::remove_dir_all(servers.join(".workspaces"));
+        }
+        for server in [jdtls, adapters::find("java-debug").unwrap()] {
+            if install::installed(servers, server).is_none() {
+                install::install(servers, server, &mut |_, _| {})
+                    .unwrap_or_else(|e| panic!("{} 설치: {e}", server.name));
+            }
+        }
+    }
     let command = install::command(servers, jdtls, project).unwrap().unwrap();
     assert!(
         command
@@ -779,7 +793,7 @@ fn java_debug를_jdtls에_실어_java를_디버그한다() {
     if !require("Java 21", ferrite_lsp::java::find_java().is_ok()) {
         return;
     }
-    let (servers, project) = (temp_dir("java-servers"), temp_dir("java"));
+    let project = temp_dir("java");
     // 빌드 도구 없는 Eclipse 프로젝트(.project·.classpath). egov 프로젝트도 흔히 이 꼴이고, 의존을 받지 않는다.
     std::fs::write(
         project.join(".project"),
@@ -800,7 +814,7 @@ fn java_debug를_jdtls에_실어_java를_디버그한다() {
     let text = "package demo;\n\npublic class Main {\n    static int add(int a, int b) {\n        int total = a + b;\n        return total;\n    }\n\n    public static void main(String[] args) {\n        int y = add(41, 1);\n        System.out.println(\"결과 \" + y);\n        try {\n            Thread.sleep(4000);\n        } catch (InterruptedException e) {\n        }\n    }\n}\n";
     std::fs::write(&source, text).unwrap();
 
-    let mut lsp = start_jdtls(&servers, &project);
+    let mut lsp = start_jdtls(&project);
     lsp.did_open(&source, "java", 1, text);
 
     let mut start = ferrite_dap::java::JavaStart::new(
@@ -815,7 +829,6 @@ fn java_debug를_jdtls에_실어_java를_디버그한다() {
         &adapter, "java", arguments, &source, 6,
     ));
     drop(lsp);
-    let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
 
@@ -846,7 +859,7 @@ fn java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버�
     } else {
         "java-subdir"
     };
-    let (servers, project) = (temp_dir(&format!("{name}-servers")), temp_dir(name));
+    let project = temp_dir(name);
     std::fs::write(project.join("package.json"), "{}").unwrap();
     let api = project.join("services").join("api");
     let sources = api.join(if eclipse { "src" } else { "src/main/java" });
@@ -889,7 +902,7 @@ fn java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버�
         json!(format!("{}/services/api", project.to_string_lossy()))
     );
 
-    let mut lsp = start_jdtls(&servers, &project);
+    let mut lsp = start_jdtls(&project);
     lsp.did_open(&source, "java", 1, text);
     let mut start = ferrite_dap::java::JavaStart::new(arguments, false, Some(&source));
     let (port, arguments) = java_debug_port(&mut lsp, &mut start);
@@ -911,7 +924,6 @@ fn java_debug로_하위_폴더_프로젝트의_main을_그_폴더에서_디버�
         value("note")
     );
     drop(lsp);
-    let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
 
@@ -964,7 +976,7 @@ fn java_debug로_커서의_gradle_테스트에_붙는다() {
 fn java_debug로_커서의_테스트에_붙는다(tool: ferrite_core::test_report::Tool) {
     use ferrite_core::test_report::{self, Case, Outcome, Tool};
     let name = format!("java-test-{tool:?}").to_lowercase();
-    let (servers, project) = (temp_dir(&format!("{name}-servers")), temp_dir(&name));
+    let project = temp_dir(&name);
     match tool {
         Tool::Maven => std::fs::write(
         project.join("pom.xml"),
@@ -1060,7 +1072,7 @@ fn java_debug로_커서의_테스트에_붙는다(tool: ferrite_core::test_repor
 
     // 앱처럼 jdt.ls가 먼저 떠 프로젝트를 읽는다. Maven은 빌드 출력(`target/classes`)이 겹치지 않게 그 빌드를
     // 기다린다. Gradle은 jdt.ls가 `bin`에 따로 빌드하지만 프로젝트를 읽어야 중단점이 붙으므로 같이 기다린다.
-    let mut lsp = start_jdtls(&servers, &project);
+    let mut lsp = start_jdtls(&project);
     lsp.did_open(&test, "java", 1, text);
     let built = project.join(match tool {
         Tool::Maven => "target/classes/demo/Calc.class",
@@ -1167,7 +1179,6 @@ fn java_debug로_커서의_테스트에_붙는다(tool: ferrite_core::test_repor
     drop(lsp);
     // 데몬이 프로젝트 폴더를 쥐고 있으면 지우지 못한다.
     drop(daemons);
-    let _ = std::fs::remove_dir_all(&servers);
     let _ = std::fs::remove_dir_all(&project);
 }
 
