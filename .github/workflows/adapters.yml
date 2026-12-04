@@ -82,13 +82,16 @@ jobs:
       # 헤드리스 Chrome의 화면 프로세스가 가끔 죽는다(Target.targetCrashed, 러너의 자원 탓으로 본다). js-debug는
       # 그것을 DAP로 알리지 않아 시험이 멈춤을 기다리다 시간 초과로 깨진다. 시험은 그때 js-debug 기록을 보고 표시
       # 줄을 찍으므로, 표시가 있을 때만 깨진 시험을 이름으로 한 번 다시 돌린다(다른 까닭으로 깨지면 그대로 실패).
+      # java-debug(0.53.1)는 띄운 JVM이 10초 안에 붙지 못하면 그것을 끄기 전에 출력이 끝나기를 기다려, 디버거를 기다리는
+      # JVM과 서로 영원히 기다린다(러너가 느릴 때 드물게, Windows에서 두 번). 시간 초과 때 찍는 jdt.ls의 스레드 덤프에 그
+      # 자리(AdvancedLaunchingConnector.streamToString)가 있으면 마찬가지로 다시 돌린다.
       - name: 어댑터 받아 설치하고 중단점에서 변수 읽기
         shell: bash
         run: |
           set -o pipefail
           tests="cargo test -p ferrite-dap --test adapters -- --ignored --nocapture --test-threads=1"
           $tests 2>&1 | tee adapters.log && exit 0
-          if ! grep -q "Target.targetCrashed]" adapters.log; then
+          if ! grep -qE "Target\.targetCrashed\]|AdvancedLaunchingConnector\.streamToString" adapters.log; then
             exit 1
           fi
           # libtest가 끝에 내는 failures: 목록(들여 쓴 이름들)에서 깨진 시험을 읽는다.
@@ -97,7 +100,7 @@ jobs:
           if [ -z "$failed" ]; then
             exit 1
           fi
-          echo "::warning::브라우저 화면 프로세스가 죽어 깨진 시험을 한 번 다시 돌린다: $failed"
+          echo "::warning::브라우저 화면 프로세스가 죽었거나 java-debug가 JVM을 기다리다 멈춰, 깨진 시험을 한 번 다시 돌린다: $failed"
           for name in $failed; do
             $tests --exact "$name" || exit 1
           done
