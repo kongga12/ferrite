@@ -79,6 +79,12 @@ jobs:
           php-version: '8.3'
           extensions: xdebug
           coverage: xdebug
+      # 막 켜진 러너는 디스크가 차가워 js-debug가 Chrome을 찾고 처음 띄우는 데만 60초(시험이 준 제한)가 넘을 때가 있다
+      # ("Could not attach to main target", 2026-12-04에 두 번). 먼저 한 번 띄워 파일을 메모리에 올려 둔다. 시험이
+      # 아니므로 실패해도 넘어간다.
+      - name: Chrome을 한 번 띄워 두기
+        if: runner.os == 'Linux'
+        run: time timeout 120 google-chrome-stable --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --dump-dom about:blank || true
       # 헤드리스 Chrome의 화면 프로세스가 가끔 죽는다(Target.targetCrashed, 러너의 자원 탓으로 본다). js-debug는
       # 그것을 DAP로 알리지 않아 시험이 멈춤을 기다리다 시간 초과로 깨진다. 시험은 그때 js-debug 기록을 보고 표시
       # 줄을 찍으므로, 표시가 있을 때만 깨진 시험을 이름으로 한 번 다시 돌린다(다른 까닭으로 깨지면 그대로 실패).
