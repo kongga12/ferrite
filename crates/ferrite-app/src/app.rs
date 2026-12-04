@@ -6655,7 +6655,8 @@ third"
         let dir = std::env::temp_dir().join(format!("ferrite-back-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let [one, two] = ["one.txt", "two.txt"].map(|name| dir.join(name));
+        // 앱은 실제 경로로 연다(임시 폴더가 링크나 짧은 이름일 수 있다).
+        let [one, two] = ["one.txt", "two.txt"].map(|name| real_path(&dir).join(name));
         for file in [&one, &two] {
             fs::write(
                 file,
