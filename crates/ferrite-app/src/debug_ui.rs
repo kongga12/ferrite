@@ -204,6 +204,17 @@ impl Default for Pages {
     }
 }
 
+impl Pages {
+    /// 다시 부를지 아직 정하지 않은 화면들: 정하는 중이거나, 처음 맞추는 중이라 아직 보지도 않은 것.
+    fn undecided(&self) -> impl Iterator<Item = &String> {
+        let deciding = self.reloads.iter().filter(|(_, reload)| reload.pending());
+        let matching = self.asking.iter().chain(&self.checks);
+        deciding
+            .map(|(key, _)| key)
+            .chain(matching.filter(|key| !self.reloads.contains_key(*key)))
+    }
+}
+
 /// CDP 프록시로 따로(UI를 막지 않게) 한 일의 결과. 화면 열쇠와 함께 온다.
 enum PageEvent {
     /// 화면의 블록들(시작 줄·칸은 1부터, 글): 원래 HTML에서 잘랐거나 브라우저의 디버거에서 받았다. 물은 세션과
@@ -211,8 +222,8 @@ enum PageEvent {
     Blocks(String, u64, Result<Vec<(usize, usize, String)>, String>),
     /// 화면을 읽는 중에 멈춰 있어 HTML을 받지 않았다.
     Deferred(String),
-    /// 화면을 다 읽었다(다시 불러도 되는지).
-    Loaded(String, Result<cdp::Loaded, String>),
+    /// 화면을 다 읽었다(다시 불러도 되는지). 물은 세션과 함께 온다.
+    Loaded(String, u64, Result<cdp::Loaded, String>),
     /// 다시 불렀다.
     Reloaded(String, Result<(), String>),
 }
@@ -993,7 +1004,12 @@ impl Debugger {
                     }
                 }
                 PageEvent::Deferred(key) => self.defer_page(key),
-                PageEvent::Loaded(key, loaded) => self.on_page_loaded(key, loaded),
+                // 앞 세션의 답에 든 프레임은 없어졌다. 새 세션이 같은 것을 묻는 중이어도 그 답을 기다린다.
+                PageEvent::Loaded(key, owner, loaded) => {
+                    if self.owners.get(&key) == Some(&owner) {
+                        self.on_page_loaded(key, loaded);
+                    }
+                }
                 PageEvent::Reloaded(key, result) => {
                     let page = shown(&key);
                     self.push_console(&match result {
@@ -1114,6 +1130,8 @@ impl Debugger {
                 }
             }
         }
+        // 품은 화면을 맞추지 못하고 그만두었을 수도 있다(그때는 정했다고 따로 알리는 곳이 없다).
+        self.recheck_waiting();
         notices
     }
 
@@ -1270,6 +1288,7 @@ impl Debugger {
                     Ok(local) => local,
                     Err(e) => {
                         self.push_console(&format!("[오류] 스크립트를 담지 못했습니다: {e}\n"));
+                        self.page_gone(&source_key(&source));
                         return None;
                     }
                 };
@@ -1509,7 +1528,8 @@ impl Debugger {
             }
             return;
         }
-        let Some(ProxyState::Ready(proxy)) = owner.and_then(|owner| pages.proxies.get(&owner))
+        let Some((owner, ProxyState::Ready(proxy))) =
+            owner.and_then(|owner| Some((owner, pages.proxies.get(&owner)?)))
         else {
             // 옛 js-debug(CDP 프록시 없음): 폼을 보내 연 화면인지 알 수 없어 다시 부르지 않는다.
             self.settle(key.to_owned(), Reload::Done);
@@ -1526,7 +1546,7 @@ impl Debugger {
         pages.reloads.insert(key.clone(), Reload::Checking);
         self.spawn_cdp(move || {
             let loaded = cdp::page_loaded(&proxy, &page, LOAD_WAIT, &outer);
-            PageEvent::Loaded(key, loaded)
+            PageEvent::Loaded(key, owner, loaded)
         });
     }
 
@@ -1618,26 +1638,20 @@ impl Debugger {
         let Some(pages) = self.pages.as_ref() else {
             return;
         };
-        let ancestor = |state: &dyn Fn(&str, &Reload) -> bool| {
-            target.ancestors().iter().any(|page| {
-                pages
-                    .reloads
-                    .iter()
-                    .any(|(other, reload)| shown(other) == *page && state(other, reload))
-            })
-        };
+        let ancestor = |other: &str| target.ancestors().contains(&shown(other));
         // 품은 화면을 다시 불렀을 때 이 화면의 세션이 이미 있었으면 함께 다시 열렸다. 그 뒤에 열린 세션(다른 사이트의
         // 프레임이 새 세션으로 다시 열렸다)이면 맨 위 코드를 지나쳤으므로 따로 연다.
-        let reopened = |other: &str, reload: &Reload| {
+        let reopened = pages.reloads.iter().any(|(other, reload)| {
             *reload == Reload::Reloaded
+                && ancestor(other)
                 && pages
                     .reload_marks
                     .get(other)
                     .is_none_or(|&mark| owner <= mark)
-        };
-        if ancestor(&reopened) {
+        });
+        if reopened {
             self.settle(key, Reload::Done);
-        } else if ancestor(&|_, reload| reload.pending()) {
+        } else if pages.undecided().any(|other| ancestor(other)) {
             self.settle(key, Reload::Waiting(target));
         } else if stopped {
             self.settle(key, Reload::AfterContinue(target));
@@ -1654,9 +1668,16 @@ impl Debugger {
         };
         let settled = !reload.pending();
         pages.reloads.insert(key, reload);
-        if !settled {
-            return;
+        if settled {
+            self.recheck_waiting();
         }
+    }
+
+    /// 품은 화면의 결정을 기다리던 프레임들을 다시 본다.
+    fn recheck_waiting(&mut self) {
+        let Some(pages) = &self.pages else {
+            return;
+        };
         let waiting: Vec<(String, cdp::Target)> = pages
             .reloads
             .iter()
@@ -1776,6 +1797,8 @@ impl Debugger {
             Ok(local) => local,
             Err(e) => {
                 self.push_console(&format!("[오류] 스크립트를 담지 못했습니다: {e}\n"));
+                // 묻는 중으로 남기면 이 화면을 다시는 묻지 않고, 안의 프레임은 이 화면의 결정을 끝없이 기다린다.
+                self.page_gone(key);
                 return None;
             }
         };
@@ -3654,7 +3677,8 @@ mod tests {
     /// 요청한다(페이지 안 다른 사이트의 `<iframe>`처럼). 화면 세션마다 그 블록들을 알리고 그 세션의 CDP 프록시
     /// (포트)를 준다. 소스 번호는 세션마다 따로라 겹쳐도 된다. `respawn`의 신호가 오면 마지막 화면을 품은 세션이
     /// 그 화면의 새 세션(`respawn`의 화면)을 다시 요청한다(품은 화면을 다시 불러 다른 사이트의 프레임이 새로
-    /// 열린 것처럼).
+    /// 열린 것처럼). 실제처럼 앞 프레임의 블록을 다 알린 뒤에 요청한다. 세션마다 스레드가 따로라, 기다리지 않으면
+    /// 바쁜 기계에서 새 세션이 먼저 알리고 없어졌어야 할 앞 세션이 나중에 알린다.
     fn fake_js_debug_nested(
         pages: Vec<FakePage>,
         respawn: Option<(std::sync::mpsc::Receiver<()>, FakePage)>,
@@ -3669,6 +3693,8 @@ mod tests {
                 Some((signal, page)) => (Some(signal), Some(page)),
                 None => (None, None),
             };
+            let (announce, announced) = channel();
+            let mut announced = Some(announced);
             let roles = std::iter::once(None)
                 .chain(pages.into_iter().map(Some))
                 .chain(again.map(Some));
@@ -3680,11 +3706,11 @@ mod tests {
                     std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone().unwrap()));
                 // 마지막 화면을 품은 세션: 신호가 오면 그 화면의 새 세션을 요청한다.
                 if index + 1 == last
-                    && let Some(signal) = signal.take()
+                    && let (Some(signal), Some(announced)) = (signal.take(), announced.take())
                 {
                     let writer = writer.clone();
                     thread::spawn(move || {
-                        if signal.recv().is_ok() {
+                        if signal.recv().is_ok() && announced.recv().is_ok() {
                             let request = json!({ "seq": 1000, "type": "request",
                                 "command": "startDebugging",
                                 "arguments": { "request": "launch", "configuration": {} } });
@@ -3695,6 +3721,7 @@ mod tests {
                         }
                     });
                 }
+                let announce = (index == last).then(|| announce.clone());
                 thread::spawn(move || {
                     let (blocks, cdp, stack) = role.unwrap_or_default();
                     let mut reader = std::io::BufReader::new(&stream);
@@ -3782,6 +3809,11 @@ mod tests {
                         for message in after {
                             send(message);
                         }
+                        if command == "configurationDone"
+                            && let Some(announce) = &announce
+                        {
+                            let _ = announce.send(());
+                        }
                         if command == "disconnect" {
                             break;
                         }
@@ -3802,19 +3834,25 @@ mod tests {
         std::sync::mpsc::Receiver<String>,
     );
 
+    /// 늦게 답할 CDP 명령들: (세션의 맨 위 프레임, 명령, 늦출 밀리초).
+    type Slow = &'static [(&'static str, &'static str, u64)];
+
+    fn answer_late(slow: Slow, frame: &str, method: &str) {
+        for (_, _, delay) in slow.iter().filter(|s| (s.0, s.1) == (frame, method)) {
+            thread::sleep(Duration::from_millis(*delay));
+        }
+    }
+
     /// 다른 사이트 프레임 세션의 가짜 CDP: 트리는 그 프레임(`frame`)에서 시작하고 품은 프레임(top)을 `parentId`로
-    /// 안다. 원래 HTML은 주지 않아 블록 글(`text`)은 디버거에서 준다. 트리는 `delay` 뒤에 준다(느린 세션).
+    /// 안다. 원래 HTML은 주지 않아 블록 글(`text`)은 디버거에서 준다.
     fn cross_frame_cdp(
         frame: &'static str,
         text: &'static str,
-        delay: Duration,
+        slow: Slow,
     ) -> (u16, std::sync::mpsc::Receiver<String>) {
-        fake_cdp_with(move |method, params| match method {
-            "Page.getFrameTree" => {
-                thread::sleep(delay);
-                json!({ "frameTree": { "frame": {
-                    "id": frame, "parentId": "top", "url": "http://localhost:8080/app/frag.do" } } })
-            }
+        let answer = move |method: &str, params: &Value| match method {
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
+                "id": frame, "parentId": "top", "url": "http://localhost:8080/app/frag.do" } } }),
             "Runtime.evaluate"
                 if params["expression"] == format!("document.readyState{}", cdp::HIDDEN) =>
             {
@@ -3829,14 +3867,18 @@ mod tests {
             "Page.navigate" => json!({ "frameId": params["frameId"] }),
             // 다른 사이트의 프레임은 맨 위 대상이 아니다(`Page.reload`·탐색 기록을 받지 않는다).
             other => panic!("프레임 세션에 물음: {other}"),
+        };
+        fake_cdp_with(move |method, params| {
+            answer_late(slow, frame, method);
+            answer(method, params)
         })
     }
 
     /// 맨 위 화면(list.do, 페이지 세션)이 다른 사이트의 화면(localhost의 frag.do)을 `<iframe>`으로 보이는 시험.
     /// 두 화면 모두 블록 하나(화면 2줄)를 JSP에서 받았고, `breakpoints`로 고른 JSP(화면 3줄 = JSP 3줄)에 중단점을
-    /// 건다. 맨 위 화면을 다시 부르면 프레임이 새 세션(프레임 far2)으로 다시 열린다. `slow`면 처음 프레임 세션의
-    /// CDP가 느려 그 프레임을 맞추는 중에 맨 위 화면을 다시 부른다.
-    fn start_cross_site(name: &str, breakpoints: &[&str], slow: bool) -> CrossSite {
+    /// 건다. 맨 위 화면을 다시 부르면 프레임이 새 세션(프레임 far2)으로 다시 열린다. `slow`의 CDP
+    /// 명령은 늦게 답한다(맨 위 화면의 세션은 top, 처음 프레임 세션은 far).
+    fn start_cross_site(name: &str, breakpoints: &[&str], slow: Slow) -> CrossSite {
         let root = std::env::temp_dir().join(format!("ferrite-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let jsp = root.join("src/main/webapp/WEB-INF/jsp/board");
@@ -3857,7 +3899,7 @@ mod tests {
         // 다시 부르면 프레임이 새 세션으로 열린다.
         let (respawn, reloaded) = channel();
         let respawn = std::sync::Mutex::new(respawn);
-        let (top_cdp, top_methods) = fake_cdp_with(move |method, params| match method {
+        let answer = move |method: &str, params: &Value| match method {
             "Page.getFrameTree" => json!({ "frameTree": { "frame": {
                 "id": "top", "url": "http://127.0.0.1:8080/app/list.do" } } }),
             "Runtime.evaluate"
@@ -3878,10 +3920,13 @@ mod tests {
                 "base64Encoded": false }),
             // 페이지 세션은 다른 사이트 프레임의 블록을 모른다(여기로 물으면 틀린 것이다).
             other => panic!("페이지 세션에 물음: {other}"),
+        };
+        let (top_cdp, top_methods) = fake_cdp_with(move |method, params| {
+            answer_late(slow, "top", method);
+            answer(method, params)
         });
-        let delay = Duration::from_millis(if slow { 1500 } else { 0 });
-        let (frame_cdp, frame_methods) = cross_frame_cdp("far", FRAG, delay);
-        let (again_cdp, again_methods) = cross_frame_cdp("far2", FRAG, Duration::ZERO);
+        let (frame_cdp, frame_methods) = cross_frame_cdp("far", FRAG, slow);
+        let (again_cdp, again_methods) = cross_frame_cdp("far2", FRAG, slow);
         let frame_block = || {
             vec![(
                 source("localhost\u{a789}8080/app/frag.do\u{a789}2:9", 5),
@@ -3942,7 +3987,7 @@ mod tests {
     #[test]
     fn js_debug에서_다른_사이트_iframe은_그_세션의_cdp로_맞추고_그_프레임만_다시_연다() {
         let (mut debugger, root, top_methods, frame_methods, _) =
-            start_cross_site("cross-frame", &["frag.jsp"], false);
+            start_cross_site("cross-frame", &["frag.jsp"], &[]);
         let (mut top_seen, mut frame_seen) = (Vec::new(), Vec::new());
         pump(&mut debugger, "프레임을 다시 열지 않음", |_| {
             top_seen.extend(top_methods.try_iter());
@@ -3974,7 +4019,7 @@ mod tests {
     fn js_debug에서_다른_사이트_iframe을_품은_화면을_다시_부르면_새_세션에서_그_프레임을_한_번_더_연다()
      {
         let (mut debugger, root, top_methods, frame_methods, again_methods) =
-            start_cross_site("cross-both", &["list.jsp", "frag.jsp"], false);
+            start_cross_site("cross-both", &["list.jsp", "frag.jsp"], &[]);
         let (mut top_seen, mut again_seen) = (Vec::new(), Vec::new());
         // 맨 위 화면을 다시 부르면 그 안의 프레임도 다시 열리므로, 앞 세션의 프레임은 따로 열지 않는다.
         pump(
@@ -4025,19 +4070,46 @@ mod tests {
         // 실제 js-debug에서 본 차례: 프레임 세션에 글을 묻는 동안 맨 위 화면을 다시 불러 프레임이 새 세션으로 열린다.
         // 앞 세션의 늦은 답은 버리고 새 세션에 바로 묻고, 새 세션의 프록시를 받은 뒤 다시 열지 정한다("CDP 프록시가
         // 없다"고 그만두지 않는다).
+        reopens_once_in_new_session("cross-slow", &[("far", "Page.getFrameTree", 1500)]);
+    }
+
+    #[test]
+    fn js_debug에서_앞_세션의_프레임을_다_읽었다는_늦은_답으로_새_세션의_프레임을_열지_않는다() {
+        // 앞 세션에 다시 열어도 되는지 묻는 동안 프레임이 새 세션으로 열리고, 새 세션에 같은 것을 묻는 중에 앞 세션의
+        // 답이 온다. 그 답의 프레임(far)은 이제 없다.
+        reopens_once_in_new_session(
+            "cross-late",
+            &[
+                ("far", "Page.createIsolatedWorld", 700),
+                ("far2", "Page.createIsolatedWorld", 1000),
+            ],
+        );
+    }
+
+    #[test]
+    fn js_debug에서_품은_화면을_아직_맞추는_중이면_다른_사이트_프레임을_먼저_열지_않는다() {
+        // 맨 위 화면의 원래 HTML이 늦어 프레임을 먼저 맞춘다. 프레임을 바로 열면 맨 위 화면을 다시 부를 때 또 열린다.
+        reopens_once_in_new_session("cross-top", &[("top", "Page.getResourceContent", 700)]);
+    }
+
+    /// 두 화면에 중단점이 있을 때 `slow`의 답이 늦어도 맨 위 화면을 다시 부르고, 프레임은 새 세션에서만 한 번 연다.
+    fn reopens_once_in_new_session(name: &str, slow: Slow) {
         let (mut debugger, root, top_methods, frame_methods, again_methods) =
-            start_cross_site("cross-slow", &["list.jsp", "frag.jsp"], true);
-        let (mut top_seen, mut again_seen) = (Vec::new(), Vec::new());
+            start_cross_site(name, &["list.jsp", "frag.jsp"], slow);
+        let mut again_seen = Vec::new();
+        pump(
+            &mut debugger,
+            "맨 위 화면을 다시 부르지 않음",
+            |_| top_methods.try_iter().any(|m| m == "Page.reload"),
+        );
         pump(
             &mut debugger,
             "새 세션에서 프레임을 다시 열지 않음",
             |_| {
-                top_seen.extend(top_methods.try_iter());
                 again_seen.extend(again_methods.try_iter());
                 again_seen.iter().any(|m| m == "Page.navigate far2")
             },
         );
-        assert!(top_seen.iter().any(|m| m == "Page.reload"), "{top_seen:?}");
         // 앞 세션의 늦은 답이 와도 다시 맞추거나 다시 열지 않는다.
         let until = Instant::now() + Duration::from_millis(2000);
         while Instant::now() < until {
