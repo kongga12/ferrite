@@ -6473,8 +6473,9 @@ third"
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!(
-            "{what} 시간 초과. 상태: {}\n출력:\n{}\n{}",
+            "{what} 시간 초과. 상태: {}\n디버거: {:#?}\n출력:\n{}\n{}",
             harness.state().status,
+            harness.state().debugger.mcp_state(),
             harness.state().debugger.console(),
             slow_python_report("어댑터", &harness.state().debugger.adapter_stderr())
         );
@@ -6796,11 +6797,13 @@ third"
         // 나오기(Shift+F11) → 계속(F5).
         harness.key_press_modifiers(Modifiers::SHIFT, Key::F11);
         wait_debugger(&mut harness, "나오기", |h| {
-            h.query_by_label_contains("→ ").is_some()
-                && h.state()
-                    .debugger
-                    .location()
-                    .is_some_and(|(at, _)| at == path)
+            h.state()
+                .debugger
+                .location()
+                .is_some_and(|(at, _)| at == path)
+        });
+        wait_debugger(&mut harness, "돌려준 값", |h| {
+            h.query_by_label_contains("→ valueOf()").is_some()
         });
         harness.key_press(Key::F5);
         wait_debugger(&mut harness, "끝", |h| !h.state().debugger.is_active());
