@@ -32,6 +32,8 @@ pub enum Command {
     Keys,
     Complete,
     Definition,
+    Back,
+    Forward,
     References,
     Format,
     Rename,
@@ -57,6 +59,16 @@ type Row = (
     &'static [&'static str],
     &'static [&'static str],
 );
+
+/// 뒤로·앞으로 이동. macOS의 `Option+←`는 단어 단위 이동이라 브라우저처럼 `Cmd+[`를 쓴다.
+const BACK: &[&str] = match cfg!(target_os = "macos") {
+    true => &["Ctrl+["],
+    false => &["Alt+Left"],
+};
+const FORWARD: &[&str] = match cfg!(target_os = "macos") {
+    true => &["Ctrl+]"],
+    false => &["Alt+Right"],
+};
 
 const TABLE: &[Row] = &[
     (
@@ -205,6 +217,14 @@ const TABLE: &[Row] = &[
         "정의로 이동",
         &["F12"],
         &["F3"],
+    ),
+    (Command::Back, "code.back", "뒤로 이동", BACK, BACK),
+    (
+        Command::Forward,
+        "code.forward",
+        "앞으로 이동",
+        FORWARD,
+        FORWARD,
     ),
     (
         Command::References,
