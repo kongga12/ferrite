@@ -84,6 +84,82 @@ fn class_uri(source: &Source) -> Option<&str> {
 /// jdt.ls가 소스 대신 디컴파일한 글에 붙이는 첫 줄의 앞. 원래 소스와 줄이 맞지 않는다.
 const DECOMPILED: &str = "// Source code is decompiled";
 
+/// 디컴파일한 글에서 멈춘 메서드(`InvocableHandlerMethod.doInvoke(Object[])`)를 선언한 줄(0부터). 못 찾으면 0.
+/// 오버로드는 매개변수 수, 그다음 맞는 형 이름 수로 고른다.
+fn declaration_line(content: &str, frame: &str) -> usize {
+    let (path, parameters) = frame.split_once('(').unwrap_or((frame, ""));
+    let (class, method) = path.rsplit_once('.').unwrap_or(("", path));
+    let constructor = method == "<init>";
+    let name = match method {
+        "<init>" => class.rsplit(['.', '$']).next().unwrap_or(class),
+        "<clinit>" => "static",
+        // 람다는 품은 메서드를 보인다: `lambda$list$0`.
+        _ => method
+            .strip_prefix("lambda$")
+            .and_then(|rest| rest.split('$').next())
+            .unwrap_or(method),
+    };
+    let wanted = split_parameters(parameters.split(')').next().unwrap_or_default());
+    let mut best = None;
+    for (i, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if !line.ends_with('{') {
+            continue;
+        }
+        if method == "<clinit>" {
+            if line == "static {" {
+                return i;
+            }
+            continue;
+        }
+        let Some(at) = line.find(&format!("{name}(")) else {
+            continue;
+        };
+        // 선언이면 이름 앞에 제어자와 형만 있다. 부르는 자리(`x.list(…)`, `return list(…)`)는 아니다.
+        let before = &line[..at];
+        let first = before.split_whitespace().next().unwrap_or_default();
+        if before.contains(['(', '=', '"', '/'])
+            || !(before.is_empty() || before.ends_with(' '))
+            || before.is_empty() && !constructor
+            || before.ends_with("new ")
+            || matches!(first, "return" | "throw" | "else" | "yield" | "case")
+        {
+            continue;
+        }
+        let rest = &line[at + name.len() + 1..];
+        let found = split_parameters(rest.rsplit_once(')').map_or(rest, |(inside, _)| inside));
+        let same = wanted
+            .iter()
+            .zip(&found)
+            .filter(|(wanted, found)| {
+                let name = wanted.rsplit('.').next().unwrap_or(wanted);
+                found.contains(name.trim_end_matches("[]"))
+            })
+            .count();
+        let score = (wanted.len() == found.len(), same);
+        if best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, i));
+        }
+    }
+    best.map_or(0, |(_, i)| i)
+}
+
+/// 매개변수 목록을 쉼표로 나눈다. `Map<K, V>` 안의 쉼표는 나누지 않는다.
+fn split_parameters(text: &str) -> Vec<&str> {
+    let mut depth = 0;
+    text.split(|c| {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+    .map(str::trim)
+    .filter(|p| !p.is_empty())
+    .collect()
+}
+
 /// 식 칸에 친 식으로 만든 스크립트. js-debug는 식에 `eval-….repl` 주소를 붙여 "repl"이란 이름으로 알린다
 /// (js-debug 1.140.0). 화면이 불러온 스크립트가 아니라 "화면 스크립트" 목록에서 뺀다.
 fn is_console_input(source: &Source) -> bool {
@@ -337,6 +413,8 @@ pub struct Debugger {
     expression: String,
     /// 담아 둔 소스: 어댑터의 소스 경로(글) → 로컬 파일.
     stored: HashMap<String, PathBuf>,
+    /// 담아 둔 클래스 중 소스가 없어 디컴파일한 것(로컬 파일 → 글). 멈춘 줄이 이 글과 맞지 않는다.
+    decompiled: HashMap<PathBuf, String>,
     /// 불러온 스크립트 중 로컬 파일이 없는 것(디버그 창 목록).
     scripts: Vec<Source>,
     /// 내용을 받으면 열 소스(목록에서 누른 것).
@@ -787,14 +865,35 @@ impl Debugger {
         Ok(local)
     }
 
-    /// 고른 프레임의 파일과 줄(0부터). 멈춰 있을 때만.
+    /// 고른 프레임의 파일과 줄(0부터). 멈춰 있을 때만. 디컴파일한 글이면 멈춘 줄 대신 메서드를 선언한 줄이다.
     pub fn location(&self) -> Option<(&Path, usize)> {
         let frame = self.frames.get(self.frame)?;
         let source = frame.source.as_ref()?;
         if class_uri(source).is_some() {
             return None;
         }
-        Some((source.path.as_deref()?, frame.line.max(1) as usize - 1))
+        let path = source.path.as_deref()?;
+        let line = match self.decompiled.get(path) {
+            Some(content) => declaration_line(content, &frame.name),
+            None => frame.line.max(1) as usize - 1,
+        };
+        Some((path, line))
+    }
+
+    /// 고른 프레임이 디컴파일한 클래스면 그 주소. 그사이 jdt.ls가 소스를 받았을 수 있어 다시 물을 것이다.
+    pub fn decompiled(&self) -> Option<&str> {
+        let path = self
+            .frames
+            .get(self.frame)?
+            .source
+            .as_ref()?
+            .path
+            .as_ref()?;
+        self.decompiled.get(path)?;
+        self.stored
+            .iter()
+            .find(|(_, local)| *local == path)
+            .map(|(uri, _)| uri.as_str())
     }
 
     fn push_console(&mut self, text: &str) {
@@ -870,6 +969,12 @@ impl Debugger {
             source_reference: 0,
             origin: None,
         };
+        // 다시 물었는데 그대로면 보던 자리를 옮기지 않는다.
+        let before = self.stored.get(uri).and_then(|p| self.decompiled.get(p));
+        if before.is_some_and(|before| before == content) {
+            return Vec::new();
+        }
+        let refreshed = self.decompiled() == Some(uri);
         let local = match self.store(&source, content) {
             Ok(local) => local,
             Err(e) => {
@@ -881,11 +986,17 @@ impl Debugger {
         if let Some(session) = &mut self.session {
             session.map_source(&local, &source);
         }
-        let selected = self
-            .frames
-            .get(self.frame)
-            .and_then(|f| class_uri(f.source.as_ref()?))
-            .is_some_and(|selected| selected == uri);
+        if content.starts_with(DECOMPILED) {
+            self.decompiled.insert(local.clone(), content.to_owned());
+        } else {
+            self.decompiled.remove(&local);
+        }
+        let selected = refreshed
+            || self
+                .frames
+                .get(self.frame)
+                .and_then(|f| class_uri(f.source.as_ref()?))
+                .is_some_and(|selected| selected == uri);
         for source in self.frames.iter_mut().filter_map(|f| f.source.as_mut()) {
             if class_uri(source) == Some(uri) {
                 source.path = Some(local.clone());
@@ -894,13 +1005,7 @@ impl Debugger {
         if !selected {
             return Vec::new();
         }
-        let mut notices: Vec<DebugNotice> = self.reveal_frame().into_iter().collect();
-        if content.starts_with(DECOMPILED) {
-            notices.push(DebugNotice::Status(
-                "소스가 없어 디컴파일했습니다. 멈춘 줄과 맞지 않을 수 있습니다".into(),
-            ));
-        }
-        notices
+        self.reveal_frame().into_iter().collect()
     }
 
     fn reveal_frame(&self) -> Option<DebugNotice> {
@@ -1939,6 +2044,11 @@ impl Debugger {
             (false, _) => ui.weak("디버그 중이 아닙니다. F5로 시작하세요."),
             (true, false) if !self.started => ui.weak(format!("시작하는 중: {}", self.name)),
             (true, false) => ui.weak(format!("실행 중: {}", self.name)),
+            // 줄을 더하면 아래 호출 스택이 밀려 잘못 누르게 된다. 같은 줄에 붙인다.
+            (true, true) if self.decompiled().is_some() => ui.label(format!(
+                "멈춤: {} · 소스가 없어 디컴파일했습니다(멈춘 줄 대신 메서드를 선언한 줄)",
+                self.name
+            )),
             (true, true) => ui.label(format!("멈춤: {}", self.name)),
         };
         ui.separator();
@@ -2416,17 +2526,74 @@ mod tests {
         // 다시 멈추면 묻지 않고 담아 둔 것을 보인다.
         let notice = debugger.on_response(Request::StackTrace, Ok(stack));
         assert!(matches!(notice, Some(DebugNotice::Reveal(path, 1080)) if path == local));
-        // 그사이 다른 프레임을 골랐으면 담아만 둔다. 디컴파일한 것이면 줄이 다를 수 있다고 알린다.
+        // 그사이 다른 프레임을 골랐으면 담아만 둔다.
         let other = "jdt://contents/lib.jar/a.b/Outer$Inner.class?=demo";
         assert!(debugger.class_source(other, "").is_empty());
-        debugger.frames[0].source.as_mut().unwrap().path = Some(other.into());
-        let notices =
-            debugger.class_source(other, "// Source code is decompiled from a .class file\n");
-        assert!(
-            matches!(&notices[..], [DebugNotice::Reveal(path, _), DebugNotice::Status(_)]
-            if path.file_name().unwrap() == "Outer$Inner.java")
-        );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 소스가_없는_클래스는_메서드를_보이고_소스를_받으면_바꾼다() {
+        const URI: &str = "jdt://contents/lib.jar/a.b/Handler.class?=demo";
+        let dir = std::env::temp_dir().join(format!("ferrite-decompiled-{}", std::process::id()));
+        let mut debugger = Debugger {
+            sources: Some(dir.clone()),
+            ..Debugger::default()
+        };
+        let stack = json!({ "stackFrames": [
+            { "id": 1, "name": "Handler.doInvoke(Object[])", "line": 205, "source": { "name": "Handler.java", "path": URI } },
+        ] });
+        debugger.on_response(Request::StackTrace, Ok(stack.clone()));
+        assert_eq!(debugger.decompiled(), None);
+        let text = "// Source code is decompiled from a .class file using FernFlower decompiler\nclass Handler {\n   protected Object doInvoke(Object... args) {\n   }\n}\n";
+        let notices = debugger.class_source(URI, text);
+        assert!(matches!(&notices[..], [DebugNotice::Reveal(_, 2)]));
+        assert_eq!(debugger.decompiled(), Some(URI));
+        // 다시 멈춰도 같은 자리다. 다시 물은 답이 그대로면 보던 자리를 옮기지 않는다.
+        let notice = debugger.on_response(Request::StackTrace, Ok(stack));
+        assert!(matches!(notice, Some(DebugNotice::Reveal(_, 2))));
+        assert!(debugger.class_source(URI, text).is_empty());
+        // jdt.ls가 소스를 받아 왔으면 멈춘 줄을 보인다.
+        let notices = debugger.class_source(URI, "package a.b;\n");
+        let [DebugNotice::Reveal(local, 204)] = &notices[..] else {
+            panic!("{:?}", debugger.location());
+        };
+        assert_eq!(std::fs::read_to_string(local).unwrap(), "package a.b;\n");
+        assert_eq!(debugger.decompiled(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 디컴파일한_글에서_멈춘_메서드를_선언한_줄을_찾는다() {
+        let text = [
+            "public class Outer {",
+            "   static {",
+            "   Outer(int size) {",
+            "   public Outer(String name, Map<String, Integer> sizes) {",
+            "      this.list(new Runnable() {",
+            "      return list(() -> {",
+            "      if (list(1)) {",
+            "   public List<String> list(int page) {",
+            "   public List<String> list(String name) throws IOException {",
+            "   public static <T> T list(@Nullable String name, Map<String, T> all) {",
+            "   abstract void run(int x);",
+            "   void myList(int page) {",
+        ]
+        .join("\n");
+        for (frame, line) in [
+            ("Outer.<clinit>()", 1),
+            ("Outer.<init>(int)", 2),
+            ("Outer.<init>(String,Map)", 3),
+            ("a.b.Outer.list(int)", 7),
+            ("Outer.list(String)", 8),
+            ("Outer.list(String,Map)", 9),
+            ("Outer.lambda$list$0(String)", 8),
+            ("Outer.myList(int)", 11),
+            ("Outer.run(int)", 0),
+            ("이름만", 0),
+        ] {
+            assert_eq!(declaration_line(&text, frame), line, "{frame}");
+        }
     }
 
     #[test]
@@ -3392,6 +3559,14 @@ mod tests {
             RELOAD_KEY.to_owned(),
             source("127.0.0.1\u{a789}8080/app/list.do\u{a789}2:9", 9),
         );
+        // 명령마다 새로 이어 느린 PC에서는 한참 걸린다. 다시 맞출 때까지 기다린 뒤, 더 부르지 않는지 본다.
+        pump(&mut debugger, "다시 맞추지 않음", |_| {
+            seen.extend(methods.try_iter());
+            seen.iter()
+                .filter(|m| *m == "Page.getResourceContent")
+                .count()
+                >= 2
+        });
         let until = Instant::now() + Duration::from_millis(500);
         while Instant::now() < until {
             debugger.poll();
@@ -3402,13 +3577,6 @@ mod tests {
             seen.iter().filter(|m| *m == "Page.reload").count(),
             1,
             "{seen:?}"
-        );
-        assert!(
-            seen.iter()
-                .filter(|m| *m == "Page.getResourceContent")
-                .count()
-                >= 2,
-            "다시 맞췄다: {seen:?}"
         );
         debugger.shutdown();
         let _ = std::fs::remove_dir_all(&root);
