@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 const CONSOLE_LIMIT: usize = 1 << 20;
 /// 멈춤을 누른 뒤 어댑터가 대상을 끝내고 알려 주기를 기다리는 시간. 넘으면 어댑터를 끝낸다.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// 어댑터가 띄우기·붙기에 이만큼 답하지 않으면 알린다. java-debug가 띄운 JVM을 기다리는 10초보다 길다.
+const SLOW_START: Duration = Duration::from_secs(20);
 
 /// 응답을 기다리는 요청.
 enum Request {
@@ -307,7 +309,7 @@ pub enum DebugNotice {
 pub struct Debugger {
     session: Option<DebugSession>,
     pending: Option<PendingLaunch>,
-    /// 다시 그리게 할 때 쓴다(멈춤 기다림이 끝날 때).
+    /// 다시 그리게 할 때 쓴다(어댑터의 답, 시작과 멈춤의 기다림이 끝날 때).
     ctx: Option<egui::Context>,
     /// 멈춤을 누른 때. 그동안은 세션을 살려 두어 어댑터가 대상을 끝내게 한다.
     stopping: Option<Instant>,
@@ -319,6 +321,8 @@ pub struct Debugger {
     name: String,
     adapter: String,
     started: bool,
+    /// 어댑터에 시작을 보낸 때. 시작했거나 늦는다고 알렸으면 None.
+    launched: Option<Instant>,
     thread_id: Option<i64>,
     frames: Vec<StackFrame>,
     /// 고른 프레임(호출 스택 창에서 누른 것).
@@ -523,7 +527,29 @@ impl Debugger {
             }
         }
         self.session = Some(session);
+        self.launched = Some(Instant::now());
         Ok(())
+    }
+
+    /// 시작에 답이 늦으면 한 번 알릴 글(상태줄용)과 덧붙일 까닭(디버그 출력용). 앱은 어댑터가 죽지 않는 한 계속 기다린다.
+    fn slow_start(&mut self) -> Option<(String, &'static str)> {
+        self.launched
+            .take_if(|at| at.elapsed() >= SLOW_START)
+            .filter(|_| self.stopping.is_none())?;
+        // java-debug 0.53.1은 띄운 JVM이 10초 안에 붙지 못하면 서로 기다리며 영원히 멈춘다(WORKFLOW.md "앱에서 본 Java
+        // 디버그").
+        let why = match self.adapter.as_str() {
+            "java-debug" => "프로그램이 늦게 떠 java-debug가 멈췄을 수 있습니다.",
+            "delve" => "Go 빌드가 길면 더 기다리세요.",
+            _ => "프로그램이 느리게 뜨는 것이면 더 기다리세요.",
+        };
+        // 좁은 창에서는 뒤가 잘리므로 할 일까지 짧게 적는다.
+        let message = format!(
+            "{}가 {}초째 답이 없습니다. 멈춤(Shift+F5) 뒤 다시 시작하세요",
+            self.adapter,
+            SLOW_START.as_secs()
+        );
+        Some((message, why))
     }
 
     /// 대상을 끝낸다. 바로 세션을 버리면 어댑터가 대상을 끝내기 전에 죽어 대상이 남을 수 있으므로,
@@ -542,9 +568,6 @@ impl Debugger {
             self.stopping = Some(Instant::now());
             self.clear_stop();
             self.push_console("[멈추는 중…]\n");
-            if let Some(ctx) = &self.ctx {
-                ctx.request_repaint_after(STOP_GRACE);
-            }
         }
     }
 
@@ -937,6 +960,20 @@ impl Debugger {
             return notices;
         };
         let events = session.poll();
+        // 기다리는 때가 되면 다시 그린다. egui는 가장 이른 예약 하나만 남기므로(커서 깜박임 등에 지워진다) 그릴 때마다
+        // 남은 시간으로 다시 예약한다. 조금 일찍 그려도 다음에 또 예약한다.
+        if let Some(ctx) = &self.ctx {
+            let waits = [(self.launched, SLOW_START), (self.stopping, STOP_GRACE)];
+            for (at, limit) in waits {
+                if let Some(left) = at.and_then(|at| limit.checked_sub(at.elapsed())) {
+                    ctx.request_repaint_after(left);
+                }
+            }
+        }
+        if let Some((message, why)) = self.slow_start() {
+            self.push_console(&format!("[{message}. {why}]\n"));
+            notices.push(DebugNotice::Status(message));
+        }
         if self.stopping.is_some_and(|at| at.elapsed() >= STOP_GRACE) {
             self.end("[디버그를 멈췄습니다]");
             notices.push(DebugNotice::Status("디버그를 멈췄습니다".into()));
@@ -973,6 +1010,7 @@ impl Debugger {
             match event {
                 DebugEvent::Started => {
                     self.started = true;
+                    self.launched = None;
                     notices.push(DebugNotice::Status(format!("디버그 중: {}", self.name)));
                 }
                 DebugEvent::Stopped(stopped) => {
@@ -1899,6 +1937,7 @@ impl Debugger {
         match (active, stopped) {
             (false, _) if self.stopping.is_some() => ui.weak("멈추는 중…"),
             (false, _) => ui.weak("디버그 중이 아닙니다. F5로 시작하세요."),
+            (true, false) if !self.started => ui.weak(format!("시작하는 중: {}", self.name)),
             (true, false) => ui.weak(format!("실행 중: {}", self.name)),
             (true, true) => ui.label(format!("멈춤: {}", self.name)),
         };
@@ -2388,6 +2427,81 @@ mod tests {
             if path.file_name().unwrap() == "Outer$Inner.java")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 시작에_답이_없으면_한_번_알리고_멈출_수_있다() {
+        // 붙기는 받지만 아무 요청에도 답하지 않는 어댑터.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = Adapter::Tcp(listener.local_addr().unwrap());
+        let mut debugger = Debugger {
+            adapter: "java-debug".into(),
+            ..Debugger::default()
+        };
+        let launch = Launch {
+            adapter_id: "java".into(),
+            attach: false,
+            arguments: json!({}),
+        };
+        debugger.launch(&adapter, launch, BTreeMap::new()).unwrap();
+        let _held = listener.accept().unwrap();
+        assert!(debugger.poll().is_empty(), "아직 늦지 않았다");
+
+        debugger.launched = Instant::now().checked_sub(SLOW_START);
+        let notices = debugger.poll();
+        assert!(
+            matches!(&notices[..], [DebugNotice::Status(s)] if s.contains("20초째") && s.contains("Shift+F5")),
+            "{}",
+            debugger.console()
+        );
+        assert!(debugger.console().contains("java-debug가 멈췄을 수"));
+        assert!(debugger.poll().is_empty(), "한 번만 알린다");
+        assert!(debugger.is_active(), "기다리는 것은 그대로다");
+
+        debugger.stop();
+        debugger.stopping = Instant::now().checked_sub(STOP_GRACE);
+        debugger.poll();
+        assert!(!debugger.is_active(), "답이 없어도 멈춘다");
+    }
+
+    /// 기다리는 동안 다른 까닭으로 화면을 그려도 기다림이 끝날 때 다시 그린다.
+    #[test]
+    fn 시작과_멈춤을_기다리는_동안_그릴_때마다_다시_그리기를_예약한다() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = Adapter::Tcp(listener.local_addr().unwrap());
+        let ctx = egui::Context::default();
+        let mut debugger = Debugger {
+            ctx: Some(ctx.clone()),
+            ..Debugger::default()
+        };
+        let launch = Launch {
+            adapter_id: "java".into(),
+            attach: false,
+            arguments: json!({}),
+        };
+        debugger.launch(&adapter, launch, BTreeMap::new()).unwrap();
+        let _held = listener.accept().unwrap();
+        // 한 번 그리고, 다음에 언제 그릴지.
+        let next = |debugger: &mut Debugger| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+                debugger.poll();
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // 처음 몇 화면은 egui가 저 때문에 곧바로 다시 그린다.
+        for _ in 0..5 {
+            next(&mut debugger);
+        }
+        for _ in 0..2 {
+            let delay = next(&mut debugger);
+            assert!(delay <= SLOW_START && delay > SLOW_START / 2, "{delay:?}");
+        }
+        debugger.stop();
+        for _ in 0..2 {
+            let delay = next(&mut debugger);
+            assert!(delay <= STOP_GRACE && delay > STOP_GRACE / 2, "{delay:?}");
+        }
     }
 
     #[test]

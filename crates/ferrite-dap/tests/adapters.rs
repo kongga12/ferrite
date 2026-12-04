@@ -1731,6 +1731,14 @@ fn js_debug를_설치해_브라우저의_외부_스크립트와_화면_스크립
     std::fs::write(&local, &content).unwrap();
     session.map_source(&local, &page);
     session.set_breakpoints(&app_js, Vec::new());
+    // 세션(브라우저, 페이지)마다 뺐다고 답한 뒤에 이어 간다. 바로 이어 가면 js-debug가 계속을 먼저 처리해, 화면이 200ms마다
+    // 부르는 함수의 빼려던 중단점에 또 멈추는 일이 있었다(CI macOS, 2026-12-04).
+    for _ in 0..=session.target_sessions().len() {
+        wait(
+            &mut session,
+            &|e| matches!(e, DebugEvent::Breakpoints { path, states } if *path == app_js && states.is_empty()),
+        );
+    }
     session.set_breakpoints(
         &local,
         vec![Breakpoint {
