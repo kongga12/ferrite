@@ -226,7 +226,11 @@ impl Task {
 
 /// 서버가 진행 중이라고 알린 일들(시작한 차례대로). 토큰은 글로 맞춘다(숫자로도 온다).
 #[derive(Default)]
-struct Tasks(Vec<(String, Task)>);
+struct Tasks {
+    running: Vec<(String, Task)>,
+    /// 끝난 일 수.
+    finished: usize,
+}
 
 impl Tasks {
     /// `$/progress` 알림 하나를 반영한다. 시작하지 않은 토큰의 보고·끝은 버린다.
@@ -247,16 +251,16 @@ impl Tasks {
         let percentage = value["percentage"].as_u64().map(|p| p.min(100) as u32);
         match value["kind"].as_str() {
             Some("begin") => {
-                self.0.retain(|(t, _)| *t != token);
+                self.running.retain(|(t, _)| *t != token);
                 let task = Task {
                     title: text("title").unwrap_or_default(),
                     message: text("message"),
                     percentage,
                 };
-                self.0.push((token, task));
+                self.running.push((token, task));
             }
             Some("report") => {
-                if let Some((_, task)) = self.0.iter_mut().find(|(t, _)| *t == token) {
+                if let Some((_, task)) = self.running.iter_mut().find(|(t, _)| *t == token) {
                     // 보고에 없는 항목은 앞의 값을 둔다(LSP 규칙).
                     if let Some(message) = text("message") {
                         task.message = Some(message);
@@ -266,14 +270,17 @@ impl Tasks {
                     }
                 }
             }
-            Some("end") => self.0.retain(|(t, _)| *t != token),
+            Some("end") => {
+                self.running.retain(|(t, _)| *t != token);
+                self.finished += 1;
+            }
             _ => {}
         }
     }
 
     /// 가장 나중에 시작한 일.
     fn current(&self) -> Option<&Task> {
-        self.0.last().map(|(_, task)| task)
+        self.running.last().map(|(_, task)| task)
     }
 }
 
@@ -594,6 +601,11 @@ impl LspHub {
     pub fn task(&self, path: &Path, lang: Lang) -> Option<&Task> {
         let spec = catalog::for_language(language_id(lang, path))?;
         self.servers.get(spec.name)?.tasks.current()
+    }
+
+    /// 이 서버가 끝냈다고 알린 일 수. 늘었으면 물었던 것이 달라졌을 수 있다(jdt.ls가 소스를 받음 등).
+    pub fn finished_tasks(&self, name: &str) -> usize {
+        self.servers.get(name).map_or(0, |s| s.tasks.finished)
     }
 
     /// 이 문서의 주 서버를 내려 다음 동기화 때 다시 띄우게 한다(상태바에서 누른 수동 재시작).

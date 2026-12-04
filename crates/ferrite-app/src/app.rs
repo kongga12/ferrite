@@ -627,6 +627,8 @@ pub struct FerriteApp {
     java_debug: Option<JavaDebugPending>,
     /// jdt.ls에 소스를 물은 라이브러리 클래스(요청 번호, 주소).
     class_source: Option<(i64, String)>,
+    /// 디컴파일한 클래스를 다시 물을 때 본 jdt.ls의 끝난 일 수와, 그 자리를 보인 뒤 다시 물은 횟수.
+    class_asked: (usize, u8),
     /// git 상태·소스 제어 창(Ctrl+Shift+G).
     git: crate::git_ui::GitPanel,
     /// 다음 프레임에 에디터로 키보드 포커스를 돌려준다(찾기 막대를 닫은 뒤 등).
@@ -732,6 +734,7 @@ impl FerriteApp {
             breakpoint_condition: None,
             java_debug: None,
             class_source: None,
+            class_asked: (0, 0),
             git: Default::default(),
             focus_editor: false,
             settings,
@@ -1966,6 +1969,8 @@ impl FerriteApp {
                         self.on_debug_notice(notice);
                     }
                 }
+                // 디컴파일한 글이라도 보이고 있으면 다시 물은 것이다.
+                _ if self.debugger.decompiled().is_some() => {}
                 _ => self.status = "멈춘 클래스의 소스를 받지 못했습니다".into(),
             }
             return;
@@ -2436,26 +2441,52 @@ impl FerriteApp {
         for notice in self.debugger.poll() {
             self.on_debug_notice(notice);
         }
+        self.refresh_decompiled();
+    }
+
+    /// 소스가 없어 디컴파일한 클래스를 보이는 동안 jdt.ls가 일을 하나 끝내면 다시 묻는다: 소스 jar를 뒤에서 받아
+    /// 붙인다. 묻는 것이 또 일을 만들어도 되풀이하지 않게 몇 번만 묻는다.
+    fn refresh_decompiled(&mut self) {
+        const ASKS: u8 = 10;
+        let finished = self.hub.finished_tasks(JDTLS);
+        let (seen, asks) = self.class_asked;
+        if finished == seen || asks >= ASKS || self.class_source.is_some() {
+            return;
+        }
+        if let Some(uri) = self.debugger.decompiled().map(str::to_owned) {
+            self.class_asked = (finished, asks + 1);
+            self.ask_class(uri);
+        }
+    }
+
+    fn ask_class(&mut self, uri: String) {
+        let arguments = vec![Value::from(uri.as_str())];
+        self.class_source = self
+            .hub
+            .execute_command(JDTLS, Lang::Java, "java.decompile", arguments)
+            .map(|id| (id, uri));
     }
 
     fn on_debug_notice(&mut self, notice: crate::debug_ui::DebugNotice) {
         match notice {
             crate::debug_ui::DebugNotice::Reveal(path, line) => {
                 self.open_file(path.clone());
+                // 새 자리를 보였으니 다시 물을 수 있다.
+                self.class_asked.1 = 0;
+                let stored = self.debugger.is_stored(&path);
+                let default_indent = self.settings.default_indent();
                 if let Some(i) = self.active.filter(|&i| self.docs[i].path == path) {
                     let doc = &mut self.docs[i];
+                    // 담아 둔 소스는 내용을 새로 받아 고쳐 썼을 수 있다.
+                    if stored && let Some(message) = doc.on_disk_changed(default_indent) {
+                        self.status = message;
+                    }
                     let line = line.min(doc.buffer.line_count().saturating_sub(1));
                     doc.buffer.move_to(doc.buffer.line_start(line), false);
                     doc.view.reveal_cursor();
                 }
             }
-            crate::debug_ui::DebugNotice::ClassSource(uri) => {
-                let arguments = vec![Value::from(uri.as_str())];
-                self.class_source = self
-                    .hub
-                    .execute_command(JDTLS, Lang::Java, "java.decompile", arguments)
-                    .map(|id| (id, uri));
-            }
+            crate::debug_ui::DebugNotice::ClassSource(uri) => self.ask_class(uri),
             crate::debug_ui::DebugNotice::Status(text) => self.status = text,
         }
     }
