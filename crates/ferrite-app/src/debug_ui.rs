@@ -2205,6 +2205,15 @@ pub enum Step {
     Out,
 }
 
+/// 화면에 보일 변수 이름. java-debug는 방금 나온 메서드가 돌려준 값을 `⎯►이름()`(Linux는 `->이름()`)으로 준다. 앞의 것은
+/// 글꼴에 없는 글자라 둘 다 `→ 이름()`으로 보인다.
+fn variable_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("⎯►").or(name.strip_prefix("->")) {
+        Some(method) => format!("→ {method}").into(),
+        None => name.into(),
+    }
+}
+
 /// 변수 목록. 펼칠 수 있는 변수는 펼칠 때 자식을 불러온다(`load`에 모아 그린 뒤 요청한다).
 fn variables_ui(
     ui: &mut egui::Ui,
@@ -2227,9 +2236,7 @@ fn variables_ui(
         ui.weak("(없음)");
     }
     for variable in variables {
-        // java-debug는 방금 나온 메서드가 돌려준 값을 `⎯►이름()`으로 보인다. 글꼴에 없는 글자라 바꾼다.
-        let name = variable.name.replace("⎯►", "→ ");
-        let text = format!("{name} = {}", variable.value);
+        let text = format!("{} = {}", variable_name(&variable.name), variable.value);
         let hover = variable.type_name.as_deref().unwrap_or("");
         if variable.variables_reference > 0 {
             egui::CollapsingHeader::new(text)
@@ -2381,6 +2388,14 @@ mod tests {
             if path.file_name().unwrap() == "Outer$Inner.java")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 돌려준_값의_이름을_os와_상관없이_같게_보인다() {
+        for name in ["⎯►valueOf()", "->valueOf()"] {
+            assert_eq!(variable_name(name), "→ valueOf()");
+        }
+        assert_eq!(variable_name("total"), "total");
     }
 
     #[test]
