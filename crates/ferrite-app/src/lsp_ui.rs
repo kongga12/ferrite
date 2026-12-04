@@ -16,13 +16,29 @@ const POPUP_WIDTH: f32 = 420.0;
 
 /// 응답을 기다리는 요청. 응답이 오면 무엇을 할지 기억한다.
 pub enum Pending {
-    Completion { path: PathBuf, anchor: usize },
-    Hover { path: PathBuf, pos: usize },
-    Definition { name: String },
-    References { name: String },
-    Format { path: PathBuf },
+    Completion {
+        path: PathBuf,
+        anchor: usize,
+    },
+    Hover {
+        path: PathBuf,
+        pos: usize,
+    },
+    /// `params`는 보낸 매개변수다(라이브러리 클래스면 다시 묻는다).
+    Definition {
+        name: String,
+        params: serde_json::Value,
+    },
+    References {
+        name: String,
+    },
+    Format {
+        path: PathBuf,
+    },
     Rename,
-    CodeActions { path: PathBuf },
+    CodeActions {
+        path: PathBuf,
+    },
     Resolve,
     Execute,
 }
@@ -136,6 +152,26 @@ pub fn word_at(buffer: &Buffer, pos: usize) -> String {
         .take_while(|c| is_word(*c))
         .collect();
     format!("{}{rest}", buffer.rope().slice(start..pos))
+}
+
+/// `range`(선언 전체) 안에서 `name`이 처음 나오는 줄과 글자 자리(0부터). 라이브러리 클래스의 정의는 이름이 아니라
+/// 선언 전체를 주고, 그 앞에 문서 주석이나 애너테이션이 있다. 주석 속의 이름은 세지 않는다.
+pub fn find_name(content: &str, range: lsp_types::Range, name: &str) -> Option<(usize, usize)> {
+    let first = range.start.line as usize;
+    let count = (range.end.line as usize).saturating_sub(first) + 1;
+    content
+        .lines()
+        .enumerate()
+        .skip(first)
+        .take(count)
+        .filter(|(_, line)| !line.trim_start().starts_with(['*', '/']))
+        .find_map(|(i, line)| {
+            let at = line.match_indices(name).map(|(at, _)| at).find(|&at| {
+                !line[..at].ends_with(is_word) && !line[at + name.len()..].starts_with(is_word)
+            })?;
+            Some((i, line[..at].chars().count()))
+        })
+        .filter(|_| !name.is_empty())
 }
 
 pub fn is_identifier_char(c: char) -> bool {
@@ -339,6 +375,18 @@ mod tests {
     use ferrite_core::buffer::Selection;
 
     use super::*;
+
+    #[test]
+    fn 선언_전체에서_이름의_자리를_찾는다() {
+        let text = "package a;\n\n/** call 주석 */\npublic class Greeter {\n    /**\n     * call을 부른다\n     */\n    @Deprecated\n    public 한글 recall; String call(String call) {\n    }\n}\n";
+        let at = |line, character| lsp_types::Position { line, character };
+        let range = lsp_types::Range::new(at(4, 4), at(9, 5));
+        assert_eq!(find_name(text, range, "call"), Some((8, 29)));
+        assert_eq!(find_name(text, range, "Greeter"), None, "범위 밖");
+        assert_eq!(find_name(text, range, ""), None);
+        let past = lsp_types::Range::new(at(90, 0), at(91, 0));
+        assert_eq!(find_name(text, past, "call"), None, "옛 줄");
+    }
 
     fn completion(label: &str) -> Completion {
         Completion {

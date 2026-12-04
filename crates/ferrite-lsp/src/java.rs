@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::client::{ServerCommand, find_program, hide_console};
 use crate::uri::path_to_uri;
@@ -146,11 +146,15 @@ pub fn jdtls_command(
     args.push(launcher.to_string_lossy().into_owned());
     args.push("-data".into());
     args.push(data.to_string_lossy().into_owned());
-    let init_options = if bundles.is_empty() {
-        Value::Null
-    } else {
-        json!({ "bundles": bundles })
-    };
+    // 라이브러리·JDK 클래스의 정의를 `jdt:` 주소로 받는다(없으면 빈 답을 준다). 그러면 참조와 기호 찾기가 JDK까지
+    // 뒤져 수만 건이 오므로, 그 둘은 작업 공간의 프로젝트들만 보게 한다.
+    let mut init_options = json!({
+        "extendedClientCapabilities": { "classFileContentsSupport": true },
+        "settings": { "java": { "search": { "scope": "projectOnly" } } },
+    });
+    if !bundles.is_empty() {
+        init_options["bundles"] = json!(bundles);
+    }
     ServerCommand {
         program: java,
         args,
@@ -260,10 +264,18 @@ mod tests {
                 .any(|a| a.contains("maxGeneralEntitySizeLimit")),
             "JDK 24 이상"
         );
-        assert!(
-            without.init_options.is_null(),
-            "번들이 없으면 초기화 옵션도 없다"
-        );
+        assert!(without.init_options["bundles"].is_null());
+        for command in [&without, &with] {
+            let options = &command.init_options;
+            assert_eq!(
+                options["extendedClientCapabilities"]["classFileContentsSupport"],
+                true
+            );
+            assert_eq!(
+                options["settings"]["java"]["search"]["scope"],
+                "projectOnly"
+            );
+        }
         let bundles = with.init_options["bundles"].as_array().unwrap();
         assert!(bundles[0].as_str().unwrap().ends_with("b.jar"));
         fs::remove_dir_all(&dir).unwrap();

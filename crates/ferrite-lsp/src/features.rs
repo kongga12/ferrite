@@ -159,6 +159,22 @@ pub fn parse_completion(result: &Value, rope: &Rope, encoding: PositionEncoding)
     CompletionList { items, incomplete }
 }
 
+/// jdt.ls가 라이브러리 클래스에 거는 링크(`[greeter.jar](jdt://contents/…)`)를 글만 남긴다. 주소가 수백 자다.
+fn drop_class_links(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(middle) = rest.find("](jdt:") {
+        let (Some(open), Some(close)) = (rest[..middle].rfind('['), rest[middle..].find(')'))
+        else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..middle]);
+        rest = &rest[middle + close + 1..];
+    }
+    out + rest
+}
+
 /// 호버 내용을 평문으로. 마크다운 코드 울타리(```)는 뺀다. 내용이 없으면 None.
 pub fn parse_hover(result: &Value) -> Option<String> {
     let hover: Hover = serde_json::from_value::<Option<Hover>>(result.clone()).ok()??;
@@ -171,7 +187,7 @@ pub fn parse_hover(result: &Value) -> Option<String> {
         HoverContents::Array(list) => list.iter().map(marked).collect::<Vec<_>>().join("\n\n"),
         HoverContents::Markup(markup) => markup.value.clone(),
     };
-    let text = raw
+    let text = drop_class_links(&raw)
         .lines()
         .filter(|line| !line.trim_start().starts_with("```"))
         .collect::<Vec<_>>()
@@ -189,25 +205,35 @@ pub struct Target {
 
 /// 정의(`Location`, `Location[]`, `LocationLink[]`)와 참조(`Location[]`) 응답을 위치 목록으로.
 pub fn parse_locations(result: &Value) -> Vec<Target> {
-    let from_location = |l: Location| {
-        uri_to_path(&l.uri).map(|path| Target {
-            path,
-            range: l.range,
+    locations(result)
+        .into_iter()
+        .filter_map(|l| {
+            Some(Target {
+                path: uri_to_path(&l.uri)?,
+                range: l.range,
+            })
         })
-    };
+        .collect()
+}
+
+/// 정의 응답에 든 첫 라이브러리·JDK 클래스(jdt.ls의 `jdt:` 주소)와 그 안의 범위. 범위는 선언 전체다.
+pub fn parse_library_location(result: &Value) -> Option<(String, LspRange)> {
+    locations(result)
+        .into_iter()
+        .find(|l| l.uri.as_str().starts_with("jdt:"))
+        .map(|l| (l.uri.as_str().to_owned(), l.range))
+}
+
+fn locations(result: &Value) -> Vec<Location> {
     match serde_json::from_value::<Option<GotoDefinitionResponse>>(result.clone()) {
-        Ok(Some(GotoDefinitionResponse::Scalar(l))) => from_location(l).into_iter().collect(),
-        Ok(Some(GotoDefinitionResponse::Array(list))) => {
-            list.into_iter().filter_map(from_location).collect()
-        }
+        Ok(Some(GotoDefinitionResponse::Scalar(l))) => vec![l],
+        Ok(Some(GotoDefinitionResponse::Array(list))) => list,
         Ok(Some(GotoDefinitionResponse::Link(links))) => links
             .into_iter()
-            .filter_map(|link| {
-                uri_to_path(&link.target_uri).map(|path| Target {
-                    path,
-                    // 이름 위치(선택 범위)로 이동한다. 전체 범위는 함수 본문까지 포함한다.
-                    range: link.target_selection_range,
-                })
+            .map(|link| Location {
+                uri: link.target_uri,
+                // 이름 위치(선택 범위)로 이동한다. 전체 범위는 함수 본문까지 포함한다.
+                range: link.target_selection_range,
             })
             .collect(),
         _ => Vec::new(),
@@ -414,6 +440,30 @@ mod tests {
             "fn len(&self) -> usize\n\n길이를 돌려준다."
         );
         assert_eq!(parse_hover(&Value::Null), None);
+        let result = json!({ "contents": [
+            { "language": "java", "value": "String[] a(int b)" },
+            "[유니코드](Character.html) [Helper](jdt://contents/a.jar/b/Helper.java?=c%28Helper.class#1). *[a.jar](jdt://contents/a.jar)*",
+        ] });
+        assert_eq!(
+            parse_hover(&result).unwrap(),
+            "String[] a(int b)
+
+[유니코드](Character.html) Helper. *a.jar*"
+        );
+    }
+
+    #[test]
+    fn 정의_응답에서_라이브러리_클래스의_주소를_읽는다() {
+        let range =
+            json!({"start": {"line": 7, "character": 3}, "end": {"line": 9, "character": 4}});
+        let uri = "jdt://contents/greeter.jar/ferrite.demo/Greeter.java?=demo/lib%5C/greeter.jar%3Cferrite.demo%28Greeter.class";
+        let result = json!([{ "uri": uri, "range": range }]);
+        assert!(parse_locations(&result).is_empty(), "파일이 아니다");
+        let (found, range) = parse_library_location(&result).unwrap();
+        assert_eq!((found.as_str(), range.start.line), (uri, 7));
+        let file = json!([{ "uri": "file:///C:/a/B.java", "range": range }]);
+        assert_eq!(parse_library_location(&file), None);
+        assert_eq!(parse_library_location(&Value::Null), None);
     }
 
     #[test]

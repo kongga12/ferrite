@@ -31,7 +31,7 @@ pub fn path_to_uri(path: &Path) -> Result<Uri, String> {
         .map_err(|e| format!("URI로 바꿀 수 없는 경로입니다: {}: {e:?}", path.display()))
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

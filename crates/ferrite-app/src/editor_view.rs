@@ -192,7 +192,7 @@ pub fn show(
                 response.has_focus(),
             );
             let mut response = response;
-            let ctrl_click = (response.clicked() && ui.input(|i| i.modifiers.command))
+            let ctrl_click = (response.clicked() && click_modifiers(ui).command)
                 .then(|| response.interact_pointer_pos())
                 .flatten()
                 .map(|p| hit_test(ui, buffer, &geom, p));
@@ -396,13 +396,25 @@ fn handle_pointer(
         buffer.select_word_at(pos);
         return;
     }
-    let (pressed, shift) = ui.input(|i| (i.pointer.any_pressed(), i.modifiers.shift));
+    let pressed = ui.input(|i| i.pointer.any_pressed());
+    let shift = click_modifiers(ui).shift;
     // 터치패드를 톡 치거나 화면이 느리면 누름과 뗌이 한 프레임에 들어와, 눌려 있는 때를 보지 못한다.
     if response.is_pointer_button_down_on() || (response.clicked() && pressed) {
         buffer.move_to(pos, !pressed || shift);
         // 드래그로 화면 밖까지 선택하면 따라 스크롤한다.
         state.scroll_to_cursor = !pressed;
     }
+}
+
+/// 누르거나 뗄 때 눌려 있던 Ctrl·Shift. 클릭과 Ctrl을 뗀 것이 한 프레임에 들어오면 `modifiers`는 이미 뗀 상태다.
+fn click_modifiers(ui: &egui::Ui) -> egui::Modifiers {
+    ui.input(|i| {
+        let clicked = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        });
+        clicked.unwrap_or(i.modifiers)
+    })
 }
 
 fn hit_test(ui: &egui::Ui, buffer: &Buffer, geom: &Geometry, pointer: Pos2) -> usize {

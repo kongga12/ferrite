@@ -915,12 +915,21 @@ impl LspHub {
         command: &str,
         arguments: Vec<Value>,
     ) -> Option<i64> {
+        let params = json!({ "command": command, "arguments": arguments });
+        self.request_to(server, lang, "workspace/executeCommand", |_| Some(params))
+    }
+
+    /// 이름으로 고른 서버에 요청을 그대로 보낸다(문서를 맞추지 않는다). 나머지는 `execute_command`와 같다.
+    pub fn request_to(
+        &mut self,
+        server: &str,
+        lang: Lang,
+        method: &str,
+        params: impl FnOnce(PositionEncoding) -> Option<Value>,
+    ) -> Option<i64> {
         let (&name, server) = self.servers.iter_mut().find(|(n, _)| **n == server)?;
         let lsp = server.lsp.as_mut().filter(|l| l.is_ready())?;
-        let id = lsp.request(
-            "workspace/executeCommand",
-            json!({ "command": command, "arguments": arguments }),
-        );
+        let id = lsp.request(method, params(lsp.encoding())?);
         self.requests.insert((name, id), lang);
         Some(id)
     }

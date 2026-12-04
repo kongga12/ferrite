@@ -19,7 +19,7 @@ use crate::find_bar::{FindAction, FindBar};
 use crate::keymap::{Command, Keymap};
 use crate::lsp_hub::{DocSync, HubUpdate, LspHub, ServerState};
 use crate::lsp_ui::{
-    ActionMenu, CompletionPopup, Pending, ReferenceList, shorten, word_at, word_start,
+    ActionMenu, CompletionPopup, Pending, ReferenceList, find_name, shorten, word_at, word_start,
 };
 use crate::servers::{ServerAction, ServerManager, install_hint};
 use crate::watcher::FsWatcher;
@@ -29,8 +29,8 @@ use ferrite_lsp::edits::{
     parse_text_edits, parse_workspace_edit, rename_params,
 };
 use ferrite_lsp::features::{
-    char_range, completion_params, parse_completion, parse_hover, parse_locations, position_params,
-    references_params,
+    char_range, completion_params, parse_completion, parse_hover, parse_library_location,
+    parse_locations, position_params, references_params,
 };
 use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::Severity;
@@ -570,6 +570,33 @@ enum CloseChoice {
     Cancel,
 }
 
+/// 라이브러리·JDK 클래스로 간 정의 이동. 소스 내용을 기다리거나, 디컴파일한 글을 보이며 jdt.ls가 소스를 받기를 기다린다.
+struct LibraryJump {
+    /// 다시 물을 `textDocument/definition`의 매개변수. 소스가 오면 줄이 바뀌어 자리를 다시 물어야 한다.
+    params: Value,
+    /// 정의를 물은 이름.
+    name: String,
+    uri: String,
+    range: lsp_types::Range,
+    step: LibraryStep,
+    /// 이미 보인 디컴파일한 글.
+    shown: Option<String>,
+    /// 마지막에 물을 때 본 jdt.ls의 끝난 일 수와, 다시 물은 횟수.
+    asked: (usize, u8),
+}
+
+enum LibraryStep {
+    /// 자리를 다시 물었다(요청 번호).
+    Definition(i64),
+    /// 소스 내용을 물었다(요청 번호).
+    Source(i64),
+    /// 디컴파일한 글을 보이고 있다.
+    Shown,
+}
+
+/// 디컴파일한 클래스를 다시 묻는 횟수. 묻는 것이 또 일을 만들어도 되풀이하지 않게 한다.
+const CLASS_ASKS: u8 = 10;
+
 pub struct FerriteApp {
     tree: Option<FileTree>,
     docs: Vec<Document>,
@@ -629,6 +656,7 @@ pub struct FerriteApp {
     class_source: Option<(i64, String)>,
     /// 디컴파일한 클래스를 다시 물을 때 본 jdt.ls의 끝난 일 수와, 그 자리를 보인 뒤 다시 물은 횟수.
     class_asked: (usize, u8),
+    library: Option<LibraryJump>,
     /// git 상태·소스 제어 창(Ctrl+Shift+G).
     git: crate::git_ui::GitPanel,
     /// 다음 프레임에 에디터로 키보드 포커스를 돌려준다(찾기 막대를 닫은 뒤 등).
@@ -735,6 +763,7 @@ impl FerriteApp {
             java_debug: None,
             class_source: None,
             class_asked: (0, 0),
+            library: None,
             git: Default::default(),
             focus_editor: false,
             settings,
@@ -1877,6 +1906,7 @@ impl FerriteApp {
                 "textDocument/definition",
                 Pending::Definition {
                     name: word_at(&doc.buffer, pos),
+                    params: Value::Null,
                 },
             ),
             LspRequest::References => (
@@ -1924,11 +1954,40 @@ impl FerriteApp {
             LspRequest::Resolve(action) => Some(action.clone()),
             LspRequest::Execute(command) => Some(command.clone()),
         };
-        match self
-            .hub
-            .request(&doc.path, lang, &doc.buffer, &mut doc.lsp, method, params)
-        {
+        // 담아 둔 라이브러리 클래스는 언어 서버에 열지 않는다. 그 클래스의 주소로 jdt.ls에 바로 묻는다.
+        let class = self.debugger.class_of(&doc.path).filter(|_| {
+            matches!(
+                kind,
+                LspRequest::Definition | LspRequest::Hover | LspRequest::References
+            )
+        });
+        let mut sent = Value::Null;
+        let id = match class {
+            Some(uri) => self.hub.request_to(JDTLS, lang, method, |encoding| {
+                let mut params = params(encoding)?;
+                params["textDocument"]["uri"] = uri.into();
+                sent = params.clone();
+                Some(params)
+            }),
+            None => self.hub.request(
+                &doc.path,
+                lang,
+                &doc.buffer,
+                &mut doc.lsp,
+                method,
+                |encoding| {
+                    let params = params(encoding)?;
+                    sent = params.clone();
+                    Some(params)
+                },
+            ),
+        };
+        match id {
             Some(id) => {
+                let mut pending = pending;
+                if let Pending::Definition { params, .. } = &mut pending {
+                    *params = sent;
+                }
                 let retry = Retry {
                     kind,
                     pos,
@@ -1975,6 +2034,14 @@ impl FerriteApp {
             }
             return;
         }
+        if server == JDTLS
+            && let Some(jump) = self.library.take_if(|jump| {
+                matches!(jump.step, LibraryStep::Definition(asked) | LibraryStep::Source(asked) if asked == id)
+            })
+        {
+            self.continue_library_jump(jump, result.ok(), encoding);
+            return;
+        }
         let Some((pending, retry)) = self.pending.remove(&(lang, id)) else {
             return;
         };
@@ -2019,7 +2086,8 @@ impl FerriteApp {
                     hover.text = parse_hover(&result);
                 }
             }
-            Pending::Definition { name } => {
+            Pending::Definition { name, params } => {
+                self.library = None;
                 // 선언 위에서 부르면 jdt.ls가 선언 자신을 돌려준다. 다른 서버(egov)가 찾은 곳이
                 // 있으면 그쪽이 가고 싶은 곳이므로 커서가 있던 자리는 뺀다.
                 let mut targets = parse_locations(&result);
@@ -2034,7 +2102,18 @@ impl FerriteApp {
                     targets.retain(|t| !here(t));
                 }
                 match targets.len() {
-                    0 => self.status = "정의를 찾지 못했습니다".into(),
+                    0 => match parse_library_location(&result) {
+                        Some((uri, range)) => self.ask_library_source(LibraryJump {
+                            params,
+                            name,
+                            uri,
+                            range,
+                            step: LibraryStep::Shown,
+                            shown: None,
+                            asked: (self.hub.finished_tasks(JDTLS), 0),
+                        }),
+                        None => self.status = "정의를 찾지 못했습니다".into(),
+                    },
                     1 => {
                         let target = &targets[0];
                         self.navigate_to(&target.path, target.range, encoding);
@@ -2226,6 +2305,106 @@ impl FerriteApp {
     }
 
     /// 다른 파일일 수도 있는 위치로 이동한다(열려 있지 않으면 연다).
+    /// 라이브러리 클래스의 내용을 jdt.ls에 묻는다.
+    fn ask_library_source(&mut self, mut jump: LibraryJump) {
+        let arguments = vec![Value::from(jump.uri.as_str())];
+        let id = self
+            .hub
+            .execute_command(JDTLS, Lang::Java, "java.decompile", arguments);
+        if let Some(id) = id {
+            jump.step = LibraryStep::Source(id);
+            self.library = Some(jump);
+        }
+    }
+
+    /// 라이브러리 클래스의 자리를 다시 묻는다.
+    fn ask_library_definition(&mut self, mut jump: LibraryJump) {
+        jump.asked = (self.hub.finished_tasks(JDTLS), jump.asked.1 + 1);
+        let params = jump.params.clone();
+        let id = self
+            .hub
+            .request_to(JDTLS, Lang::Java, "textDocument/definition", |_| {
+                Some(params)
+            });
+        if let Some(id) = id {
+            jump.step = LibraryStep::Definition(id);
+            self.library = Some(jump);
+        }
+    }
+
+    fn continue_library_jump(
+        &mut self,
+        mut jump: LibraryJump,
+        result: Option<Value>,
+        encoding: PositionEncoding,
+    ) {
+        if matches!(jump.step, LibraryStep::Definition(_)) {
+            if let Some((uri, range)) = result.as_ref().and_then(parse_library_location) {
+                (jump.uri, jump.range) = (uri, range);
+                self.ask_library_source(jump);
+            }
+            return;
+        }
+        let content = result.as_ref().and_then(Value::as_str).unwrap_or_default();
+        if content.is_empty() {
+            self.status = "라이브러리의 소스를 받지 못했습니다".into();
+            return;
+        }
+        let found = find_name(content, jump.range, &jump.name);
+        // 자리를 답한 뒤 소스가 왔으면 줄이 맞지 않는다. 한 번 다시 묻는다.
+        if found.is_none() && jump.asked.1 == 0 {
+            self.ask_library_definition(jump);
+            return;
+        }
+        let notices = self.debugger.class_source(&jump.uri, content);
+        let Some((local, decompiled)) = self
+            .debugger
+            .class_file(&jump.uri)
+            .map(|(path, decompiled)| (path.to_path_buf(), decompiled))
+        else {
+            // 담지 못한 까닭을 알린다.
+            for notice in notices {
+                self.on_debug_notice(notice);
+            }
+            return;
+        };
+        if jump.shown.as_deref() != Some(content)
+            && let Some(i) = self.open_stored(&local)
+        {
+            let doc = &mut self.docs[i];
+            let at = match found {
+                Some((line, column)) => {
+                    let line = line.min(doc.buffer.line_count().saturating_sub(1));
+                    doc.buffer.line_start(line) + column
+                }
+                None => char_range(doc.buffer.rope(), jump.range, encoding).start,
+            };
+            doc.buffer.set_selection(Selection::caret(at));
+            doc.view.reveal_cursor();
+            self.focus_editor = true;
+            self.status = match decompiled {
+                true => "소스가 없어 디컴파일했습니다. jdt.ls가 소스를 받으면 바꿉니다".into(),
+                false => format!("라이브러리 소스: {}", jump.name),
+            };
+        }
+        if decompiled {
+            jump.shown = Some(content.to_owned());
+            jump.step = LibraryStep::Shown;
+            self.library = Some(jump);
+        }
+    }
+
+    /// 담아 둔 소스를 열고 그 문서의 번호를 돌려준다. 내용을 새로 받아 고쳐 썼을 수 있어 다시 읽는다.
+    fn open_stored(&mut self, path: &Path) -> Option<usize> {
+        self.open_file(path.to_path_buf());
+        let default_indent = self.settings.default_indent();
+        let i = self.active.filter(|&i| self.docs[i].path == path)?;
+        if let Some(message) = self.docs[i].on_disk_changed(default_indent) {
+            self.status = message;
+        }
+        Some(i)
+    }
+
     fn navigate_to(&mut self, path: &Path, range: lsp_types::Range, encoding: PositionEncoding) {
         self.open_file(path.to_path_buf());
         let target = real_path(path);
@@ -2445,12 +2624,22 @@ impl FerriteApp {
     }
 
     /// 소스가 없어 디컴파일한 클래스를 보이는 동안 jdt.ls가 일을 하나 끝내면 다시 묻는다: 소스 jar를 뒤에서 받아
-    /// 붙인다. 묻는 것이 또 일을 만들어도 되풀이하지 않게 몇 번만 묻는다.
+    /// 붙인다.
     fn refresh_decompiled(&mut self) {
-        const ASKS: u8 = 10;
         let finished = self.hub.finished_tasks(JDTLS);
+        // 정의 이동으로 연 것은 그 문서를 보는 동안만.
+        let active = self.active.map(|i| &self.docs[i].path);
+        if let Some(jump) = self.library.take_if(|jump| {
+            let file = self.debugger.class_file(&jump.uri);
+            matches!(jump.step, LibraryStep::Shown)
+                && jump.asked.0 != finished
+                && jump.asked.1 < CLASS_ASKS
+                && file.is_some_and(|(path, _)| active.is_some_and(|active| active == path))
+        }) {
+            self.ask_library_definition(jump);
+        }
         let (seen, asks) = self.class_asked;
-        if finished == seen || asks >= ASKS || self.class_source.is_some() {
+        if finished == seen || asks >= CLASS_ASKS || self.class_source.is_some() {
             return;
         }
         if let Some(uri) = self.debugger.decompiled().map(str::to_owned) {
@@ -2470,17 +2659,16 @@ impl FerriteApp {
     fn on_debug_notice(&mut self, notice: crate::debug_ui::DebugNotice) {
         match notice {
             crate::debug_ui::DebugNotice::Reveal(path, line) => {
-                self.open_file(path.clone());
                 // 새 자리를 보였으니 다시 물을 수 있다.
                 self.class_asked.1 = 0;
-                let stored = self.debugger.is_stored(&path);
-                let default_indent = self.settings.default_indent();
-                if let Some(i) = self.active.filter(|&i| self.docs[i].path == path) {
+                let i = if self.debugger.is_stored(&path) {
+                    self.open_stored(&path)
+                } else {
+                    self.open_file(path.clone());
+                    self.active.filter(|&i| self.docs[i].path == path)
+                };
+                if let Some(i) = i {
                     let doc = &mut self.docs[i];
-                    // 담아 둔 소스는 내용을 새로 받아 고쳐 썼을 수 있다.
-                    if stored && let Some(message) = doc.on_disk_changed(default_indent) {
-                        self.status = message;
-                    }
                     let line = line.min(doc.buffer.line_count().saturating_sub(1));
                     doc.buffer.move_to(doc.buffer.line_start(line), false);
                     doc.view.reveal_cursor();
@@ -6385,7 +6573,7 @@ third
         let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
         let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
         // 터치패드를 톡 친 것처럼 누름과 뗌을 같은 프레임에 넣는다.
-        let mut tap = |x: f32| {
+        let mut tap = |x: f32, modifiers: Modifiers| {
             let pos = egui::pos2(rect.min.x + x, rect.min.y + row * 2.5);
             harness.hover_at(pos);
             harness.run_ok();
@@ -6394,7 +6582,7 @@ third
                     pos,
                     button: egui::PointerButton::Primary,
                     pressed,
-                    modifiers: Modifiers::NONE,
+                    modifiers,
                 });
             }
             harness.run_ok();
@@ -6402,12 +6590,18 @@ third
             (app.docs[0].buffer.selection(), app.breakpoints.len())
         };
         // 거터는 중단점만 켜고 커서를 옮기지 않는다.
-        assert_eq!(tap(4.0), (Selection::caret(0), 1));
+        assert_eq!(tap(4.0, Modifiers::NONE), (Selection::caret(0), 1));
         let end = "first
 second
 third"
             .len();
-        assert_eq!(tap(600.0), (Selection::caret(end), 1));
+        // 누를 때의 Shift·Ctrl을 본다. 같은 프레임에 이미 뗐을 수 있다.
+        let selected = Selection {
+            anchor: 0,
+            head: end,
+        };
+        assert_eq!(tap(600.0, Modifiers::SHIFT), (selected, 1));
+        assert_eq!(tap(600.0, Modifiers::NONE), (Selection::caret(end), 1));
         drop(harness);
         remove_project(&dir);
     }
@@ -6758,15 +6952,27 @@ third"
                 project.join(".classpath"),
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
                  <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
-                 <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+                 <classpathentry kind=\"lib\" path=\"lib\"/><classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+            ),
+            (
+                dir.join("Greeter.java"),
+                "/* 디컴파일하면\n * 없어지는\n * 줄들 */\npackage lib;\n\npublic class Greeter {\n    public static String hello(String name) {\n        return name;\n    }\n}\n",
             ),
             (
                 file.clone(),
-                "package demo;\n\npublic class Main {\n    static Integer add(int a, int b) {\n        int total = a + b;\n        Integer boxed = Integer.valueOf(total); // 멈춤\n        return boxed;\n    }\n\n    public static void main(String[] args) {\n        System.out.println();\n        System.out.println(\"합계 \" + add(41, 1));\n        System.err.println(\"오류 출력\");\n    }\n}\n",
+                "package demo;\n\npublic class Main {\n    static String greet() {\n        return lib.Greeter.hello(\"a\");\n    }\n\n    static Integer add(int a, int b) {\n        int total = a + b;\n        Integer boxed = Integer.valueOf(total); // 멈춤\n        return boxed;\n    }\n\n    public static void main(String[] args) {\n        System.out.println();\n        System.out.println(\"합계 \" + add(41, 1));\n        System.err.println(\"오류 출력\");\n    }\n}\n",
             ),
         ] {
             fs::write(path, text).unwrap();
         }
+        // 소스 없는 라이브러리(클래스 폴더).
+        let javac = java.with_file_name(format!("javac{}", std::env::consts::EXE_SUFFIX));
+        let compiled = std::process::Command::new(javac)
+            .args(["-encoding", "UTF-8", "-d"])
+            .arg(project.join("lib"))
+            .arg(dir.join("Greeter.java"))
+            .status();
+        assert!(compiled.unwrap().success());
         let mut harness = harness_builder()
             .with_size(egui::vec2(1400.0, 1000.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(project.clone())));
@@ -6780,6 +6986,62 @@ third"
             harness.state().status
         );
         let path = harness.state().docs[0].path.clone();
+
+        // 편집 중의 정의 이동: JDK 클래스의 이름에 커서를 두고, 그 안에서 또 가고, 소스 없는 라이브러리로 간다.
+        let mut jump = |from: Option<&str>, name: &str, file: &str, line: &str| {
+            let app = harness.state_mut();
+            if let Some(from) = from {
+                app.active = app.docs.iter().position(|d| d.path.ends_with(from));
+            }
+            let doc = app.active.unwrap();
+            let buffer = &mut app.docs[doc].buffer;
+            let text = buffer.rope().to_string();
+            let at = text[..text.find(name).unwrap()].chars().count();
+            buffer.move_to(at + 1 + name.rfind('.').map_or(0, |dot| dot + 1), false);
+            app.status.clear();
+            app.request_at_cursor(LspRequest::Definition);
+            let arrived = run_until_slow(&mut harness, |app| {
+                let doc = &app.docs[app.active.unwrap()];
+                let buffer = &doc.buffer;
+                doc.path.ends_with(file)
+                    && buffer
+                        .rope()
+                        .line(buffer.rope().char_to_line(buffer.selection().head))
+                        .to_string()
+                        .contains(line)
+            });
+            let app = harness.state();
+            let doc = &app.docs[app.active.unwrap()];
+            assert!(arrived, "{name}: {:?} {}", doc.path, app.status);
+            assert!(app.debugger.is_stored(&doc.path), "읽기 전용");
+            let name = name.rsplit('.').next().unwrap();
+            assert_eq!(word_at(&doc.buffer, doc.buffer.selection().head), name);
+        };
+        jump(
+            None,
+            "Integer.valueOf",
+            "Integer.java",
+            "Integer valueOf(int i)",
+        );
+        jump(
+            Some("Integer.java"),
+            "IntegerCache.low",
+            "Integer.java",
+            "static final int low",
+        );
+        jump(
+            Some("Main.java"),
+            "Greeter.hello",
+            "Greeter.java",
+            "String hello(String",
+        );
+        assert!(
+            harness.state().status.contains("디컴파일"),
+            "{}",
+            harness.state().status
+        );
+        harness.state_mut().active = Some(0);
+
         harness.state_mut().docs[0].buffer.move_to(0, false);
         let line = {
             let buffer = &mut harness.state_mut().docs[0].buffer;
@@ -6824,6 +7086,8 @@ third"
         assert!(app.debugger.is_stored(&doc.path), "읽기 전용");
         assert!(doc.lsp.problems.is_empty(), "{:?}", doc.lsp.problems.len());
         assert!(app.status.starts_with("멈춤"), "{}", app.status);
+        let opened = |name: &str| app.docs.iter().filter(|d| d.path.ends_with(name)).count();
+        assert_eq!(opened("Integer.java"), 1, "정의로 연 것과 같은 파일");
 
         // 나오기(Shift+F11) → 계속(F5).
         harness.key_press_modifiers(Modifiers::SHIFT, Key::F11);

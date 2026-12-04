@@ -171,12 +171,42 @@ fn shown(name: &str) -> String {
     name.replace('\u{a789}', ":")
 }
 
-/// 클래스 주소로 담을 파일 이름: `…/java.lang/Integer.class?=…` → `Integer.java`.
+/// 클래스 주소로 만든 소스.
+fn class_at(uri: &str) -> Source {
+    Source {
+        path: Some(PathBuf::from(uri)),
+        ..Source::default()
+    }
+}
+
+/// 안쪽 클래스의 주소를 바깥 클래스의 것으로(`Integer$IntegerCache.class` → `Integer.class`). 소스 파일은 하나다.
+fn outer_class(uri: &str) -> String {
+    let outer = |part: &str| {
+        let start = [("/", 1), ("(", 1), ("%28", 3)]
+            .iter()
+            .filter_map(|(mark, length)| Some(part.rfind(mark)? + length))
+            .max()
+            .unwrap_or(0);
+        let name = &part[start..];
+        // 이름이 `$`로 시작하는 클래스는 안쪽 클래스가 아니다.
+        match name.find('$').or(name.find("%24")).filter(|&at| at > 0) {
+            Some(at) => {
+                let extension = name.rfind('.').map_or("", |dot| &name[dot..]);
+                format!("{}{extension}", &part[..start + at])
+            }
+            None => part.to_owned(),
+        }
+    };
+    uri.split('?').map(outer).collect::<Vec<_>>().join("?")
+}
+
+/// 클래스 주소로 담을 파일 이름: `…/java.lang/Integer.class?=…`(정의 이동은 `Integer.java?=…`) → `Integer.java`.
 fn class_file_name(uri: &str) -> String {
     let path = uri.split('?').next().unwrap_or_default();
     let last = path.rsplit('/').next().unwrap_or_default();
     let name: String = last
         .strip_suffix(".class")
+        .or(last.strip_suffix(".java"))
         .unwrap_or(last)
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, '$' | '_' | '-'))
@@ -413,6 +443,8 @@ pub struct Debugger {
     expression: String,
     /// 담아 둔 소스: 어댑터의 소스 경로(글) → 로컬 파일.
     stored: HashMap<String, PathBuf>,
+    /// 담아 둔 것 중 라이브러리·JDK 클래스(로컬 파일 → `jdt:` 주소).
+    classes: HashMap<PathBuf, String>,
     /// 담아 둔 클래스 중 소스가 없어 디컴파일한 것(로컬 파일 → 글). 멈춘 줄이 이 글과 맞지 않는다.
     decompiled: HashMap<PathBuf, String>,
     /// 불러온 스크립트 중 로컬 파일이 없는 것(디버그 창 목록).
@@ -446,9 +478,15 @@ fn source_text(source: &Source) -> String {
 }
 
 /// 담아 둔 소스를 찾는 열쇠(같은 화면을 다시 불러도 같다. 번호는 바뀐다). 인라인 스크립트는 화면 주소로
-/// 묶는다(블록마다 이름 끝에 `꞉줄:칸`이 붙는다).
+/// 묶는다(블록마다 이름 끝에 `꞉줄:칸`이 붙는다). 클래스는 `?` 뒤의 식별자로 묶는다: java-debug와 jdt.ls가 같은
+/// 클래스를 다르게 적는다(`Integer.class?…(Integer.class`와 `Integer.java?…%28Integer.class`).
 fn source_key(source: &Source) -> String {
     let text = source_text(source);
+    if class_uri(source).is_some() {
+        let handle = text.split_once('?').map_or(text.as_str(), |(_, h)| h);
+        let handle = ferrite_lsp::uri::percent_decode(handle);
+        return handle.map_or(text, |handle| format!("jdt:{handle}"));
+    }
     match page_lines::inline_script(&text) {
         Some((page, ..)) if page.contains('/') => page.to_owned(),
         _ => text,
@@ -595,14 +633,8 @@ impl Debugger {
             }
         })?;
         // 앞 세션에서 담아 둔 클래스의 중단점도 그 클래스에 건다.
-        for (uri, local) in &self.stored {
-            let source = Source {
-                path: Some(PathBuf::from(uri)),
-                ..Source::default()
-            };
-            if class_uri(&source).is_some() {
-                session.map_source(local, &source);
-            }
+        for (local, uri) in &self.classes {
+            session.map_source(local, &class_at(uri));
         }
         self.session = Some(session);
         self.launched = Some(Instant::now());
@@ -890,10 +922,22 @@ impl Debugger {
             .path
             .as_ref()?;
         self.decompiled.get(path)?;
-        self.stored
-            .iter()
-            .find(|(_, local)| *local == path)
-            .map(|(uri, _)| uri.as_str())
+        self.class_of(path)
+    }
+
+    /// 담아 둔 라이브러리·JDK 클래스 파일의 주소.
+    pub fn class_of(&self, path: &Path) -> Option<&str> {
+        self.classes.get(path).map(String::as_str)
+    }
+
+    /// 이 주소의 클래스를 담아 둔 파일과, 디컴파일한 글인지. 안쪽 클래스는 바깥 클래스의 소스에 있다(디컴파일한
+    /// 글은 클래스마다 다르다).
+    pub fn class_file(&self, uri: &str) -> Option<(&Path, bool)> {
+        let stored = |uri: &str| self.stored.get(&source_key(&class_at(uri)));
+        let local = stored(uri).or_else(|| {
+            stored(&outer_class(uri)).filter(|local| !self.decompiled.contains_key(*local))
+        })?;
+        Some((local, self.decompiled.contains_key(local)))
     }
 
     fn push_console(&mut self, text: &str) {
@@ -963,18 +1007,21 @@ impl Debugger {
 
     /// 물은 클래스의 소스를 받았다. 담아 두고(읽기 전용, 중단점은 그 클래스에 건다), 그 클래스에 멈춰 있으면 보여 준다.
     pub fn class_source(&mut self, uri: &str, content: &str) -> Vec<DebugNotice> {
-        let source = Source {
-            name: None,
-            path: Some(PathBuf::from(uri)),
-            source_reference: 0,
-            origin: None,
-        };
+        let key = source_key(&class_at(uri));
         // 다시 물었는데 그대로면 보던 자리를 옮기지 않는다.
-        let before = self.stored.get(uri).and_then(|p| self.decompiled.get(p));
+        let before = self.stored.get(&key).and_then(|p| self.decompiled.get(p));
         if before.is_some_and(|before| before == content) {
             return Vec::new();
         }
-        let refreshed = self.decompiled() == Some(uri);
+        let refreshed = self
+            .decompiled()
+            .is_some_and(|shown| source_key(&class_at(shown)) == key);
+        // 디컴파일한 글을 담아 둔 것이면 그 파일을 고쳐 쓴다.
+        let source = if content.starts_with(DECOMPILED) || self.stored.contains_key(&key) {
+            class_at(uri)
+        } else {
+            class_at(&outer_class(uri))
+        };
         let local = match self.store(&source, content) {
             Ok(local) => local,
             Err(e) => {
@@ -986,26 +1033,36 @@ impl Debugger {
         if let Some(session) = &mut self.session {
             session.map_source(&local, &source);
         }
+        let uri = class_uri(&source).unwrap_or(uri);
+        self.classes.insert(local.clone(), uri.to_owned());
         if content.starts_with(DECOMPILED) {
             self.decompiled.insert(local.clone(), content.to_owned());
         } else {
             self.decompiled.remove(&local);
         }
-        let selected = refreshed
-            || self
-                .frames
-                .get(self.frame)
-                .and_then(|f| class_uri(f.source.as_ref()?))
-                .is_some_and(|selected| selected == uri);
-        for source in self.frames.iter_mut().filter_map(|f| f.source.as_mut()) {
-            if class_uri(source) == Some(uri) {
-                source.path = Some(local.clone());
-            }
-        }
+        let selected = self.use_class_files() || refreshed;
         if !selected {
             return Vec::new();
         }
         self.reveal_frame().into_iter().collect()
+    }
+
+    /// 프레임의 클래스 주소를 담아 둔 파일로 바꾼다(아직 없으면 주소로 둔다). 고른 프레임이 바뀌었는지 돌려준다.
+    fn use_class_files(&mut self) -> bool {
+        let mut selected = false;
+        for i in 0..self.frames.len() {
+            let local = self.frames[i]
+                .source
+                .as_ref()
+                .and_then(class_uri)
+                .and_then(|uri| self.class_file(uri))
+                .map(|(local, _)| local.to_path_buf());
+            if let (Some(local), Some(source)) = (local, &mut self.frames[i].source) {
+                source.path = Some(local);
+                selected |= i == self.frame;
+            }
+        }
+        selected
     }
 
     fn reveal_frame(&self) -> Option<DebugNotice> {
@@ -1305,13 +1362,12 @@ impl Debugger {
                             None => {}
                         }
                     } else if class_uri(source).is_some() {
-                        if let Some(local) = self.stored.get(&source_key(source)) {
-                            source.path = Some(local.clone());
-                        }
+                        // 아래에서 담아 둔 파일로 바꾼다.
                     } else if let Some(path) = source.path.as_mut() {
                         *path = crate::app::real_path(path);
                     }
                 }
+                self.use_class_files();
                 for source in fetch {
                     let key = source_key(&source);
                     // 스택에는 멈춘 세션 밖의 소스도 있다(워커에서 멈추면 그 워커에 메시지를 보낸 화면 스크립트가
@@ -2526,6 +2582,22 @@ mod tests {
         // 다시 멈추면 묻지 않고 담아 둔 것을 보인다.
         let notice = debugger.on_response(Request::StackTrace, Ok(stack));
         assert!(matches!(notice, Some(DebugNotice::Reveal(path, 1080)) if path == local));
+        // jdt.ls의 정의는 같은 클래스를 다른 주소로 준다. 같은 파일에 담는다.
+        let definition = "jdt://contents/java.base/java.lang/Integer.java?=demo/C:%5C/jdk%5C/lib%5C/jrt-fs.jar%60java.base=/%3Cjava.lang%28Integer.class";
+        assert_eq!(
+            debugger.class_file(definition),
+            Some((local.as_path(), false))
+        );
+        assert_eq!(debugger.class_of(&local), Some(URI));
+        // 안쪽 클래스도 같은 파일이다.
+        let cache = definition.replace("Integer.class", "Integer$IntegerCache.class");
+        assert_eq!(outer_class(&cache), definition);
+        assert_eq!(
+            outer_class("jdt://x/$Proxy.class?=(a/b$C/D.class"),
+            "jdt://x/$Proxy.class?=(a/b$C/D.class"
+        );
+        assert_eq!(debugger.class_file(&cache), Some((local.as_path(), false)));
+
         // 그사이 다른 프레임을 골랐으면 담아만 둔다.
         let other = "jdt://contents/lib.jar/a.b/Outer$Inner.class?=demo";
         assert!(debugger.class_source(other, "").is_empty());
