@@ -23,7 +23,10 @@ use ferrite_lsp::json;
 use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::{Problem, to_problems};
 use ferrite_lsp::spring;
-use lsp_types::{CodeActionProviderCapability, Diagnostic, HoverProviderCapability, OneOf};
+use lsp_types::{
+    CodeActionProviderCapability, Diagnostic, HoverProviderCapability,
+    ImplementationProviderCapability, OneOf,
+};
 use ropey::Rope;
 use serde_json::{Value, json};
 
@@ -90,6 +93,9 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
             .hover_provider
             .is_some_and(|h| !matches!(h, HoverProviderCapability::Simple(false))),
         "textDocument/definition" => on(c.definition_provider),
+        "textDocument/implementation" => c
+            .implementation_provider
+            .is_some_and(|p| !matches!(p, ImplementationProviderCapability::Simple(false))),
         DOCUMENT_SYMBOL => on(c.document_symbol_provider),
         WORKSPACE_SYMBOL => on(c.workspace_symbol_provider),
         "textDocument/references" => on(c.references_provider),

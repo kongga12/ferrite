@@ -30,7 +30,7 @@ use ferrite_lsp::edits::{
 };
 use ferrite_lsp::features::{
     char_range, completion_params, parse_completion, parse_hover, parse_library_location,
-    parse_locations, position_params, references_params,
+    parse_library_locations, parse_locations, position_params, references_params,
 };
 use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::Severity;
@@ -45,6 +45,8 @@ enum LspRequest {
     Completion(Option<char>),
     Hover,
     Definition,
+    /// 인터페이스·추상 메서드의 구현(`textDocument/implementation`).
+    Implementation,
     References,
     Format,
     Rename(String),
@@ -572,7 +574,8 @@ enum CloseChoice {
 
 /// 라이브러리·JDK 클래스로 간 정의 이동. 소스 내용을 기다리거나, 디컴파일한 글을 보이며 jdt.ls가 소스를 받기를 기다린다.
 struct LibraryJump {
-    /// 다시 물을 `textDocument/definition`의 매개변수. 소스가 오면 줄이 바뀌어 자리를 다시 물어야 한다.
+    /// 다시 물을 요청(정의·구현)과 그 매개변수. 소스가 오면 줄이 바뀌어 자리를 다시 물어야 한다.
+    method: &'static str,
     params: Value,
     /// 정의를 물은 이름.
     name: String,
@@ -1353,6 +1356,7 @@ impl FerriteApp {
             Command::Keys => self.keys_window = Some(String::new()),
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
             Command::Definition => self.request_at_cursor(LspRequest::Definition),
+            Command::Implementation => self.request_at_cursor(LspRequest::Implementation),
             Command::Back => self.navigate_history(true),
             Command::Forward => self.navigate_history(false),
             Command::References => self.request_at_cursor(LspRequest::References),
@@ -1937,6 +1941,15 @@ impl FerriteApp {
                 Pending::Definition {
                     name: word_at(&doc.buffer, pos),
                     params: Value::Null,
+                    method: "textDocument/definition",
+                },
+            ),
+            LspRequest::Implementation => (
+                "textDocument/implementation",
+                Pending::Definition {
+                    name: word_at(&doc.buffer, pos),
+                    params: Value::Null,
+                    method: "textDocument/implementation",
                 },
             ),
             LspRequest::References => (
@@ -1973,7 +1986,7 @@ impl FerriteApp {
                 completion_params(&path, &rope, pos, encoding, *trigger)
             }
             LspRequest::References => references_params(&path, &rope, pos, encoding),
-            LspRequest::Hover | LspRequest::Definition => {
+            LspRequest::Hover | LspRequest::Definition | LspRequest::Implementation => {
                 position_params(&path, &rope, pos, encoding)
             }
             LspRequest::Format => formatting_params(&path, tab_size, insert_spaces),
@@ -1988,7 +2001,10 @@ impl FerriteApp {
         let class = self.debugger.class_of(&doc.path).filter(|_| {
             matches!(
                 kind,
-                LspRequest::Definition | LspRequest::Hover | LspRequest::References
+                LspRequest::Definition
+                    | LspRequest::Implementation
+                    | LspRequest::Hover
+                    | LspRequest::References
             )
         });
         let mut sent = Value::Null;
@@ -2116,8 +2132,17 @@ impl FerriteApp {
                     hover.text = parse_hover(&result);
                 }
             }
-            Pending::Definition { name, params } => {
+            Pending::Definition {
+                name,
+                params,
+                method,
+            } => {
                 self.library = None;
+                // 조사를 붙인 이름: (목록 제목, ~을/를, ~이/가).
+                let (what, object, subject) = match method {
+                    "textDocument/implementation" => ("구현", "구현을", "구현이"),
+                    _ => ("정의", "정의를", "정의가"),
+                };
                 // 선언 위에서 부르면 jdt.ls가 선언 자신을 돌려준다. 다른 서버(egov)가 찾은 곳이
                 // 있으면 그쪽이 가고 싶은 곳이므로 커서가 있던 자리는 뺀다.
                 let mut targets = parse_locations(&result);
@@ -2132,17 +2157,26 @@ impl FerriteApp {
                     targets.retain(|t| !here(t));
                 }
                 match targets.len() {
-                    0 => match parse_library_location(&result) {
-                        Some((uri, range)) => self.ask_library_source(LibraryJump {
+                    // 라이브러리에 여럿이면(JDK의 `List`를 구현한 클래스 수십 개 등) 열지 않는다. 구현 찾기는
+                    // 프로젝트만 보는 설정(`java.search.scope`)을 따르지 않는다.
+                    0 => match &parse_library_locations(&result)[..] {
+                        [(uri, range)] => self.ask_library_source(LibraryJump {
+                            method,
                             params,
                             name,
-                            uri,
-                            range,
+                            uri: uri.clone(),
+                            range: *range,
                             step: LibraryStep::Shown,
                             shown: None,
                             asked: (self.hub.finished_tasks(JDTLS), 0),
                         }),
-                        None => self.status = "정의를 찾지 못했습니다".into(),
+                        [] => self.status = format!("{object} 찾지 못했습니다"),
+                        many => {
+                            self.status = format!(
+                                "'{name}'의 {subject} 프로젝트에는 없고 라이브러리에 {}개 있습니다",
+                                many.len()
+                            );
+                        }
                     },
                     1 => {
                         let target = &targets[0];
@@ -2150,7 +2184,7 @@ impl FerriteApp {
                     }
                     _ => {
                         let root = self.tree.as_ref().map(FileTree::root);
-                        let list = ReferenceList::new("정의", &name, targets, encoding, root);
+                        let list = ReferenceList::new(what, &name, targets, encoding, root);
                         self.show_references(list);
                     }
                 }
@@ -2353,9 +2387,7 @@ impl FerriteApp {
         let params = jump.params.clone();
         let id = self
             .hub
-            .request_to(JDTLS, Lang::Java, "textDocument/definition", |_| {
-                Some(params)
-            });
+            .request_to(JDTLS, Lang::Java, jump.method, |_| Some(params));
         if let Some(id) = id {
             jump.step = LibraryStep::Definition(id);
             self.library = Some(jump);
@@ -3079,11 +3111,16 @@ impl FerriteApp {
                     }
                 });
                 ui.menu_button("코드", |ui| {
-                    let items: [(&str, Command, Option<LspRequest>); 6] = [
+                    let items: [(&str, Command, Option<LspRequest>); 7] = [
                         (
                             "정의로 이동",
                             Command::Definition,
                             Some(LspRequest::Definition),
+                        ),
+                        (
+                            "구현으로 이동",
+                            Command::Implementation,
+                            Some(LspRequest::Implementation),
                         ),
                         (
                             "참조 찾기",
@@ -7107,8 +7144,16 @@ third"
                 "/* 디컴파일하면\n * 없어지는\n * 줄들 */\npackage lib;\n\npublic class Greeter {\n    public static String hello(String name) {\n        return name;\n    }\n}\n",
             ),
             (
+                project.join("src/demo/Shape.java"),
+                "package demo;\n\npublic interface Shape {\n    double size();\n}\n",
+            ),
+            (
+                project.join("src/demo/Square.java"),
+                "package demo;\n\npublic class Square implements Shape {\n    @Override\n    public double size() {\n        return 4;\n    }\n}\n",
+            ),
+            (
                 file.clone(),
-                "package demo;\n\npublic class Main {\n    static String greet() {\n        return lib.Greeter.hello(\"a\");\n    }\n\n    static Integer add(int a, int b) {\n        int total = a + b;\n        Integer boxed = Integer.valueOf(total); // 멈춤\n        return boxed;\n    }\n\n    public static void main(String[] args) {\n        System.out.println();\n        System.out.println(\"합계 \" + add(41, 1));\n        System.err.println(\"오류 출력\");\n    }\n}\n",
+                "package demo;\n\npublic class Main {\n    static String greet() {\n        return lib.Greeter.hello(\"a\");\n    }\n\n    static double size(Shape shape) {\n        return shape.size();\n    }\n\n    static Integer add(int a, int b) {\n        int total = a + b;\n        Integer boxed = Integer.valueOf(total); // 멈춤\n        return boxed;\n    }\n\n    public static void main(String[] args) {\n        System.out.println();\n        System.out.println(\"합계 \" + add(41, 1));\n        System.err.println(\"오류 출력\");\n    }\n}\n",
             ),
         ] {
             fs::write(path, text).unwrap();
@@ -7136,48 +7181,64 @@ third"
         let path = harness.state().docs[0].path.clone();
 
         // 편집 중의 정의 이동: JDK 클래스의 이름에 커서를 두고, 그 안에서 또 가고, 소스 없는 라이브러리로 간다.
-        let mut jump = |from: Option<&str>, name: &str, file: &str, line: &str| {
-            let app = harness.state_mut();
-            if let Some(from) = from {
-                app.active = app.docs.iter().position(|d| d.path.ends_with(from));
-            }
-            let doc = app.active.unwrap();
-            let buffer = &mut app.docs[doc].buffer;
-            let text = buffer.rope().to_string();
-            let at = text[..text.find(name).unwrap()].chars().count();
-            buffer.move_to(at + 1 + name.rfind('.').map_or(0, |dot| dot + 1), false);
-            app.status.clear();
-            app.request_at_cursor(LspRequest::Definition);
-            let arrived = run_until_slow(&mut harness, |app| {
+        let mut jump =
+            |kind: LspRequest, from: Option<&str>, name: &str, file: &str, line: &str| {
+                let app = harness.state_mut();
+                if let Some(from) = from {
+                    app.active = app.docs.iter().position(|d| d.path.ends_with(from));
+                }
+                let doc = app.active.unwrap();
+                let buffer = &mut app.docs[doc].buffer;
+                let text = buffer.rope().to_string();
+                let at = text[..text.find(name).unwrap()].chars().count();
+                buffer.move_to(at + 1 + name.rfind('.').map_or(0, |dot| dot + 1), false);
+                app.status.clear();
+                app.request_at_cursor(kind);
+                let arrived = run_until_slow(&mut harness, |app| {
+                    let doc = &app.docs[app.active.unwrap()];
+                    let buffer = &doc.buffer;
+                    doc.path.ends_with(file)
+                        && buffer
+                            .rope()
+                            .line(buffer.rope().char_to_line(buffer.selection().head))
+                            .to_string()
+                            .contains(line)
+                });
+                let app = harness.state();
                 let doc = &app.docs[app.active.unwrap()];
-                let buffer = &doc.buffer;
-                doc.path.ends_with(file)
-                    && buffer
-                        .rope()
-                        .line(buffer.rope().char_to_line(buffer.selection().head))
-                        .to_string()
-                        .contains(line)
-            });
-            let app = harness.state();
-            let doc = &app.docs[app.active.unwrap()];
-            assert!(arrived, "{name}: {:?} {}", doc.path, app.status);
-            assert!(app.debugger.is_stored(&doc.path), "읽기 전용");
-            let name = name.rsplit('.').next().unwrap();
-            assert_eq!(word_at(&doc.buffer, doc.buffer.selection().head), name);
-        };
+                assert!(arrived, "{name}: {:?} {}", doc.path, app.status);
+                assert_eq!(
+                    app.debugger.is_stored(&doc.path),
+                    !file.starts_with("Square"),
+                    "라이브러리면 읽기 전용"
+                );
+                let name = name.rsplit('.').next().unwrap();
+                assert_eq!(word_at(&doc.buffer, doc.buffer.selection().head), name);
+            };
         jump(
+            LspRequest::Definition,
             None,
             "Integer.valueOf",
             "Integer.java",
             "Integer valueOf(int i)",
         );
         jump(
+            LspRequest::Definition,
             Some("Integer.java"),
             "IntegerCache.low",
             "Integer.java",
             "static final int low",
         );
+        // 인터페이스의 메서드에서 구현으로(프로젝트 파일이라 읽기 전용이 아니다).
         jump(
+            LspRequest::Implementation,
+            Some("Main.java"),
+            "shape.size",
+            "Square.java",
+            "public double size()",
+        );
+        jump(
+            LspRequest::Definition,
             Some("Main.java"),
             "Greeter.hello",
             "Greeter.java",

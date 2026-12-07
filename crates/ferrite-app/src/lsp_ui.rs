@@ -28,6 +28,8 @@ pub enum Pending {
     Definition {
         name: String,
         params: serde_json::Value,
+        /// `textDocument/definition` 또는 `textDocument/implementation`.
+        method: &'static str,
     },
     References {
         name: String,

@@ -32,6 +32,7 @@ pub enum Command {
     Keys,
     Complete,
     Definition,
+    Implementation,
     Back,
     Forward,
     References,
@@ -217,6 +218,13 @@ const TABLE: &[Row] = &[
         "정의로 이동",
         &["F12"],
         &["F3"],
+    ),
+    (
+        Command::Implementation,
+        "code.implementation",
+        "구현으로 이동",
+        &["Ctrl+F12"],
+        &["Ctrl+Alt+B"],
     ),
     (Command::Back, "code.back", "뒤로 이동", BACK, BACK),
     (
