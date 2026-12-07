@@ -59,6 +59,8 @@ impl FileTree {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| ferrite_core::project_search::OUTPUT_CONFIGS.contains(&name));
+            // `cmake -B 새 폴더`: 감시하지 않는 그 폴더 안의 CMakeCache.txt 대신 바뀐 폴더 자체가 알려진다(Windows).
+            config |= !self.built(path) && path.join("CMakeCache.txt").is_file();
         }
         if config {
             self.outputs = ferrite_core::project_search::build_outputs(&self.root);

@@ -5024,6 +5024,7 @@ mod tests {
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("native")).unwrap();
         fs::write(dir.join("native/CMakeLists.txt"), "").unwrap();
+        fs::create_dir_all(dir.join("native/cmake-build-debug")).unwrap();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
@@ -5052,6 +5053,15 @@ mod tests {
         assert!(
             run_until(&mut harness, |app| built(app, "native/out/build/x64-debug")),
             "CMakePresets.json을 다시 읽지 않음"
+        );
+        // `-B`로 이름을 준 빌드 폴더는 CMake가 그 안에 CMakeCache.txt를 쓰면 흐린다.
+        assert!(!built(harness.state(), "native/cmake-build-debug"));
+        harness.get_by_label("cmake-build-debug").click();
+        harness.run();
+        fs::write(dir.join("native/cmake-build-debug/CMakeCache.txt"), "").unwrap();
+        assert!(
+            run_until(&mut harness, |app| built(app, "native/cmake-build-debug")),
+            "구성한 빌드 폴더를 알아보지 않음"
         );
         // 감시가 폴더를 쥐고 있으면 Windows에서 지우지 못한다.
         drop(harness);

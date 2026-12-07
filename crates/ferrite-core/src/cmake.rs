@@ -288,9 +288,17 @@ pub fn preset(dir: &Path) -> Option<Preset> {
     usable.into_iter().nth(first).map(|(_, preset)| preset)
 }
 
-/// CMake 프로젝트 `dir`이 빌드 결과물을 두는 폴더들: `build`와 이 컴퓨터에서 고를 수 있는 프리셋의 빌드 폴더.
+/// CMake 프로젝트 `dir`이 빌드 결과물을 두는 폴더들: `build`, 바로 아래에서 CMakeCache.txt가 든 폴더(`-B`로 이름을
+/// 준 `cmake-build-debug`·`build-release` 등), 이 컴퓨터에서 고를 수 있는 프리셋의 빌드 폴더.
 pub fn binary_dirs(dir: &Path) -> Vec<PathBuf> {
+    let configured = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("CMakeCache.txt").is_file());
     std::iter::once(dir.join("build"))
+        .chain(configured)
         .chain(
             presets(dir)
                 .into_iter()

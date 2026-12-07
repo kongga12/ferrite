@@ -28,13 +28,15 @@ const CONTEXT_CHARS: usize = 40;
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
 /// `build_outputs`가 읽는 설정 파일. 이것이 바뀌면 빌드 결과물 폴더를 다시 구한다.
-pub const OUTPUT_CONFIGS: [&str; 6] = [
+pub const OUTPUT_CONFIGS: [&str; 7] = [
     ".classpath",
     "build.gradle",
     "build.gradle.kts",
     "CMakeLists.txt",
     "CMakePresets.json",
     "CMakeUserPresets.json",
+    // 이름을 바꾼 빌드 폴더를 처음 구성할 때 생긴다.
+    "CMakeCache.txt",
 ];
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
@@ -522,6 +524,10 @@ mod tests {
         );
         write(&root, "native/out/build/x64-debug/CMakeFiles/a.c", b"");
         write(&root, "native/out/build/x64-release/CMakeFiles/a.c", b"");
+        // `-B`로 이름을 준 빌드 폴더는 CMakeCache.txt로 알아본다. 그것이 없는 폴더는 둔다.
+        write(&root, "native/cmake-build-debug/CMakeCache.txt", b"");
+        write(&root, "native/cmake-build-debug/CMakeFiles/a.c", b"");
+        write(&root, "native/scripts/gen.c", b"");
         // CMake 프로젝트가 아닌 폴더의 `build`·`out`은 둔다.
         write(&root, "docs/build/guide.md", b"");
         write(&root, "docs/out/build/x64-debug/note.md", b"");
@@ -533,6 +539,7 @@ mod tests {
                 "docs/out/build/x64-debug/note.md",
                 "native/CMakeLists.txt",
                 "native/CMakePresets.json",
+                "native/scripts/gen.c",
                 "native/src/main.c",
             ]
         );
