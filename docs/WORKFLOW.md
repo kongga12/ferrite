@@ -3109,6 +3109,17 @@
   - 고침(`project_search.rs`): 루트와 그 아래 두 단계의 프로젝트에서 빌드 결과물 폴더를 찾아 뺀다. Eclipse `.classpath`의 출력 폴더(`kind="output"`의 `path`, 소스 폴더마다 준 `output`. `WebContent/WEB-INF/classes`처럼 깊어도 된다)와 `build.gradle(.kts)` 옆의 `build`. 이름만 보고 빼지는 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다. egov 서버의 색인은 따로 `bin`·`build`·`out`을 이름으로 뺀다).
   - 검증: 단위 시험(루트의 출력과 소스 폴더별 출력, 하위 모듈의 `WEB-INF/classes`, Gradle `build`, 빌드 결과물이 아닌 `tools/bin`·`docs/build`는 남김, 깨진 `.classpath`). 실제 앱(Windows 11): jdt.ls가 `bin`에 `.class`와 매퍼 XML 사본을 만든 뒤 `Ctrl+P`의 `Board`가 소스 둘만 보이고, 파일에서 찾기가 소스 둘에서만 찾았다.
   - 한계: 두 단계보다 깊은 모듈의 출력 폴더, 다른 도구의 출력 폴더(`out` 등)는 보지 않는다(`.gitignore`가 있으면 그것을 따른다). 프로젝트 창의 트리에는 그대로 보인다.
+  - CI: 수동 `ci.yml`(47733769078) `full` 3개 OS 통과.
+- [x] CTest 테스트 디버그(2026-12-07) — 작음
+  - 까닭: C·C++ 테스트는 테스트 창에서 돌릴 수만 있었다. 결과 트리의 [이 테스트 디버그]가 CTest일 때 꺼져 있었다(Rust·Go·Python은 됐다).
+  - 고침
+    - CTest의 테스트 하나를 codelldb로 띄운다. 빌드 폴더(테스트를 돌린 폴더의 `build/`나 그 폴더 자신. `CTestTestfile.cmake`가 있는 곳)를 `cmake --build`로 다시 빌드하고, 이어서 `ctest --show-only=json-v1 -R "^이름$"`으로 CTest가 그 테스트를 돌리는 명령을 묻는다. 그 답의 실행 파일·인자·`WORKING_DIRECTORY`·`ENVIRONMENT`로 띄운다(`${ctestCommand:이름}`, CMake 3.14 이상). `add_test`에 적은 인자와 작업 폴더를 앱이 다시 풀지 않는다.
+    - 디버그 출력에는 그 JSON 답을 보이지 않는다(cargo의 JSON처럼 거른다).
+    - 묶음 디버그는 CTest에서 꺼 둔다: 테스트마다 다른 프로세스라 한 디버거로 띄우지 못한다.
+  - 검증: 단위 시험(CTest 답에서 명령·작업 폴더·환경 변수 읽기, 빌드 로그 섞인 출력, 없는 테스트, JSON 거르기). 실제 도구 시험 `ctest_테스트_디버그_구성은_ctest가_돌리는_명령을_띄운다`(`test_tools`, 로컬 Windows MSVC): 구성의 빌드 명령을 돌리고, 바뀐 명령을 그대로 띄워 인자(`adds`)와 작업 폴더·환경 변수(`Calc.reads+data`, 정규식 이스케이프)가 맞는지 본다. 실제 앱(Windows 11): 테스트 창에서 `ctest --test-dir build -C Debug`를 돌린 뒤 결과의 `adds`를 [이 테스트 디버그]로 띄워 `add`의 중단점에 멈추고(`a = 41`, `b = 1`) 계속으로 끝까지 갔다.
+  - 함께 본 것: 이 CMake(3.31)에서는 이름에 공백이 든 `add_test(NAME "a b" …)`가 `a`라는 이름으로만 잡혔다. 그런 테스트는 띄우지 못한다.
+  - 한계: 커서의 테스트 디버그(`Ctrl+Shift+F9`)는 C·C++ 테스트를 아직 모른다(GoogleTest의 `TEST(…)` 등). 빌드 폴더는 `build/`만 본다(다른 이름이면 그 폴더에서 테스트를 돌려야 한다). JSON 거르기는 화면에 보이는 출력만 고쳤고 실제 앱에서 다시 보지는 않았다(단위 시험으로만 봤다).
+  - 확인하지 못한 것: macOS·Linux(gcc·clang)에서 실제 도구 시험(CI에서 돈다), Ninja 같은 한 구성 생성기의 빌드 폴더.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

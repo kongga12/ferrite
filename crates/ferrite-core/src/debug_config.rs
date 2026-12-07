@@ -90,11 +90,57 @@ pub const BUILT_PROGRAM: &str = "${cargoExecutable}";
 /// `program`에 `${cmakeExecutable:빌드 폴더:대상}`으로 적으면 빌드한 뒤 CMake가 그 빌드 폴더에 적어 둔 실행 파일로 바뀐다.
 /// 어디에 생기는지는 생성기(`Debug/` 아래인지)와 프로젝트의 설정(`RUNTIME_OUTPUT_DIRECTORY`, 이름)이 정한다.
 const CMAKE_PROGRAM: &str = "${cmakeExecutable:";
+/// `program`에 `${ctestCommand:테스트 이름}`으로 적으면 빌드한 뒤 그 테스트를 CTest가 돌리는 명령(실행 파일, 인자,
+/// 작업 폴더, 환경 변수)으로 바뀐다. 빌드 명령 끝에 `ctest --show-only=json-v1`을 붙여 그 출력에서 읽는다.
+pub(crate) const CTEST_PROGRAM: &str = "${ctestCommand:";
 /// cargo가 빌드한 것을 JSON으로 알리게 하는 옵션(오류와 경고는 글로).
 pub(crate) const BUILD_MESSAGES: &str = "--message-format=json-render-diagnostics";
 
-/// 빌드한 뒤 `BUILT_PROGRAM`(빌드 출력으로)과 `CMAKE_PROGRAM`을 바꾼다.
+/// 빌드한 뒤 `BUILT_PROGRAM`(빌드 출력으로), `CMAKE_PROGRAM`, `CTEST_PROGRAM`을 바꾼다.
 pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), String> {
+    if let Some(name) = arguments["program"]
+        .as_str()
+        .and_then(|text| text.strip_prefix(CTEST_PROGRAM)?.strip_suffix('}'))
+        .map(str::to_owned)
+    {
+        let test = ctest_test(output, &name)
+            .ok_or_else(|| format!("CTest가 {name} 테스트의 명령을 알리지 않았습니다"))?;
+        let command: Vec<&str> = test["command"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| format!("{name} 테스트에 명령이 없습니다"))?;
+        arguments["program"] = (*program).into();
+        arguments["args"] = args.to_vec().into();
+        let property = |key: &str| {
+            test["properties"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["name"] == key)
+                .map(|p| p["value"].clone())
+        };
+        if let Some(cwd) = property("WORKING_DIRECTORY") {
+            arguments["cwd"] = cwd;
+        }
+        // `ENVIRONMENT`는 `이름=값`의 목록이다.
+        let env: serde_json::Map<String, Value> = property("ENVIRONMENT")
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str()?.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.into()))
+            .collect();
+        if !env.is_empty() {
+            arguments["env"] = env.into();
+        }
+        return Ok(());
+    }
     let Some(program) = arguments.get_mut("program") else {
         return Ok(());
     };
@@ -117,6 +163,20 @@ pub fn use_built_program(arguments: &mut Value, output: &str) -> Result<(), Stri
     };
     *program = Value::String(built);
     Ok(())
+}
+
+/// 빌드 출력에 든 `ctest --show-only=json-v1`의 답에서 이름이 `name`인 테스트. 그 앞에는 빌드 로그가 있다.
+fn ctest_test(output: &str, name: &str) -> Option<Value> {
+    output
+        .match_indices('{')
+        .filter(|(at, _)| *at == 0 || output[..*at].ends_with('\n'))
+        .filter_map(|(at, _)| {
+            let mut values = serde_json::Deserializer::from_str(&output[at..]).into_iter::<Value>();
+            values.next()?.ok()
+        })
+        .filter(|info| info["kind"] == "ctestInfo")
+        .flat_map(|info| info["tests"].as_array().cloned().unwrap_or_default())
+        .find(|test| test["name"] == name)
 }
 
 fn resolve(value: &Value, root: &Path, file: Option<&Path>) -> Result<Value, String> {
@@ -905,6 +965,25 @@ mod tests {
             {\"reason\":\"compiler-artifact\",\"profile\":{\"test\":false},\"executable\":\"/out/demo\"}\n";
         use_built_program(&mut arguments, output).unwrap();
         assert_eq!(arguments, json!({ "program": "/out/demo" }));
+    }
+
+    #[test]
+    fn ctest가_알린_명령으로_테스트를_띄운다() {
+        let output = "  calc_test.vcxproj -> C:/p/build/Debug/calc_test.exe\n{\n  \"kind\" : \"ctestInfo\",\n  \"tests\" : [\n    { \"name\" : \"adds\", \"command\" : [ \"C:/p/build/Debug/calc_test.exe\", \"adds\", \"--fast\" ],\n      \"properties\" : [ { \"name\" : \"WORKING_DIRECTORY\", \"value\" : \"C:/p/data\" }, { \"name\" : \"ENVIRONMENT\", \"value\" : [ \"LANG=ko\", \"DB=a=b\" ] } ] },\n    { \"name\" : \"other\", \"command\" : [ \"x\" ] }\n  ]\n}\n";
+        let mut arguments =
+            json!({ "program": format!("{CTEST_PROGRAM}adds}}"), "args": [], "cwd": "C:/p" });
+        use_built_program(&mut arguments, output).unwrap();
+        assert_eq!(
+            arguments,
+            json!({
+                "program": "C:/p/build/Debug/calc_test.exe",
+                "args": ["adds", "--fast"],
+                "cwd": "C:/p/data",
+                "env": { "LANG": "ko", "DB": "a=b" },
+            })
+        );
+        let mut missing = json!({ "program": format!("{CTEST_PROGRAM}gone}}") });
+        assert!(use_built_program(&mut missing, output).is_err());
     }
 
     #[test]

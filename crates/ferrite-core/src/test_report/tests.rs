@@ -2175,3 +2175,12 @@ fn cargo_실패만_다시는_지운_테스트를_빼고_빌드가_깨지면_남�
     );
     assert_eq!(left, [("err".to_owned(), false)]);
 }
+
+#[test]
+fn 사람에게_보일_출력에서_cargo와_ctest의_json을_뺀다() {
+    let output = "   Compiling demo\n{\"reason\":\"build-finished\"}\nbuilt\n{\n  \"kind\" : \"ctestInfo\",\n  \"tests\" : []\n}\n{\n  \"other\" : 1\n}\n{\nno end";
+    assert_eq!(
+        super::without_json(output),
+        "   Compiling demo\nbuilt\n{\n  \"other\" : 1\n}\n{\nno end"
+    );
+}

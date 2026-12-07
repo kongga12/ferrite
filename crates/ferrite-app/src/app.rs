@@ -1816,7 +1816,18 @@ impl FerriteApp {
             Tool::Pytest => TestLang::Python,
             Tool::Go => TestLang::Go,
             Tool::Cargo => TestLang::Rust,
-            Tool::Ctest => return,
+            Tool::Ctest => {
+                match ferrite_core::test_at::ctest_debug_config(&case.name, dir) {
+                    Some(config) => self.start_debug(&config, ctx),
+                    None => {
+                        self.status = format!(
+                            "{}에서 CTest 빌드 폴더(CTestTestfile.cmake)를 찾지 못했습니다",
+                            dir.display()
+                        );
+                    }
+                }
+                return;
+            }
         };
         match debug_target(lang, &case.suite, &case.name, dir)
             .and_then(|(at, file)| debug_config(&at, &file, dir))

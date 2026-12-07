@@ -376,12 +376,27 @@ pub fn built_executable(output: &str) -> Option<String> {
 /// cargo의 JSON 한 줄의 앞.
 const JSON: &str = "{\"reason\":";
 
-/// 사람에게 보일 출력(cargo의 JSON을 뺀다).
+/// 사람에게 보일 출력(cargo의 JSON과, CTest 테스트 디버그가 물은 `ctest --show-only=json-v1`의 답을 뺀다). CTest의
+/// 답은 여러 줄이고 맨 앞 줄 `{`에서 맨 앞 줄 `}`까지다.
 pub fn without_json(output: &str) -> String {
-    output
-        .split_inclusive('\n')
-        .filter(|line| !line.starts_with(JSON))
-        .collect()
+    let mut shown = String::new();
+    let mut block: Option<String> = None;
+    for line in output.split_inclusive('\n') {
+        if let Some(lines) = &mut block {
+            lines.push_str(line);
+            if line.trim_end() == "}" {
+                let lines = block.take().unwrap_or_default();
+                if !lines.contains("\"ctestInfo\"") {
+                    shown.push_str(&lines);
+                }
+            }
+        } else if line.trim_end() == "{" {
+            block = Some(line.to_owned());
+        } else if !line.starts_with(JSON) {
+            shown.push_str(line);
+        }
+    }
+    shown + &block.unwrap_or_default()
 }
 
 /// 묶음의 앞부분을 고르는 인자(패키지, 무엇). 어느 패키지인지 모르면 None.
