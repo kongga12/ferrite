@@ -27,19 +27,77 @@ const CONTEXT_CHARS: usize = 40;
 /// 전체 텍스트 검색의 일치 수 상한. 넘으면 멈추고 잘렸다고 알린다.
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
+/// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다)와 Gradle의 `build`. `.gitignore`가 없는
+/// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
+/// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
+fn build_outputs(root: &Path) -> Vec<PathBuf> {
+    let children = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.') && !SKIPPED_DIRS.contains(&n))
+            })
+            .collect()
+    };
+    let mut projects = vec![root.to_path_buf()];
+    for child in children(root) {
+        projects.extend(children(&child));
+        projects.push(child);
+    }
+    let mut outputs = Vec::new();
+    for dir in projects {
+        if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
+            outputs.extend(classpath_outputs(&text).into_iter().map(|o| dir.join(o)));
+        }
+        if ["build.gradle", "build.gradle.kts"]
+            .iter()
+            .any(|f| dir.join(f).is_file())
+        {
+            outputs.push(dir.join("build"));
+        }
+    }
+    outputs
+}
+
+/// `.classpath`의 출력 폴더들(프로젝트 기준 경로): `kind="output"`의 `path`와 소스 폴더의 `output`.
+fn classpath_outputs(text: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|node| node.has_tag_name("classpathentry"))
+        .filter_map(|entry| match entry.attribute("kind") {
+            Some("output") => entry.attribute("path"),
+            _ => entry.attribute("output"),
+        })
+        .filter(|path| !path.is_empty() && !path.starts_with('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn walker(root: &Path, globs: &[String]) -> Result<WalkBuilder, String> {
     let mut builder = WalkBuilder::new(root);
+    let outputs = build_outputs(root);
     builder
         .hidden(false)
         .require_git(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let dir = entry.file_type().is_some_and(|t| t.is_dir());
             !(dir
                 && (entry
                     .file_name()
                     .to_str()
                     .is_some_and(|n| SKIPPED_DIRS.contains(&n))
-                    || crate::files::is_venv(entry.path())))
+                    || crate::files::is_venv(entry.path())
+                    || outputs.iter().any(|o| o == entry.path())))
         });
     if !globs.is_empty() {
         let mut overrides = OverrideBuilder::new(root);
@@ -384,6 +442,49 @@ mod tests {
             ],
             "git 저장소가 아니어도 .gitignore를 따르고, 숨김 파일은 넣는다"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_eclipse와_gradle의_빌드_결과물을_뺀다() {
+        let root = temp("outputs");
+        // 루트의 Eclipse 프로젝트: 출력 `bin`, 소스 폴더 하나는 따로 `classes`로.
+        write(
+            &root,
+            ".classpath",
+            br#"<classpath><classpathentry kind="src" path="src"/><classpathentry kind="src" path="res" output="classes"/><classpathentry kind="output" path="bin"/></classpath>"#,
+        );
+        write(&root, "src/egov/A.java", b"");
+        write(&root, "bin/egov/A.class", b"");
+        write(&root, "bin/egov/mapper/A_SQL.xml", b"");
+        write(&root, "classes/a.properties", b"");
+        // 하위 모듈의 Eclipse 웹 프로젝트와 Gradle 프로젝트.
+        write(
+            &root,
+            "modules/web/.classpath",
+            br#"<classpath><classpathentry kind="output" path="WebContent/WEB-INF/classes"/></classpath>"#,
+        );
+        write(&root, "modules/web/WebContent/index.jsp", b"");
+        write(&root, "modules/web/WebContent/WEB-INF/classes/B.class", b"");
+        write(&root, "api/build.gradle", b"");
+        write(&root, "api/build/libs/api.jar", b"");
+        // 빌드 결과물이 아닌 `bin`·`build`는 둔다.
+        write(&root, "tools/bin/run.sh", b"");
+        write(&root, "docs/build/guide.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                ".classpath",
+                "api/build.gradle",
+                "docs/build/guide.md",
+                "modules/web/.classpath",
+                "modules/web/WebContent/index.jsp",
+                "src/egov/A.java",
+                "tools/bin/run.sh",
+            ]
+        );
+        assert_eq!(classpath_outputs("<깨진"), Vec::<String>::new());
         fs::remove_dir_all(&root).unwrap();
     }
 
