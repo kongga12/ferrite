@@ -1764,7 +1764,7 @@ impl FerriteApp {
         };
         let Some(at) = test_at(&path, &text, line, &dir) else {
             self.status =
-                "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test])를 찾지 못했습니다"
+                "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test], TEST(…))를 찾지 못했습니다"
                     .into();
             return;
         };
