@@ -652,6 +652,32 @@ pub fn debug_target(
     ))
 }
 
+/// 결과 트리의 CTest 테스트(`name`, `dir`에서 돌림)를 codelldb로 띄우는 구성. 빌드 폴더는 `dir/build`나 `dir` 자신
+/// (CTestTestfile.cmake가 있는 곳)이다. 빌드한 뒤 CTest가 그 테스트를 돌리는 명령(실행 파일·인자·작업 폴더·환경
+/// 변수)을 묻는다(`--show-only=json-v1`, CMake 3.14 이상).
+pub fn ctest_debug_config(name: &str, dir: &Path) -> Option<DebugConfig> {
+    let build = [dir.join("build"), dir.to_path_buf()]
+        .into_iter()
+        .find(|build| build.join("CTestTestfile.cmake").is_file())?;
+    let build = build.display();
+    // 다중 구성 생성기(Visual Studio)는 구성을 골라야 한다. 한 구성 생성기에는 상관없다.
+    let command = format!(
+        "cmake --build \"{build}\" --config Debug && ctest --test-dir \"{build}\" -C Debug --show-only=json-v1 -R \"^{}$\"",
+        regex::escape(name).replace('"', "\\\"")
+    );
+    Some(DebugConfig {
+        name: format!("테스트 디버그: {name}"),
+        adapter: "codelldb".to_owned(),
+        request: "launch".to_owned(),
+        arguments: json!({
+            "program": format!("{}{name}}}", crate::debug_config::CTEST_PROGRAM),
+            "args": [],
+            "cwd": dir,
+        }),
+        build: Some(command),
+    })
+}
+
 /// 디버거를 기다리는 테스트 JVM(`test_report::with_jvm_debug`)에 java-debug로 붙는 구성.
 pub fn jvm_attach_config() -> DebugConfig {
     DebugConfig {

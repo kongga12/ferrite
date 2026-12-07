@@ -3966,6 +3966,69 @@ fn cmake_디버그_구성은_파일의_실행_파일을_디버그용으로_빌�
 }
 
 #[test]
+#[ignore = "CMake와 C 컴파일러가 필요하다"]
+fn ctest_테스트_디버그_구성은_ctest가_돌리는_명령을_띄운다() {
+    if !require("ctest --version") {
+        return;
+    }
+    let root = temp_dir("ctest-debug");
+    for (file, text) in [
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.14)\nproject(calc C)\nenable_testing()\nadd_executable(calc_test calc_test.c)\nadd_test(NAME adds COMMAND calc_test adds)\nadd_test(NAME \"Calc.reads+data\" COMMAND calc_test reads WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/data)\nset_tests_properties(\"Calc.reads+data\" PROPERTIES ENVIRONMENT \"CALC_NOTE=hi\")\n",
+        ),
+        (
+            "calc_test.c",
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nint main(int argc, char **argv) {\n    if (argc > 1 && strcmp(argv[1], \"adds\") == 0) { puts(\"adds 42\"); return 0; }\n    FILE *f = fopen(\"input.txt\", \"r\");\n    const char *note = getenv(\"CALC_NOTE\");\n    printf(\"reads %s %s\\n\", f ? \"found\" : \"missing\", note ? note : \"-\");\n    return 0;\n}\n",
+        ),
+        ("data/input.txt", "x\n"),
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    // 테스트 창처럼 디버그 정보와 함께 구성해 두고 돌린 뒤의 결과 트리에서 띄운다.
+    assert!(run(&root, "cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug").0);
+    let output = |name: &str| -> String {
+        let config = ferrite_core::test_at::ctest_debug_config(name, &root).unwrap();
+        assert_eq!(config.adapter, "codelldb");
+        let (ok, built) = run(&root, config.build.as_deref().unwrap());
+        assert!(ok, "{:?}\n{built}", config.build);
+        let mut arguments = config.arguments.clone();
+        ferrite_core::debug_config::use_built_program(&mut arguments, &built)
+            .unwrap_or_else(|e| panic!("{e}\n{built}"));
+        let args: Vec<&str> = arguments["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        let mut command = std::process::Command::new(arguments["program"].as_str().unwrap());
+        command
+            .args(args)
+            .current_dir(arguments["cwd"].as_str().unwrap());
+        for (key, value) in arguments["env"].as_object().into_iter().flatten() {
+            command.env(key, value.as_str().unwrap());
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|e| panic!("{arguments}: {e}"));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    assert_eq!(output("adds"), "adds 42");
+    assert_eq!(
+        output("Calc.reads+data"),
+        "reads found hi",
+        "작업 폴더와 환경 변수"
+    );
+    assert!(
+        ferrite_core::test_at::ctest_debug_config("adds", &root.join("data")).is_none(),
+        "빌드 폴더가 없다"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "CMake 3.21 이상이 필요하다"]
 fn ctest_output_junit과_실패만_다시() {
     if !require("ctest --version") {

@@ -864,7 +864,9 @@ impl TestPanel {
     /// 테스트 줄로 간다. 오른쪽 단추로 그 테스트나 묶음만 돌린다.
     fn tree_ui(&mut self, ui: &mut egui::Ui, root: &Path) -> Option<TestAction> {
         let can_run = !self.is_running() && self.last.is_some();
-        let can_debug = can_run
+        let can_debug = can_run;
+        // CTest의 테스트는 저마다 다른 프로세스라 묶음을 한 디버거로 띄우지 못한다.
+        let can_debug_suite = can_run
             && self
                 .last
                 .as_ref()
@@ -946,7 +948,7 @@ impl TestPanel {
                 }
                 // 이름이 빈 것은 묶음 전체다(`run_only`의 클래스 거르기, `debug_target`의 파일·클래스·패키지).
                 if ui
-                    .add_enabled(can_debug, egui::Button::new("이 묶음 디버그"))
+                    .add_enabled(can_debug_suite, egui::Button::new("이 묶음 디버그"))
                     .clicked()
                 {
                     debug_suite = Some(indices[0]);
