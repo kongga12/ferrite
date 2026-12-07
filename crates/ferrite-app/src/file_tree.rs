@@ -18,11 +18,15 @@ pub struct FileTree {
     root: PathBuf,
     /// 펼친 적 있는 디렉터리의 목록 캐시. 읽기 실패는 메시지로 보관해 트리에 표시한다.
     children: HashMap<PathBuf, Result<Vec<Entry>, String>>,
+    /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Gradle `build`). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
+    /// 고치면 다음 빌드에 덮인다.
+    outputs: Vec<PathBuf>,
 }
 
 impl FileTree {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            outputs: ferrite_core::project_search::build_outputs(&root),
             root,
             children: HashMap::new(),
         }
@@ -30,6 +34,12 @@ impl FileTree {
 
     pub fn refresh(&mut self) {
         self.children.clear();
+        self.outputs = ferrite_core::project_search::build_outputs(&self.root);
+    }
+
+    /// 빌드 결과물 폴더나 그 안인가.
+    fn built(&self, path: &Path) -> bool {
+        self.outputs.iter().any(|output| path.starts_with(output))
     }
 
     /// 한 폴더의 목록 캐시를 버린다. 다음에 그릴 때 다시 읽는다.
@@ -76,13 +86,25 @@ impl FileTree {
             }
         };
         for entry in entries {
+            let built = self.built(&entry.path);
+            let name = match built {
+                true => egui::RichText::new(&entry.name).color(ui.visuals().weak_text_color()),
+                false => egui::RichText::new(&entry.name),
+            };
             let response = if entry.is_dir {
-                egui::CollapsingHeader::new(&entry.name)
+                let header = egui::CollapsingHeader::new(name)
                     .id_salt(&entry.path)
                     .show(ui, |ui| self.dir_ui(ui, &entry.path, action))
-                    .header_response
+                    .header_response;
+                if self.outputs.contains(&entry.path) {
+                    header.on_hover_text(
+                        "빌드 결과물(빌드하면 다시 만든다). 고칠 파일은 소스 폴더에 있다",
+                    )
+                } else {
+                    header
+                }
             } else {
-                let response = ui.selectable_label(false, &entry.name);
+                let response = ui.selectable_label(false, name);
                 if response.clicked() {
                     *action = Some(TreeAction::Open(entry.path.clone()));
                 }
@@ -156,4 +178,30 @@ fn read_dir_sorted(dir: &Path) -> io::Result<Vec<Entry>> {
     }
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 빌드_결과물_폴더와_그_안을_가린다() {
+        let root = std::env::temp_dir().join(format!("ferrite-tree-built-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut tree = FileTree::new(root.clone());
+        assert!(!tree.built(&root.join("bin")), ".classpath가 없다");
+        fs::write(
+            root.join(".classpath"),
+            r#"<classpath><classpathentry kind="output" path="bin"/></classpath>"#,
+        )
+        .unwrap();
+        // 새로 고치면 다시 읽는다.
+        tree.refresh();
+        assert!(tree.built(&root.join("bin")));
+        assert!(tree.built(&root.join("bin/egov/A_SQL.xml")));
+        assert!(!tree.built(&root.join("src")));
+        assert!(!tree.built(&root.join("binary")));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
