@@ -31,7 +31,7 @@ pub const MAX_TEXT_MATCHES: usize = 20_000;
 /// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다)와 Gradle의 `build`. `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
-fn build_outputs(root: &Path) -> Vec<PathBuf> {
+pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
     let children = |dir: &Path| -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
