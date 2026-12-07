@@ -689,12 +689,14 @@ pub fn debug_target(
     ))
 }
 
-/// 결과 트리의 CTest 테스트(`name`, `dir`에서 돌림)를 codelldb로 띄우는 구성. 빌드 폴더는 `dir/build`나 `dir` 자신
-/// (CTestTestfile.cmake가 있는 곳)이다. 빌드한 뒤 CTest가 그 테스트를 돌리는 명령(실행 파일·인자·작업 폴더·환경
+/// 결과 트리의 CTest 테스트(`name`, `dir`에서 돌림)를 codelldb로 띄우는 구성. 빌드 폴더는 CMake 프리셋의 것,
+/// `dir/build`, `dir` 자신 중 CTestTestfile.cmake가 있는 첫 곳이다. 빌드한 뒤 CTest가 그 테스트를 돌리는 명령(실행 파일·인자·작업 폴더·환경
 /// 변수)을 묻는다(`--show-only=json-v1`, CMake 3.14 이상).
 pub fn ctest_debug_config(name: &str, dir: &Path) -> Option<DebugConfig> {
-    let build = [dir.join("build"), dir.to_path_buf()]
+    let preset = crate::cmake::preset(dir).map(|preset| dir.join(preset.binary_dir));
+    let build = preset
         .into_iter()
+        .chain([dir.join("build"), dir.to_path_buf()])
         .find(|build| build.join("CTestTestfile.cmake").is_file())?;
     let build = build.display();
     // 다중 구성 생성기(Visual Studio)는 구성을 골라야 한다. 한 구성 생성기에는 상관없다.

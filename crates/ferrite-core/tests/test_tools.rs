@@ -4071,6 +4071,91 @@ fn cpp_커서의_테스트를_ctest의_명령으로_띄운다() {
 }
 
 #[test]
+#[ignore = "CMake 3.21 이상과 C 컴파일러가 필요하다"]
+fn cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를_한다() {
+    if !require("ctest --version") {
+        return;
+    }
+    let root = temp_dir("cmake-presets");
+    // Visual Studio가 만드는 꼴(숨긴 바탕이 조건을 지고 `out/build/<프리셋>`에 빌드한다). 생성기는 기본 것을 쓴다.
+    let host = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "Darwin",
+        _ => "Linux",
+    };
+    let presets = format!(
+        r#"{{"version": 3, "configurePresets": [
+  {{"name": "base", "hidden": true, "binaryDir": "${{sourceDir}}/out/build/${{presetName}}",
+    "condition": {{"type": "equals", "lhs": "${{hostSystemName}}", "rhs": "{host}"}}}},
+  {{"name": "rel", "inherits": "base", "cacheVariables": {{"CMAKE_BUILD_TYPE": "Release"}}}},
+  {{"name": "dbg", "inherits": "base", "cacheVariables": {{"CMAKE_BUILD_TYPE": "Debug"}}}}
+]}}"#
+    );
+    for (file, text) in [
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.21)\nproject(calc C)\nenable_testing()\nadd_executable(calc main.c)\nadd_test(NAME adds COMMAND calc adds)\n".to_owned(),
+        ),
+        (
+            "main.c",
+            "#include <stdio.h>\nint main(int argc, char **argv) {\n#ifdef NDEBUG\n    puts(\"optimized\");\n#endif\n    printf(\"calc %s\\n\", argc > 1 ? argv[1] : \"-\");\n    return 0;\n}\n".to_owned(),
+        ),
+        ("CMakePresets.json", presets),
+    ] {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    let build = root.join("out/build/dbg");
+    // 실행 구성: 프리셋으로 구성하고 그 폴더로 빌드·테스트한다.
+    let commands: Vec<String> = ferrite_core::run::detect(&root)
+        .into_iter()
+        .map(|config| config.command)
+        .collect();
+    for command in [
+        "cmake --preset dbg",
+        "cmake --build out/build/dbg",
+        "ctest --test-dir out/build/dbg -C Debug",
+    ] {
+        assert!(commands.iter().any(|c| c == command), "{commands:?}");
+        let (ok, output) = run(&root, command);
+        assert!(ok, "{command}\n{output}");
+    }
+    // F5: 디버그 프리셋의 폴더에 디버그로 빌드해 띄운다.
+    let file = root.join("main.c");
+    let configs = ferrite_core::debug_config::detect(Some(&file), &root);
+    let config = configs.iter().find(|c| c.adapter == "codelldb").unwrap();
+    let (ok, built) = run(&root, config.build.as_deref().unwrap());
+    assert!(ok, "{:?}\n{built}", config.build);
+    let mut arguments = config.resolved_arguments(&root, Some(&file)).unwrap();
+    ferrite_core::debug_config::use_built_program(&mut arguments, &built).unwrap();
+    let program = PathBuf::from(arguments["program"].as_str().unwrap());
+    assert!(program.starts_with(&build), "{}", program.display());
+    let output = std::process::Command::new(&program).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "calc -");
+    // 결과 트리의 CTest 테스트도 그 폴더에서 찾는다(`build`는 없다).
+    assert!(!root.join("build").exists());
+    let config = ferrite_core::test_at::ctest_debug_config("adds", &root).unwrap();
+    let (ok, built) = run(&root, config.build.as_deref().unwrap());
+    assert!(ok, "{:?}\n{built}", config.build);
+    let mut arguments = config.arguments.clone();
+    ferrite_core::debug_config::use_built_program(&mut arguments, &built)
+        .unwrap_or_else(|e| panic!("{e}\n{built}"));
+    let program = PathBuf::from(arguments["program"].as_str().unwrap());
+    assert!(program.starts_with(&build), "{}", program.display());
+    let output = std::process::Command::new(&program)
+        .args(
+            arguments["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a.as_str()),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "calc adds");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "CMake 3.21 이상이 필요하다"]
 fn ctest_output_junit과_실패만_다시() {
     if !require("ctest --version") {

@@ -3139,6 +3139,15 @@
   - 고침(`test_at.rs`): C·C++ 파일(`.c`·`.cc`·`.cpp`·`.cxx`)에서 커서를 품은 GoogleTest `TEST(묶음, 이름)`·`TEST_F`·`TYPED_TEST`와 Catch2 `TEST_CASE("이름")`을 찾아 CTest가 아는 이름(`묶음.이름`, `gtest_discover_tests`·`gtest_add_tests`가 그렇게 등록한다)으로 적는다. 돌리기는 그 이름만 `ctest -R "^이름$"`으로, 디버그는 그 파일이 든 CMake 프로젝트의 빌드 폴더로 결과 트리와 같은 길(`ctest_debug_config`)로 띄운다.
   - 검증: 단위 시험(TEST·TEST_F·Catch2·밖·TEST_P). 실제 도구 시험 `cpp_커서의_테스트를_ctest의_명령으로_띄운다`(GoogleTest를 받지 않고 같은 꼴의 매크로와 `묶음.이름`의 CTest 테스트를 둔다). 실제 앱(Windows 11): `TEST(Calc, Subtracts)` 안에서 `Ctrl+Shift+F9`로 띄워 중단점에 멈추고(`left = 42`) 끝까지, `TEST(Calc, Adds)` 안에서 `Ctrl+Shift+F10`으로 그것만 돌렸다.
   - 한계: 매개변수 테스트(`TEST_P`, `INSTANTIATE_…`)는 CTest 이름에 앞붙이·번호가 붙어 고르지 못한다. 커서가 테스트 밖이면 파일 전체를 돌리지 않는다(CTest는 파일을 모른다). 실제 GoogleTest·Catch2로는 돌려 보지 않았다(받지 않았다).
+  - CI: 수동 `ci.yml`(47751870071) `full` Windows·macOS 통과. ubuntu는 `gradle_홈이_한글_경로면…` 시험이 빈 Gradle 홈에 JUnit을 받다 Maven Central 429로 깨져(이 항목과 무관) 실패 작업만 다시 돌렸다. 새 시험은 3개 OS에서 모두 통과.
+- [x] CMake 프리셋의 빌드 폴더(2026-12-07) — 작음
+  - 까닭: C·C++의 실행 구성·F5·CTest 테스트 디버그가 빌드 폴더를 `build/`로만 알았다. Visual Studio가 만드는 CMakePresets.json은 `out/build/x64-debug`처럼 다른 곳에 빌드하므로, 그런 프로젝트는 `build/`를 따로 또 구성하거나 결과 트리 디버그가 "CTest 빌드 폴더를 찾지 못했습니다"로 끝났다.
+  - 고침(`cmake.rs`)
+    - `preset`이 CMakePresets.json과 CMakeUserPresets.json의 구성 프리셋 중 숨기지 않았고, 조건(`condition`, 물려받은 것 포함)이 이 컴퓨터에서 맞고, 빌드 폴더(`binaryDir`)를 아는 것을 고른다. `CMAKE_BUILD_TYPE`이 Debug인 첫 것, 없으면 첫 것이다. `inherits`는 앞 것부터 따르고, 매크로는 `${sourceDir}`·`${sourceParentDir}`·`${sourceDirName}`·`${presetName}`·`${hostSystemName}`·`$env{}`·`$penv{}`를 푼다.
+    - 실행 구성은 `cmake --preset 이름`·`cmake --build 폴더`·`ctest --test-dir 폴더 -C Debug`, F5는 그 프리셋으로 구성해 그 폴더에 빌드하고, CTest 테스트 디버그는 그 폴더를 먼저 본다(없으면 전처럼 `build/`, 프로젝트 폴더). 프리셋이 없으면 전과 같다.
+  - 검증: 단위 시험(물려받은 조건으로 이 컴퓨터의 것만, 디버그 프리셋 먼저, 사용자 프리셋 파일, 빈칸 든 이름·폴더의 따옴표, 모르는 매크로·빌드 폴더 없는 프리셋은 건너뜀). 실제 도구 시험 `cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를_한다`(실행 구성 세 명령을 돌리고, F5와 CTest 디버그의 실행 파일이 `out/build/dbg` 안이고 `build/`는 생기지 않는다). 실제 앱(Windows 11): Visual Studio 꼴 프리셋(Release·Debug)에서 실행 목록이 `cmake --preset x64-debug` 등을 보였고, 돌려 `out/build/x64-debug`에 구성했다. F5는 `out/build/x64-debug/Debug/calc.exe`를 띄워 중단점에 멈췄다.
+  - 한계: 프리셋 파일의 `include`, 조건의 `matches`·`notMatches`(맞는 것으로 본다), `${generator}` 같은 다른 매크로가 든 빌드 폴더(그 프리셋을 건너뛴다)는 모른다. 빌드 프리셋(`buildPresets`)은 쓰지 않고 빌드 폴더로 바로 빌드한다. 프리셋을 고르는 화면은 없다. Visual Studio 기본 프리셋은 Ninja와 cl을 쓰므로 Windows에서는 개발자 명령 프롬프트처럼 컴파일러가 PATH에 있어야 구성된다(앱이 그 환경을 만들지 않는다).
+  - 확인하지 못한 것: 실제 앱에서 결과 트리의 CTest 테스트 디버그(실제 도구 시험만).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
