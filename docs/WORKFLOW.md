@@ -3154,6 +3154,12 @@
   - 고침: `project_search::build_outputs`가 루트와 그 아래 두 단계에서 CMakeLists.txt가 있는 폴더마다 `cmake::binary_dirs`(그 폴더의 `build`와 이 컴퓨터에서 고를 수 있는 모든 구성 프리셋의 빌드 폴더)를 더한다. `cmake::preset`이 쓰던 프리셋 읽기를 `presets`로 떼어 함께 쓴다.
   - 검증: 단위 시험 `파일_목록은_cmake의_build와_프리셋_빌드_폴더를_뺀다`(Visual Studio 꼴의 두 프리셋 폴더와 `build`는 빼고, CMake 프로젝트가 아닌 폴더의 `build`·`out/build/x64-debug`는 둔다), 트리 시험 `빌드_결과물_폴더와_그_안을_가린다`에 CMake 폴더를 더했다(`out` 자체는 흐리지 않는다). 실제 앱(Windows 11): 트리에서 `build`와 `out/build/x64-debug`만 흐리고 `out`·`out/build`는 그대로였고, 파일로 이동은 파일 3개만 세어 `CompilerId`에 아무것도 내지 않았다.
   - 한계: 빌드 폴더 이름을 `-B`로 따로 준 CMake 프로젝트(`cmake-build-debug` 등)는 모른다(그 폴더의 `CMakeCache.txt`를 찾아보지 않는다). 프리셋 파일을 고치거나 처음 구성한 뒤에는 트리를 새로 고쳐야 흐려진다(위 Gradle·`.classpath`와 같다).
+  - CI: 수동 `ci.yml`(47773399329) `full` ubuntu·macOS 통과(새 시험 ok), Windows는 이 항목을 쓸 때 돌고 있었다. 같은 실행의 `ubuntu-latest` 작업은 코드를 돌리기 전 러너의 컨테이너 준비에서 깨졌다(PR 쪽 같은 작업은 통과).
+- [x] 설정 파일이 바뀌면 트리가 빌드 결과물을 다시 흐린다(2026-12-07) — 작음
+  - 까닭: 트리의 빌드 결과물 폴더(위 "트리에서 빌드 결과물 흐리게", "CMake 빌드 폴더도 빌드 결과물로")는 폴더를 열 때와 [트리 새로고침] 때만 구했다. `.classpath`를 고치거나 CMakePresets.json을 더한 뒤에는 새로 고치기 전까지 옛 폴더를 흐리거나 새 폴더를 흐리지 않았다.
+  - 고침: 파일 감시가 알린 경로를 `FileTree::changed`가 받는다. 그 폴더의 목록을 다시 읽고, 이름이 `project_search::OUTPUT_CONFIGS`(`.classpath`·`build.gradle(.kts)`·`CMakeLists.txt`·`CMakePresets.json`·`CMakeUserPresets.json`)면 `build_outputs`를 다시 구한다.
+  - 검증: 앱 시험 `빌드_설정_파일이_바뀌면_트리가_빌드_결과물을_다시_흐린다`(실제 파일 감시로 밖에서 쓴 루트 `.classpath`와 펼친 하위 폴더의 CMakePresets.json을 읽는다). 고침을 빼면 ".classpath를 다시 읽지 않음"으로 깨진다. 실제 앱(Windows 11): 밖에서 `.classpath`를 만들자 2초 안에 `bin`이 흐려졌고, 지우자 다시 `src`와 같은 색이 되었다.
+  - 한계: 파일 감시는 열린 문서의 폴더와 펼친 트리 폴더만 본다(비재귀). 펼치지 않은 하위 프로젝트의 설정 파일이 바뀌면 그 폴더를 펼쳐도 다시 구하지 않는다(새로 고치면 된다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

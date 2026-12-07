@@ -27,6 +27,16 @@ const CONTEXT_CHARS: usize = 40;
 /// 전체 텍스트 검색의 일치 수 상한. 넘으면 멈추고 잘렸다고 알린다.
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
+/// `build_outputs`가 읽는 설정 파일. 이것이 바뀌면 빌드 결과물 폴더를 다시 구한다.
+pub const OUTPUT_CONFIGS: [&str; 6] = [
+    ".classpath",
+    "build.gradle",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "CMakeUserPresets.json",
+];
+
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
 /// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Gradle의 `build`, CMake의 `build`와 프리셋의
 /// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
