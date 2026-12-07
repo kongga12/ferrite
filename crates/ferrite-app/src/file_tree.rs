@@ -18,7 +18,7 @@ pub struct FileTree {
     root: PathBuf,
     /// 펼친 적 있는 디렉터리의 목록 캐시. 읽기 실패는 메시지로 보관해 트리에 표시한다.
     children: HashMap<PathBuf, Result<Vec<Entry>, String>>,
-    /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Gradle `build`). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
+    /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Gradle·CMake `build`, CMake 프리셋의 빌드 폴더). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
     /// 고치면 다음 빌드에 덮인다.
     outputs: Vec<PathBuf>,
 }
@@ -38,13 +38,31 @@ impl FileTree {
     }
 
     /// 빌드 결과물 폴더나 그 안인가.
-    fn built(&self, path: &Path) -> bool {
+    pub(crate) fn built(&self, path: &Path) -> bool {
         self.outputs.iter().any(|output| path.starts_with(output))
     }
 
     /// 한 폴더의 목록 캐시를 버린다. 다음에 그릴 때 다시 읽는다.
     pub fn invalidate(&mut self, dir: &Path) {
         self.children.remove(dir);
+    }
+
+    /// 디스크에서 바뀐 경로들을 받는다. 그 폴더의 목록을 다시 읽고, 빌드 결과물을 정하는 설정 파일(`.classpath`,
+    /// `build.gradle`, CMakePresets.json 등)이 바뀌었으면 결과물 폴더도 다시 구한다.
+    pub fn changed<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let mut config = false;
+        for path in paths {
+            if let Some(dir) = path.parent() {
+                self.children.remove(dir);
+            }
+            config |= path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| ferrite_core::project_search::OUTPUT_CONFIGS.contains(&name));
+        }
+        if config {
+            self.outputs = ferrite_core::project_search::build_outputs(&self.root);
+        }
     }
 
     /// 목록을 읽어 둔(펼친 적 있는) 폴더들. 파일 감시 대상이다.

@@ -1158,9 +1158,7 @@ impl FerriteApp {
         };
         let changed = watcher.changed_paths();
         if let Some(tree) = &mut self.tree {
-            for dir in changed.iter().filter_map(|p| p.parent()) {
-                tree.invalidate(dir);
-            }
+            tree.changed(&changed);
         }
         let default_indent = self.settings.default_indent();
         for doc in self.docs.iter_mut().filter(|d| changed.contains(&d.path)) {
@@ -5015,6 +5013,48 @@ mod tests {
         assert_eq!(harness.state().docs[0].buffer.text(), "v3");
         assert!(!harness.state().docs[0].external_change);
 
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 빌드_설정_파일이_바뀌면_트리가_빌드_결과물을_다시_흐린다() {
+        let dir = real_path(&std::env::temp_dir())
+            .join(format!("ferrite-tree-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("native")).unwrap();
+        fs::write(dir.join("native/CMakeLists.txt"), "").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run(); // 감시 시작
+        let built =
+            |app: &FerriteApp, path: &str| app.tree.as_ref().unwrap().built(&dir.join(path));
+        assert!(!built(harness.state(), "bin"));
+        // 루트의 Eclipse 설정을 밖에서 만들면 새로 고치지 않아도 그 출력 폴더를 흐린다.
+        fs::write(
+            dir.join(".classpath"),
+            r#"<classpath><classpathentry kind="output" path="bin"/></classpath>"#,
+        )
+        .unwrap();
+        assert!(
+            run_until(&mut harness, |app| built(app, "bin")),
+            ".classpath를 다시 읽지 않음"
+        );
+        // 펼친 하위 폴더의 CMake 프리셋도 같다.
+        harness.get_by_label("native").click();
+        harness.run();
+        fs::write(
+            dir.join("native/CMakePresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "x64-debug", "binaryDir": "${sourceDir}/out/build/${presetName}"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            run_until(&mut harness, |app| built(app, "native/out/build/x64-debug")),
+            "CMakePresets.json을 다시 읽지 않음"
+        );
+        // 감시가 폴더를 쥐고 있으면 Windows에서 지우지 못한다.
+        drop(harness);
         remove_project(&dir);
     }
 
