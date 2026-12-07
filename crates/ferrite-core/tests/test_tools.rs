@@ -4119,6 +4119,13 @@ fn cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를
         let (ok, output) = run(&root, command);
         assert!(ok, "{command}\n{output}");
     }
+    // CTest는 실제 경로를 알린다(macOS의 임시 폴더 /var는 /private/var로 가는 링크다).
+    let inside = |program: &Path| {
+        program
+            .canonicalize()
+            .unwrap()
+            .starts_with(build.canonicalize().unwrap())
+    };
     // F5: 디버그 프리셋의 폴더에 디버그로 빌드해 띄운다.
     let file = root.join("main.c");
     let configs = ferrite_core::debug_config::detect(Some(&file), &root);
@@ -4128,7 +4135,7 @@ fn cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를
     let mut arguments = config.resolved_arguments(&root, Some(&file)).unwrap();
     ferrite_core::debug_config::use_built_program(&mut arguments, &built).unwrap();
     let program = PathBuf::from(arguments["program"].as_str().unwrap());
-    assert!(program.starts_with(&build), "{}", program.display());
+    assert!(inside(&program), "{}", program.display());
     let output = std::process::Command::new(&program).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "calc -");
     // 결과 트리의 CTest 테스트도 그 폴더에서 찾는다(`build`는 없다).
@@ -4140,7 +4147,7 @@ fn cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를
     ferrite_core::debug_config::use_built_program(&mut arguments, &built)
         .unwrap_or_else(|e| panic!("{e}\n{built}"));
     let program = PathBuf::from(arguments["program"].as_str().unwrap());
-    assert!(program.starts_with(&build), "{}", program.display());
+    assert!(inside(&program), "{}", program.display());
     let output = std::process::Command::new(&program)
         .args(
             arguments["args"]
