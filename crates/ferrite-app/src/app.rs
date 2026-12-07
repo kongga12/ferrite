@@ -678,6 +678,9 @@ pub struct FerriteApp {
     git: crate::git_ui::GitPanel,
     /// 다음 프레임에 에디터로 키보드 포커스를 돌려준다(찾기 막대를 닫은 뒤 등).
     focus_editor: bool,
+    /// 에디터에 포커스를 줄 때까지 더 물을 프레임 수. 대화 상자(줄로 가기 등)가 닫힌 바로 다음 프레임에는 egui가
+    /// 그 밑의 위젯에 포커스를 주지 않아 한 번 물은 것이 사라진다.
+    focus_retry: u8,
     settings: Settings,
     /// 설정 파일을 저장해 다음 프레임에 다시 적용해야 한다.
     settings_changed: bool,
@@ -784,6 +787,7 @@ impl FerriteApp {
             history: Default::default(),
             git: Default::default(),
             focus_editor: false,
+            focus_retry: 0,
             settings,
             settings_changed: false,
             updater: Default::default(),
@@ -1304,7 +1308,8 @@ impl FerriteApp {
         self.open_file(place.path.clone());
         if let Some(i) = self.active.filter(|&i| self.docs[i].path == place.path) {
             let doc = &mut self.docs[i];
-            let pos = doc.buffer.line_col_to_pos(place.line, place.column);
+            let line = place.line_in(&doc.buffer);
+            let pos = doc.buffer.line_col_to_pos(line, place.column);
             doc.buffer.set_selection(Selection::caret(pos));
             doc.view.reveal_cursor();
             self.focus_editor = true;
@@ -4372,7 +4377,12 @@ impl FerriteApp {
                 run_request = Some((doc.path.clone(), line));
             }
             if std::mem::take(&mut self.focus_editor) {
+                self.focus_retry = 3;
+            }
+            if self.focus_retry > 0 {
+                self.focus_retry -= 1;
                 ui.memory_mut(|m| m.request_focus(id));
+                ui.ctx().request_repaint();
             }
             let styler: Option<&mut dyn Styler> = match (&mut doc.syntax, &mut doc.textmate) {
                 (Some(s), _) => Some(s),
@@ -4386,6 +4396,9 @@ impl FerriteApp {
                 ui.ctx().request_repaint();
             }
             let focused = output.response.has_focus();
+            if focused {
+                self.focus_retry = 0;
+            }
             self.editor_focused |= focused;
             if let Some(tab) = active_tab {
                 output.response.labelled_by(tab);
@@ -6743,6 +6756,78 @@ third"
         ] {
             assert!(!is_bodiless_declaration(line), "{line}");
         }
+    }
+
+    #[test]
+    fn 줄로_가기_뒤에_에디터에서_바로_입력한다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-goto-focus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.txt");
+        let text: String = (0..100).map(|i| format!("줄 {i:03}\n")).collect();
+        fs::write(&file, text).unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(file.clone())));
+        harness.run_ok();
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness
+            .get_by_role(egui::accesskit::Role::TextInput)
+            .type_text("50");
+        harness.run_ok();
+        harness.key_press(Key::Enter);
+        harness.run_ok();
+        harness.run_ok();
+        harness.key_press(Key::End);
+        harness.run_ok();
+        let buffer = &harness.state().docs[0].buffer;
+        assert_eq!(buffer.pos_to_line_col(buffer.selection().head), (49, 5));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 위에_줄을_더해도_뒤로_가면_떠난_줄로_간다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-back-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = real_path(&dir).join("long.txt");
+        let text: String = (0..100).map(|i| format!("줄 번호 {i:03}\n")).collect();
+        fs::write(&file, text).unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(file.clone())));
+        harness.run_ok();
+        let line = |h: &Harness<'_, FerriteApp>| {
+            let buffer = &h.state().docs[0].buffer;
+            buffer.pos_to_line_col(buffer.selection().head).0
+        };
+        // 15줄에서 80줄로 옮겨 간 뒤, 맨 위에 두 줄을 더한다.
+        let at = harness.state().docs[0].buffer.line_col_to_pos(15, 0);
+        harness.state_mut().docs[0].buffer.move_to(at, false);
+        harness.run_ok();
+        harness
+            .state_mut()
+            .on_debug_notice(crate::debug_ui::DebugNotice::Reveal(file.clone(), 80));
+        harness.run_ok();
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        let now = std::time::Instant::now();
+        buffer.move_to(0, false);
+        buffer.insert("새 줄 하나\n새 줄 둘\n", now);
+        let at = buffer.line_col_to_pos(82, 0);
+        buffer.move_to(at, false);
+        harness.run_ok();
+        harness.state_mut().navigate_history(true);
+        harness.run_ok();
+        assert_eq!(line(&harness), 17, "떠난 줄(줄 번호 015)이 두 줄 밀렸다");
+        drop(harness);
+        remove_project(&dir);
     }
 
     #[test]
