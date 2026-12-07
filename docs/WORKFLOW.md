@@ -3148,6 +3148,12 @@
   - 검증: 단위 시험(물려받은 조건으로 이 컴퓨터의 것만, 디버그 프리셋 먼저, 사용자 프리셋 파일, 빈칸 든 이름·폴더의 따옴표, 모르는 매크로·빌드 폴더 없는 프리셋은 건너뜀). 실제 도구 시험 `cmake_프리셋의_빌드_폴더로_실행_구성과_f5와_ctest_디버그를_한다`(실행 구성 세 명령을 돌리고, F5와 CTest 디버그의 실행 파일이 `out/build/dbg` 안이고 `build/`는 생기지 않는다). 실제 앱(Windows 11): Visual Studio 꼴 프리셋(Release·Debug)에서 실행 목록이 `cmake --preset x64-debug` 등을 보였고, 돌려 `out/build/x64-debug`에 구성했다. F5는 `out/build/x64-debug/Debug/calc.exe`를 띄워 중단점에 멈췄다.
   - 한계: 프리셋 파일의 `include`, 조건의 `matches`·`notMatches`(맞는 것으로 본다), `${generator}` 같은 다른 매크로가 든 빌드 폴더(그 프리셋을 건너뛴다)는 모른다. 빌드 프리셋(`buildPresets`)은 쓰지 않고 빌드 폴더로 바로 빌드한다. 프리셋을 고르는 화면은 없다. Visual Studio 기본 프리셋은 Ninja와 cl을 쓰므로 Windows에서는 개발자 명령 프롬프트처럼 컴파일러가 PATH에 있어야 구성된다(앱이 그 환경을 만들지 않는다).
   - 확인하지 못한 것: 실제 앱에서 결과 트리의 CTest 테스트 디버그(실제 도구 시험만).
+  - CI: 수동 `ci.yml` 첫 실행(47757414569)에서 macOS `full`의 새 실제 도구 시험이 깨졌다. 임시 폴더 `/var`가 `/private/var`로 가는 링크라 CTest가 알린 실제 경로가 빌드 폴더로 시작하지 않는다고 본 것으로, 시험이 두 경로를 실제 경로로 견주게 고쳤다. 다시 돌린 실행(47760904634)은 `full` 3개 OS 통과.
+- [x] CMake 빌드 폴더도 빌드 결과물로(2026-12-07) — 작음
+  - 까닭: 빌드 결과물 폴더(위 "빠른 열기에서 빌드 결과물 빼기", "트리에서 빌드 결과물 흐리게")는 Eclipse `.classpath`의 출력 폴더와 Gradle의 `build`뿐이었다. `.gitignore`가 없는 CMake 프로젝트는 `build/`와 프리셋의 빌드 폴더(`out/build/x64-debug`)의 `CMakeFiles` 아래 CMake가 만든 `CMakeCCompilerId.c` 같은 소스가 파일로 이동·파일에서 찾기에 섞이고, 트리에서도 소스처럼 보였다.
+  - 고침: `project_search::build_outputs`가 루트와 그 아래 두 단계에서 CMakeLists.txt가 있는 폴더마다 `cmake::binary_dirs`(그 폴더의 `build`와 이 컴퓨터에서 고를 수 있는 모든 구성 프리셋의 빌드 폴더)를 더한다. `cmake::preset`이 쓰던 프리셋 읽기를 `presets`로 떼어 함께 쓴다.
+  - 검증: 단위 시험 `파일_목록은_cmake의_build와_프리셋_빌드_폴더를_뺀다`(Visual Studio 꼴의 두 프리셋 폴더와 `build`는 빼고, CMake 프로젝트가 아닌 폴더의 `build`·`out/build/x64-debug`는 둔다), 트리 시험 `빌드_결과물_폴더와_그_안을_가린다`에 CMake 폴더를 더했다(`out` 자체는 흐리지 않는다). 실제 앱(Windows 11): 트리에서 `build`와 `out/build/x64-debug`만 흐리고 `out`·`out/build`는 그대로였고, 파일로 이동은 파일 3개만 세어 `CompilerId`에 아무것도 내지 않았다.
+  - 한계: 빌드 폴더 이름을 `-B`로 따로 준 CMake 프로젝트(`cmake-build-debug` 등)는 모른다(그 폴더의 `CMakeCache.txt`를 찾아보지 않는다). 프리셋 파일을 고치거나 처음 구성한 뒤에는 트리를 새로 고쳐야 흐려진다(위 Gradle·`.classpath`와 같다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

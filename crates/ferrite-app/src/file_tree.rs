@@ -202,6 +202,21 @@ mod tests {
         assert!(tree.built(&root.join("bin/egov/A_SQL.xml")));
         assert!(!tree.built(&root.join("src")));
         assert!(!tree.built(&root.join("binary")));
+        // CMake 프로젝트의 `build`와 프리셋의 빌드 폴더.
+        fs::create_dir_all(root.join("native")).unwrap();
+        fs::write(root.join("native/CMakeLists.txt"), "").unwrap();
+        fs::write(
+            root.join("native/CMakePresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "x64-debug", "binaryDir": "${sourceDir}/out/build/${presetName}"}]}"#,
+        )
+        .unwrap();
+        tree.refresh();
+        assert!(tree.built(&root.join("native/build")));
+        assert!(tree.built(&root.join("native/out/build/x64-debug/CMakeFiles")));
+        assert!(
+            !tree.built(&root.join("native/out")),
+            "설치 폴더 등은 그대로"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }
