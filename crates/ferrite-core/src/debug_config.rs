@@ -393,13 +393,19 @@ pub fn detect(file: Option<&Path>, root: &Path) -> Vec<DebugConfig> {
                 let enter = enter(root, &project.dir);
                 project.executables.into_iter().map(move |name| {
                     let (build, folder) = crate::cmake::build_command(&project.dir, &name);
+                    // 프리셋의 빌드 폴더는 프로젝트 밖의 절대 경로일 수 있다.
+                    let folder = if Path::new(&folder).is_absolute() {
+                        folder
+                    } else {
+                        format!("{cwd}/{folder}")
+                    };
                     DebugConfig {
                         build: Some(format!("{enter}{build}")),
                         ..config(
                             format!("C/C++: {name} (cmake 빌드 후)"),
                             "codelldb",
                             json!({
-                                "program": format!("{CMAKE_PROGRAM}{cwd}/{folder}:{name}}}"),
+                                "program": format!("{CMAKE_PROGRAM}{folder}:{name}}}"),
                                 "args": [],
                                 "cwd": cwd,
                             }),

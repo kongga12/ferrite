@@ -272,26 +272,190 @@ fn bracket(text: &str) -> Option<(&str, &str)> {
     Some((&body[..end], &body[end + close.len()..]))
 }
 
-/// `dir`에서 실행 파일 `name`을 디버그용으로 빌드하는 명령과 빌드 폴더(`dir` 기준). 실행 구성(`cmake -S . -B build`)의
-/// 폴더를 함께 쓰되, 최적화해 빌드하게 정해 둔 폴더면 건드리지 않고 그 안의 `debug`에 따로 빌드한다.
-pub(crate) fn build_command(dir: &Path, name: &str) -> (String, &'static str) {
-    let cached = std::fs::read_to_string(dir.join("build/CMakeCache.txt"))
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.starts_with("CMAKE_BUILD_TYPE:"))
-        .find_map(|line| Some(line.split_once('=')?.1.trim().to_ascii_lowercase()))
-        .unwrap_or_default();
-    // 정하지 않으면 한 구성 생성기(Make·Ninja)는 디버그 정보 없이 빌드한다.
-    let (build, kind) = match cached.as_str() {
-        "" => ("build", " -DCMAKE_BUILD_TYPE=Debug"),
-        "release" | "minsizerel" => ("build/debug", " -DCMAKE_BUILD_TYPE=Debug"),
-        _ => ("build", ""),
+/// `dir`의 CMakePresets.json(과 CMakeUserPresets.json)에서 쓸 구성 프리셋.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub name: String,
+    /// 빌드 폴더. `dir` 안이면 `dir` 기준 상대 경로(`/`로 잇는다), 아니면 절대 경로.
+    pub binary_dir: String,
+}
+
+/// 이 컴퓨터에서 고를 수 있는(숨기지 않고 조건이 맞고 빌드 폴더를 아는) 구성 프리셋 중 디버그로 빌드하는 첫 것,
+/// 없으면 첫 것. Visual Studio가 만드는 프리셋은 `out/build/x64-debug`처럼 `build`가 아닌 곳에 빌드한다.
+/// ponytail: `include`로 부른 파일, 조건의 `matches`·`notMatches`(참으로 본다), `${generator}`처럼 모르는 매크로가 든
+/// 빌드 폴더(그 프리셋을 건너뛴다)는 모른다. 필요하면 `cmake --list-presets`에 묻는다.
+pub fn preset(dir: &Path) -> Option<Preset> {
+    let presets: Vec<Value> = ["CMakePresets.json", "CMakeUserPresets.json"]
+        .iter()
+        .filter_map(|file| std::fs::read(dir.join(file)).ok())
+        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter_map(|file| file.get("configurePresets")?.as_array().cloned())
+        .flatten()
+        .collect();
+    let found = |name: &str| presets.iter().find(|p| p["name"] == name);
+    // 프리셋의 값, 없으면 물려받은 프리셋(`inherits`의 앞 것이 먼저)의 값. 숨김(`hidden`)은 물려받지 않는다.
+    fn inherited<'a>(
+        found: &dyn Fn(&str) -> Option<&'a Value>,
+        preset: &'a Value,
+        pointer: &str,
+        depth: u8,
+    ) -> Option<&'a Value> {
+        if let Some(value) = preset.pointer(pointer) {
+            return Some(value);
+        }
+        let parents = match &preset["inherits"] {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        // 서로 물려받는 잘못된 파일에서 끝나게 한다.
+        (depth < 16).then_some(())?;
+        parents
+            .into_iter()
+            .filter_map(found)
+            .find_map(|parent| inherited(found, parent, pointer, depth + 1))
+    }
+    let host = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "Darwin",
+        "linux" => "Linux",
+        other => other,
+    };
+    let source = dir.to_string_lossy();
+    let usable = presets.iter().filter_map(|preset| {
+        let name = preset["name"].as_str()?;
+        if preset["hidden"] == true {
+            return None;
+        }
+        let expand = |text: &str| -> Option<String> {
+            let mut text = text
+                .replace("${sourceDir}", &source)
+                .replace("${sourceParentDir}", &dir.parent()?.to_string_lossy())
+                .replace("${sourceDirName}", &dir.file_name()?.to_string_lossy())
+                .replace("${presetName}", name)
+                .replace("${hostSystemName}", host);
+            while let Some(start) = text.find("$env{").or_else(|| text.find("$penv{")) {
+                let open = start + text[start..].find('{')?;
+                let end = open + text[open..].find('}')?;
+                let value = std::env::var(&text[open + 1..end]).unwrap_or_default();
+                text.replace_range(start..=end, &value);
+            }
+            (!text.contains('$')).then_some(text)
+        };
+        if inherited(&found, preset, "/condition", 0).is_some_and(|c| !holds(c, &expand)) {
+            return None;
+        }
+        let binary = expand(inherited(&found, preset, "/binaryDir", 0)?.as_str()?)?;
+        let binary = Path::new(&binary);
+        // 상대 경로는 소스 폴더 기준이다.
+        let binary_dir = match binary.strip_prefix(dir) {
+            Ok(inside) => inside
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => binary.to_string_lossy().into_owned(),
+        };
+        let kind = inherited(&found, preset, "/cacheVariables/CMAKE_BUILD_TYPE", 0)
+            .and_then(|kind| kind.as_str().or_else(|| kind["value"].as_str()))
+            .unwrap_or_default();
+        let debug = kind.eq_ignore_ascii_case("debug");
+        Some((
+            debug,
+            Preset {
+                name: name.to_owned(),
+                binary_dir,
+            },
+        ))
+    });
+    let usable: Vec<_> = usable.collect();
+    let first = usable.iter().position(|(debug, _)| *debug).unwrap_or(0);
+    usable.into_iter().nth(first).map(|(_, preset)| preset)
+}
+
+/// 프리셋 조건(`condition`)이 맞는지. 모르는 꼴은 맞는 것으로 본다(CMake가 프리셋을 쓸 때 다시 본다).
+fn holds(condition: &Value, expand: &dyn Fn(&str) -> Option<String>) -> bool {
+    let text = |key: &str| condition[key].as_str().and_then(expand);
+    let list = || -> Vec<String> {
+        condition["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| expand(v.as_str()?))
+            .collect()
+    };
+    let all = |key: &str| condition[key].as_array().into_iter().flatten();
+    match condition["type"].as_str() {
+        Some("const") => condition["value"] != false,
+        Some("equals") => text("lhs") == text("rhs"),
+        Some("notEquals") => text("lhs") != text("rhs"),
+        Some("inList") => text("string").is_some_and(|s| list().contains(&s)),
+        Some("notInList") => text("string").is_none_or(|s| !list().contains(&s)),
+        Some("not") => !holds(&condition["condition"], expand),
+        Some("allOf") => all("conditions").all(|c| holds(c, expand)),
+        Some("anyOf") => all("conditions").any(|c| holds(c, expand)),
+        _ => !condition.is_boolean() || *condition == true,
+    }
+}
+
+/// 명령 줄의 한 인자. 빈칸이 들면 큰따옴표로 감싼다.
+fn arg(text: &str) -> String {
+    if text.contains(' ') {
+        format!("\"{text}\"")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// 실행 구성이 쓸 구성·빌드·테스트 명령. 프리셋이 있으면 그것으로 구성하고 그 빌드 폴더를 쓴다.
+pub(crate) fn run_commands(dir: &Path) -> [String; 3] {
+    let (configure, build) = match preset(dir) {
+        Some(preset) => (
+            format!("cmake --preset {}", arg(&preset.name)),
+            arg(&preset.binary_dir),
+        ),
+        None => ("cmake -S . -B build".to_owned(), "build".to_owned()),
+    };
+    [
+        configure,
+        format!("cmake --build {build}"),
+        // 다중 구성 빌드(Visual Studio·Xcode)는 구성을 골라야 테스트를 돌린다. 한 구성 빌드에는 상관없다.
+        format!("ctest --test-dir {build} -C Debug"),
+    ]
+}
+
+/// `dir`에서 실행 파일 `name`을 디버그용으로 빌드하는 명령과 빌드 폴더(`dir` 기준 또는 절대 경로). 프리셋이 있으면
+/// 그것으로 구성한다. 없으면 실행 구성(`cmake -S . -B build`)의 폴더를 함께 쓰되, 최적화해 빌드하게 정해 둔 폴더면
+/// 건드리지 않고 그 안의 `debug`에 따로 빌드한다.
+pub(crate) fn build_command(dir: &Path, name: &str) -> (String, String) {
+    let (build, configure) = match preset(dir) {
+        Some(preset) => {
+            let configure = format!("cmake --preset {}", arg(&preset.name));
+            (preset.binary_dir, configure)
+        }
+        None => {
+            let cached = std::fs::read_to_string(dir.join("build/CMakeCache.txt"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("CMAKE_BUILD_TYPE:"))
+                .find_map(|line| Some(line.split_once('=')?.1.trim().to_ascii_lowercase()))
+                .unwrap_or_default();
+            // 정하지 않으면 한 구성 생성기(Make·Ninja)는 디버그 정보 없이 빌드한다.
+            let (build, kind) = match cached.as_str() {
+                "" => ("build", " -DCMAKE_BUILD_TYPE=Debug"),
+                "release" | "minsizerel" => ("build/debug", " -DCMAKE_BUILD_TYPE=Debug"),
+                _ => ("build", ""),
+            };
+            (build.to_owned(), format!("cmake -S . -B {build}{kind}"))
+        }
     };
     // 물어 둔 파일이 있으면 CMake가 구성하며 만들 것들을 적는다(File API).
     let query = format!("{build}/.cmake/api/v1/query");
     let command = format!(
-        "cmake -E make_directory {query} && cmake -E touch {query}/codemodel-v2 && \
-         cmake -S . -B {build}{kind} && cmake --build {build} --config Debug --target {name}"
+        "cmake -E make_directory {} && cmake -E touch {} && {configure} && cmake --build {} --config Debug --target {name}",
+        arg(&query),
+        arg(&format!("{query}/codemodel-v2")),
+        arg(&build),
     );
     (command, build)
 }
@@ -472,9 +636,90 @@ add_subdirectory(missing)
             let (command, build) = build_command(&root, "app");
             (build, command.contains("-DCMAKE_BUILD_TYPE=Debug"))
         };
-        assert_eq!(with(""), ("build", true));
-        assert_eq!(with("RelWithDebInfo"), ("build", false));
-        assert_eq!(with("Release"), ("build/debug", true));
+        assert_eq!(with(""), ("build".into(), true));
+        assert_eq!(with("RelWithDebInfo"), ("build".into(), false));
+        assert_eq!(with("Release"), ("build/debug".into(), true));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 프리셋이_있으면_이_컴퓨터의_디버그_프리셋과_그_빌드_폴더를_쓴다() {
+        // Visual Studio가 만드는 꼴: 숨긴 바탕 프리셋이 조건을 지고, 보이는 프리셋이 그것을 물려받는다.
+        let host = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "Darwin",
+            _ => "Linux",
+        };
+        let presets = format!(
+            r#"{{"version": 3, "configurePresets": [
+  {{"name": "base", "hidden": true, "binaryDir": "${{sourceDir}}/out/build/${{presetName}}"}},
+  {{"name": "elsewhere", "inherits": "base", "condition": {{"type": "notEquals", "lhs": "${{hostSystemName}}", "rhs": "{host}"}},
+    "cacheVariables": {{"CMAKE_BUILD_TYPE": "Debug"}}}},
+  {{"name": "here-base", "hidden": true, "inherits": "base", "condition": {{"type": "equals", "lhs": "${{hostSystemName}}", "rhs": "{host}"}}}},
+  {{"name": "here-release", "inherits": "here-base", "cacheVariables": {{"CMAKE_BUILD_TYPE": "Release"}}}},
+  {{"name": "here-debug", "inherits": ["here-base"], "cacheVariables": {{"CMAKE_BUILD_TYPE": {{"type": "STRING", "value": "Debug"}}}}}},
+  {{"name": "unknown", "binaryDir": "${{sourceDir}}/${{generator}}"}}
+]}}"#
+        );
+        let root = temp(
+            "presets",
+            &[("CMakeLists.txt", ""), ("CMakePresets.json", &presets)],
+        );
+        let here = Preset {
+            name: "here-debug".into(),
+            binary_dir: "out/build/here-debug".into(),
+        };
+        assert_eq!(preset(&root), Some(here));
+        let (command, build) = build_command(&root, "app");
+        assert_eq!(build, "out/build/here-debug");
+        assert_eq!(
+            command,
+            "cmake -E make_directory out/build/here-debug/.cmake/api/v1/query && \
+             cmake -E touch out/build/here-debug/.cmake/api/v1/query/codemodel-v2 && \
+             cmake --preset here-debug && cmake --build out/build/here-debug --config Debug --target app"
+        );
+        assert_eq!(
+            run_commands(&root),
+            [
+                "cmake --preset here-debug",
+                "cmake --build out/build/here-debug",
+                "ctest --test-dir out/build/here-debug -C Debug",
+            ]
+        );
+        // 사용자 프리셋 파일도 읽고, 디버그 프리셋이 없으면 첫 것을 쓴다. 빈칸이 든 이름·폴더는 따옴표로 감싼다.
+        std::fs::write(
+            root.join("CMakePresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "rel", "binaryDir": "${sourceDir}/out/rel", "condition": {"type": "anyOf", "conditions": [{"type": "const", "value": false}, {"type": "not", "condition": {"type": "inList", "string": "x", "list": ["y"]}}]}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("CMakeUserPresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "my build", "inherits": "rel", "binaryDir": "my out"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(preset(&root).unwrap().name, "rel");
+        std::fs::remove_file(root.join("CMakePresets.json")).unwrap();
+        std::fs::write(
+            root.join("CMakeUserPresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "my build", "binaryDir": "my out", "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_commands(&root),
+            [
+                "cmake --preset \"my build\"",
+                "cmake --build \"my out\"",
+                "ctest --test-dir \"my out\" -C Debug",
+            ]
+        );
+        // 빌드 폴더를 모르는 프리셋뿐이면 프리셋 없이 `build`를 쓴다.
+        std::fs::write(
+            root.join("CMakeUserPresets.json"),
+            r#"{"version": 3, "configurePresets": [{"name": "none"}, "broken"]}"#,
+        )
+        .unwrap();
+        assert_eq!(preset(&root), None);
+        assert_eq!(build_command(&root, "app").1, "build");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
