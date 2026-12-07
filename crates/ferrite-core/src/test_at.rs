@@ -5,6 +5,8 @@
 //! - Python: `test`로 시작하는 함수. 묶음은 돌린 폴더 기준 모듈(`tests.test_a`)과 품은 클래스(`.TestX`).
 //! - Rust: `#[test]`류 속성이 붙은 함수. 묶음은 패키지와 모듈(`test_report::cargo`)이다.
 //! - Go: `func TestX(t *testing.T)`. 묶음은 `go.mod`의 모듈 경로와 폴더(`example.com/board/calc`).
+//! - C·C++: GoogleTest의 `TEST(묶음, 이름)`·`TEST_F`, Catch2의 `TEST_CASE("이름")`. CTest가 아는 이름(GoogleTest는
+//!   `gtest_discover_tests`가 등록하는 `묶음.이름`)으로 적고 묶음은 비운다. 커서가 테스트 밖이면 None이다.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -22,6 +24,8 @@ pub enum TestLang {
     Python,
     Go,
     Rust,
+    /// CTest로 돌리는 C·C++ 테스트.
+    Cpp,
 }
 
 impl TestLang {
@@ -32,6 +36,7 @@ impl TestLang {
             "py" => Some(TestLang::Python),
             "go" => Some(TestLang::Go),
             "rs" => Some(TestLang::Rust),
+            "c" | "cc" | "cpp" | "cxx" => Some(TestLang::Cpp),
             _ => None,
         }
     }
@@ -65,7 +70,34 @@ pub fn test_at(path: &Path, text: &str, line: usize, dir: &Path) -> Option<TestA
         TestLang::Python => python(path, &lines, line, dir),
         TestLang::Go => go(path, &lines, line),
         TestLang::Rust => rust(path, text, line),
+        TestLang::Cpp => cpp(&lines, line),
     }
+}
+
+/// GoogleTest의 `TEST(묶음, 이름)`·`TEST_F`·`TYPED_TEST`, Catch2의 `TEST_CASE("이름")`. 매개변수 테스트(`TEST_P`)는
+/// CTest 이름에 앞붙이·번호가 붙어 고르지 못하므로 뺀다.
+static CPP_TEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*(?:(?:TEST|TEST_F|TYPED_TEST)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)|TEST_CASE\s*\(\s*"((?:[^"\\]|\\.)*)")"#)
+        .unwrap()
+});
+
+/// C·C++: 커서를 품은 테스트(위로 가장 가까운 매크로와 그 본문). 이름은 CTest가 아는 꼴이다.
+fn cpp(lines: &[&str], line: usize) -> Option<TestAt> {
+    let (start, name) = (0..=line).rev().find_map(|i| {
+        let found = CPP_TEST.captures(lines[i])?;
+        let name = match (found.get(1), found.get(2), found.get(3)) {
+            (Some(suite), Some(test), _) => format!("{}.{}", suite.as_str(), test.as_str()),
+            (_, _, Some(name)) => name.as_str().to_owned(),
+            _ => return None,
+        };
+        Some((i, name))
+    })?;
+    block_end(lines, start).filter(|&end| end >= line)?;
+    Some(TestAt {
+        lang: TestLang::Cpp,
+        suite: String::new(),
+        name,
+    })
 }
 
 static RUST_TEST: LazyLock<Regex> =
@@ -525,6 +557,11 @@ fn go(path: &Path, lines: &[&str], line: usize) -> Option<TestAt> {
 pub fn debug_config(at: &TestAt, path: &Path, dir: &Path) -> Option<DebugConfig> {
     let mut build = None;
     let (name, adapter, arguments) = match at.lang {
+        // 그 파일이 든 CMake 프로젝트의 빌드 폴더로 결과 트리의 CTest 디버그와 같게 띄운다.
+        TestLang::Cpp => {
+            let project = crate::cmake::project(dir, path)?;
+            return ctest_debug_config(&at.name, &project.dir);
+        }
         TestLang::Python => {
             let module = python_module(path, dir).len();
             let mut id = path
@@ -635,7 +672,7 @@ pub fn debug_target(
             crate::cargo::package_dir(dir, crate::test_report::cargo::package(suite))?
                 .join("Cargo.toml")
         }
-        TestLang::Jvm => return None,
+        TestLang::Jvm | TestLang::Cpp => return None,
     };
     let name = if name == crate::test_report::PACKAGE_CASE {
         ""
@@ -1110,6 +1147,27 @@ class CalcTest {
         assert_eq!(rust("none::tests", "x"), None, "없는 패키지");
         assert_eq!(debug_target(TestLang::Jvm, "a.B", "c", &dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn c와_cpp는_googletest와_catch2의_테스트를_ctest_이름으로() {
+        let text = "#include <gtest/gtest.h>\n\nint add(int a, int b) { return a + b; } // 밖\n\nTEST(Calc, Adds) {\n    EXPECT_EQ(add(1, 2), 3); // A\n}\n\nTEST_F(BoardTest, Saves)\n{\n    // B\n}\n\nTEST_P(Param, Runs) {\n    // P\n}\n\nTEST_CASE(\"reads \\\"data\\\" file\", \"[io]\") {\n    // C\n}\n";
+        let at = |marker: &str| {
+            let line = text.lines().position(|l| l.contains(marker)).unwrap();
+            test_at(Path::new("calc_test.cpp"), text, line, Path::new("."))
+                .map(|at| (at.lang, at.suite, at.name))
+        };
+        let cpp = |name: &str| Some((TestLang::Cpp, String::new(), name.to_owned()));
+        assert_eq!(at("// A"), cpp("Calc.Adds"));
+        assert_eq!(at("// B"), cpp("BoardTest.Saves"));
+        assert_eq!(at("// C"), cpp("reads \\\"data\\\" file"));
+        assert_eq!(at("// 밖"), None);
+        assert_eq!(
+            at("// P"),
+            None,
+            "TEST_P는 고르지 못한다(위의 TEST_F 본문 밖)"
+        );
+        assert_eq!(TestLang::of(Path::new("a.c")), Some(TestLang::Cpp));
     }
 
     #[test]

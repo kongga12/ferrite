@@ -734,6 +734,7 @@ impl TestPanel {
             TestLang::Python => tool == Tool::Pytest,
             TestLang::Go => tool == Tool::Go,
             TestLang::Rust => tool == Tool::Cargo,
+            TestLang::Cpp => tool == Tool::Ctest,
         };
         if self.root.as_deref() != Some(root) || self.configs.is_empty() {
             self.refresh(root);
@@ -785,7 +786,7 @@ impl TestPanel {
             return Err("테스트가 돌고 있습니다. 끝나거나 멈춘 뒤에 다시 하세요".into());
         }
         let lang = TestLang::of(path)
-            .ok_or("Java·Kotlin·Python·Go·Rust 테스트 파일에서 돌릴 수 있습니다")?;
+            .ok_or("Java·Kotlin·Python·Go·Rust·C·C++ 테스트 파일에서 돌릴 수 있습니다")?;
         if debug && lang != TestLang::Jvm {
             return Err("테스트 창은 Java·Kotlin 테스트만 디버거를 기다리게 띄웁니다".into());
         }
@@ -793,12 +794,12 @@ impl TestPanel {
             jdwp_free()?;
         }
         let config = self.config_for(root, path, lang).ok_or(
-            "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test·cargo test)이 없습니다",
+            "이 파일의 테스트를 돌릴 테스트 구성(mvn test·gradle test·pytest·go test·cargo test·ctest)이 없습니다",
         )?;
         let tool = Tool::of(&config.command).ok_or("테스트 구성이 아닙니다")?;
         let dir = config.working_directory(root);
         let found = test_at(path, text, line, &dir).ok_or(
-            "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test])를 찾지 못했습니다",
+            "이 파일에서 테스트(@Test 메서드, test 함수, TestX, #[test], TEST(…))를 찾지 못했습니다",
         )?;
         let case = Case {
             suite: found.suite,

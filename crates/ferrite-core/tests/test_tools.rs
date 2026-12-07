@@ -4029,6 +4029,48 @@ fn ctest_테스트_디버그_구성은_ctest가_돌리는_명령을_띄운다() 
 }
 
 #[test]
+#[ignore = "CMake와 C++ 컴파일러가 필요하다"]
+fn cpp_커서의_테스트를_ctest의_명령으로_띄운다() {
+    if !require("ctest --version") {
+        return;
+    }
+    let root = temp_dir("cpp-test-at");
+    // GoogleTest를 받지 않고 같은 꼴의 매크로와 `묶음.이름`의 CTest 테스트를 둔다(`gtest_discover_tests`가 그렇게 적는다).
+    let source = "#include <cstdio>\n#include <cstring>\n#define TEST(suite, name) void suite##_##name()\n\nTEST(Calc, Adds) {\n    std::puts(\"adds 42\"); // 커서\n}\n\nint main(int argc, char **argv) {\n    if (argc > 1 && std::strcmp(argv[1], \"Calc.Adds\") == 0) {\n        Calc_Adds();\n    }\n    return 0;\n}\n";
+    for (file, text) in [
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.14)\nproject(calc CXX)\nenable_testing()\nadd_executable(calc_test test/calc_test.cpp)\nadd_test(NAME Calc.Adds COMMAND calc_test Calc.Adds)\n",
+        ),
+        ("test/calc_test.cpp", source),
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    assert!(run(&root, "cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug").0);
+    let file = root.join("test/calc_test.cpp");
+    let line = source.lines().position(|l| l.contains("// 커서")).unwrap();
+    let at = ferrite_core::test_at::test_at(&file, source, line, &root).unwrap();
+    assert_eq!(at.name, "Calc.Adds");
+    let config = ferrite_core::test_at::debug_config(&at, &file, &root).unwrap();
+    assert_eq!(config.adapter, "codelldb");
+    let (ok, built) = run(&root, config.build.as_deref().unwrap());
+    assert!(ok, "{:?}\n{built}", config.build);
+    let mut arguments = config.arguments.clone();
+    ferrite_core::debug_config::use_built_program(&mut arguments, &built)
+        .unwrap_or_else(|e| panic!("{e}\n{built}"));
+    let output = std::process::Command::new(arguments["program"].as_str().unwrap())
+        .args(["Calc.Adds"])
+        .current_dir(arguments["cwd"].as_str().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(arguments["args"], serde_json::json!(["Calc.Adds"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "adds 42");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "CMake 3.21 이상이 필요하다"]
 fn ctest_output_junit과_실패만_다시() {
     if !require("ctest --version") {
