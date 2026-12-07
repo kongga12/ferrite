@@ -28,7 +28,8 @@ const CONTEXT_CHARS: usize = 40;
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
-/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다)와 Gradle의 `build`. `.gitignore`가 없는
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Gradle의 `build`, CMake의 `build`와 프리셋의
+/// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
 pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
@@ -62,6 +63,9 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
             .any(|f| dir.join(f).is_file())
         {
             outputs.push(dir.join("build"));
+        }
+        if dir.join("CMakeLists.txt").is_file() {
+            outputs.extend(crate::cmake::binary_dirs(&dir));
         }
     }
     outputs
@@ -485,6 +489,43 @@ mod tests {
             ]
         );
         assert_eq!(classpath_outputs("<깨진"), Vec::<String>::new());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_cmake의_build와_프리셋_빌드_폴더를_뺀다() {
+        let root = temp("cmake-outputs");
+        write(&root, "native/CMakeLists.txt", b"");
+        write(&root, "native/src/main.c", b"");
+        write(
+            &root,
+            "native/build/CMakeFiles/3.31.6/CompilerIdC/CMakeCCompilerId.c",
+            b"",
+        );
+        // Visual Studio가 만드는 꼴: 숨긴 바탕을 물려받은 두 프리셋이 `out/build/<이름>`에 빌드한다.
+        write(
+            &root,
+            "native/CMakePresets.json",
+            br#"{"version": 3, "configurePresets": [
+  {"name": "base", "hidden": true, "binaryDir": "${sourceDir}/out/build/${presetName}"},
+  {"name": "x64-debug", "inherits": "base"}, {"name": "x64-release", "inherits": "base"}]}"#,
+        );
+        write(&root, "native/out/build/x64-debug/CMakeFiles/a.c", b"");
+        write(&root, "native/out/build/x64-release/CMakeFiles/a.c", b"");
+        // CMake 프로젝트가 아닌 폴더의 `build`·`out`은 둔다.
+        write(&root, "docs/build/guide.md", b"");
+        write(&root, "docs/out/build/x64-debug/note.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                "docs/build/guide.md",
+                "docs/out/build/x64-debug/note.md",
+                "native/CMakeLists.txt",
+                "native/CMakePresets.json",
+                "native/src/main.c",
+            ]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

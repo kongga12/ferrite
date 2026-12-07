@@ -282,9 +282,27 @@ pub struct Preset {
 
 /// 이 컴퓨터에서 고를 수 있는(숨기지 않고 조건이 맞고 빌드 폴더를 아는) 구성 프리셋 중 디버그로 빌드하는 첫 것,
 /// 없으면 첫 것. Visual Studio가 만드는 프리셋은 `out/build/x64-debug`처럼 `build`가 아닌 곳에 빌드한다.
+pub fn preset(dir: &Path) -> Option<Preset> {
+    let usable = presets(dir);
+    let first = usable.iter().position(|(debug, _)| *debug).unwrap_or(0);
+    usable.into_iter().nth(first).map(|(_, preset)| preset)
+}
+
+/// CMake 프로젝트 `dir`이 빌드 결과물을 두는 폴더들: `build`와 이 컴퓨터에서 고를 수 있는 프리셋의 빌드 폴더.
+pub fn binary_dirs(dir: &Path) -> Vec<PathBuf> {
+    std::iter::once(dir.join("build"))
+        .chain(
+            presets(dir)
+                .into_iter()
+                .map(|(_, p)| dir.join(p.binary_dir)),
+        )
+        .collect()
+}
+
+/// 이 컴퓨터에서 고를 수 있는 구성 프리셋과 각각이 디버그로 빌드하는지.
 /// ponytail: `include`로 부른 파일, 조건의 `matches`·`notMatches`(참으로 본다), `${generator}`처럼 모르는 매크로가 든
 /// 빌드 폴더(그 프리셋을 건너뛴다)는 모른다. 필요하면 `cmake --list-presets`에 묻는다.
-pub fn preset(dir: &Path) -> Option<Preset> {
+fn presets(dir: &Path) -> Vec<(bool, Preset)> {
     let presets: Vec<Value> = ["CMakePresets.json", "CMakeUserPresets.json"]
         .iter()
         .filter_map(|file| std::fs::read(dir.join(file)).ok())
@@ -368,9 +386,7 @@ pub fn preset(dir: &Path) -> Option<Preset> {
             },
         ))
     });
-    let usable: Vec<_> = usable.collect();
-    let first = usable.iter().position(|(debug, _)| *debug).unwrap_or(0);
-    usable.into_iter().nth(first).map(|(_, preset)| preset)
+    usable.collect()
 }
 
 /// 프리셋 조건(`condition`)이 맞는지. 모르는 꼴은 맞는 것으로 본다(CMake가 프리셋을 쓸 때 다시 본다).
