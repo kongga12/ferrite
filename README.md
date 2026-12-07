@@ -119,6 +119,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 단어 단위 이동·삭제 | `Ctrl+←/→`, `Ctrl+Backspace` (macOS는 `Option`) |
 | 자동완성 열기 | `Ctrl+Space` (macOS도 Ctrl) |
 | 정의로 이동 / 참조 찾기 | `F12`, `Ctrl+클릭` / `Shift+F12` |
+| 뒤로 / 앞으로 이동 | `Alt+←` / `Alt+→`, 마우스 옆 단추 (macOS는 `Cmd+[` / `Cmd+]`) |
 | 문서 포맷 / 기호 이름 바꾸기 | `Shift+Alt+F` / `F2` |
 | 코드 액션 | `Ctrl+.` 또는 `Alt+Enter` |
 

@@ -657,6 +657,7 @@ pub struct FerriteApp {
     /// 디컴파일한 클래스를 다시 물을 때 본 jdt.ls의 끝난 일 수와, 그 자리를 보인 뒤 다시 물은 횟수.
     class_asked: (usize, u8),
     library: Option<LibraryJump>,
+    history: crate::nav_history::NavHistory,
     /// git 상태·소스 제어 창(Ctrl+Shift+G).
     git: crate::git_ui::GitPanel,
     /// 다음 프레임에 에디터로 키보드 포커스를 돌려준다(찾기 막대를 닫은 뒤 등).
@@ -764,6 +765,7 @@ impl FerriteApp {
             class_source: None,
             class_asked: (0, 0),
             library: None,
+            history: Default::default(),
             git: Default::default(),
             focus_editor: false,
             settings,
@@ -1238,6 +1240,7 @@ impl FerriteApp {
 
     fn close_tab(&mut self, index: usize) {
         let doc = self.docs.remove(index);
+        self.history.closed(&doc.path);
         if let Some(lang) = doc.lang {
             self.hub.closed(&doc.path, lang);
         }
@@ -1264,6 +1267,31 @@ impl FerriteApp {
         });
         for command in pressed {
             self.run_command(ctx, command);
+        }
+        // 마우스 옆 단추.
+        let [back, forward] = [egui::PointerButton::Extra1, egui::PointerButton::Extra2]
+            .map(|button| ctx.input(|i| i.pointer.button_pressed(button)));
+        if back || forward {
+            self.navigate_history(back);
+        }
+    }
+
+    /// 전에 보던 자리로 돌아가거나 다시 앞으로 간다.
+    fn navigate_history(&mut self, back: bool) {
+        let Some(place) = self.history.go(back) else {
+            self.status = match back {
+                true => "뒤로 갈 자리가 없습니다".into(),
+                false => "앞으로 갈 자리가 없습니다".into(),
+            };
+            return;
+        };
+        self.open_file(place.path.clone());
+        if let Some(i) = self.active.filter(|&i| self.docs[i].path == place.path) {
+            let doc = &mut self.docs[i];
+            let pos = doc.buffer.line_col_to_pos(place.line, place.column);
+            doc.buffer.set_selection(Selection::caret(pos));
+            doc.view.reveal_cursor();
+            self.focus_editor = true;
         }
     }
 
@@ -1325,6 +1353,8 @@ impl FerriteApp {
             Command::Keys => self.keys_window = Some(String::new()),
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
             Command::Definition => self.request_at_cursor(LspRequest::Definition),
+            Command::Back => self.navigate_history(true),
+            Command::Forward => self.navigate_history(false),
             Command::References => self.request_at_cursor(LspRequest::References),
             Command::Format => self.request_at_cursor(LspRequest::Format),
             Command::Rename => self.open_symbol_rename(),
@@ -3084,6 +3114,15 @@ impl FerriteApp {
                             }
                         }
                     }
+                    ui.separator();
+                    for command in [Command::Back, Command::Forward] {
+                        let item = egui::Button::new(command.label())
+                            .shortcut_text(self.keys.text(&ctx, command));
+                        if ui.add(item).clicked() {
+                            ui.close();
+                            self.run_command(&ctx, command);
+                        }
+                    }
                 });
                 ui.menu_button("보기", |ui| {
                     let item = egui::Button::new("단축키 목록")
@@ -4054,7 +4093,9 @@ impl FerriteApp {
         let mut gutter_click = None;
         let mut run_request = None;
         let mut jsconfig_action = None;
-        ui.scope(|ui| {
+        // 창 배치가 바뀌어도(참조·터미널 창이 열리는 등) 스크롤과 포커스가 남게 식별자를 배치와 떼어 둔다.
+        let scope = egui::UiBuilder::new().scope_id(egui::Id::unique("editor"));
+        ui.scope_builder(scope, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("tabs")
                 .show(ui, |ui| {
@@ -4081,6 +4122,8 @@ impl FerriteApp {
                 ui.centered_and_justified(|ui| ui.label("열린 파일이 없습니다"));
                 return;
             };
+            let place = |doc: &Document| crate::nav_history::Place::of(&doc.path, &doc.buffer);
+            self.history.arrive(place(doc));
             if doc.external_change {
                 ui.horizontal(|ui| {
                     ui.colored_label(
@@ -4261,6 +4304,7 @@ impl FerriteApp {
                 (None, None) => None,
             };
             let output = editor_view::show(ui, id, &mut doc.buffer, &mut doc.view, &opts, styler);
+            self.history.stay(place(doc));
             // 언어 확장 강조가 앞 줄을 다 세지 못했으면 다음 프레임에 이어 센다.
             if doc.textmate.as_ref().is_some_and(|t| t.is_pending()) {
                 ui.ctx().request_repaint();
@@ -6602,6 +6646,110 @@ third"
         };
         assert_eq!(tap(600.0, Modifiers::SHIFT), (selected, 1));
         assert_eq!(tap(600.0, Modifiers::NONE), (Selection::caret(end), 1));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 옮겨_온_자리로_뒤로_가고_다시_앞으로_간다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 앱은 실제 경로로 연다(임시 폴더가 링크나 짧은 이름일 수 있다).
+        let [one, two] = ["one.txt", "two.txt"].map(|name| real_path(&dir).join(name));
+        for file in [&one, &two] {
+            fs::write(
+                file,
+                "줄
+"
+                .repeat(100),
+            )
+            .unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(one.clone())));
+        harness.run_ok();
+        let at = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let doc = &app.docs[app.active.unwrap()];
+            let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
+            (doc.name(), line)
+        };
+        let here = |name: &str, line| (name.to_owned(), line);
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_ok();
+        // 화살표로 옮긴 것은 적지 않고, 떠난 자리로는 쓴다.
+        for _ in 0..15 {
+            harness.key_press(Key::ArrowDown);
+            harness.run_ok();
+        }
+        harness
+            .state_mut()
+            .on_debug_notice(crate::debug_ui::DebugNotice::Reveal(one.clone(), 80));
+        harness.run_ok();
+        // 옮겨 온 줄은 화면 가운데에 있다. 아래에 창이 열려도 보던 자리와 포커스가 그대로다.
+        let editor = |h: &Harness<'_, FerriteApp>| {
+            let node = h.get_by_role(egui::accesskit::Role::MultilineTextInput);
+            (node.rect().min, node.is_focused())
+        };
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
+        let before = editor(&harness);
+        let y = before.0.y + row * 80.0;
+        assert!((250.0..450.0).contains(&y), "{y}");
+        dock::show(&mut harness.state_mut().layout, Pane::Problems);
+        harness.run_ok();
+        assert_eq!(editor(&harness), before);
+        assert!(before.1);
+        harness.state_mut().open_file(two.clone());
+        harness.run_ok();
+        assert_eq!(at(&harness), here("two.txt", 0));
+
+        let (back, forward) = match cfg!(target_os = "macos") {
+            true => (
+                (Modifiers::COMMAND, Key::OpenBracket),
+                (Modifiers::COMMAND, Key::CloseBracket),
+            ),
+            false => (
+                (Modifiers::ALT, Key::ArrowLeft),
+                (Modifiers::ALT, Key::ArrowRight),
+            ),
+        };
+        let mut go = |(modifiers, key)| {
+            harness.key_press_modifiers(modifiers, key);
+            harness.run_ok();
+            at(&harness)
+        };
+        assert_eq!(go(back), here("one.txt", 80));
+        assert_eq!(go(back), here("one.txt", 15));
+        assert_eq!(go(back), here("one.txt", 15), "더 없다");
+        assert_eq!(go(forward), here("one.txt", 80));
+        // 마우스 옆 단추.
+        for (button, expected) in [
+            (egui::PointerButton::Extra2, here("two.txt", 0)),
+            (egui::PointerButton::Extra1, here("one.txt", 80)),
+        ] {
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: egui::pos2(500.0, 300.0),
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            harness.run_ok();
+            assert_eq!(at(&harness), expected);
+        }
+        // 닫은 탭의 자리는 적지 않지만, 앞에 적어 둔 자리로 가면 다시 연다.
+        harness.state_mut().request_close_tab(0);
+        harness.run_ok();
+        assert_eq!(at(&harness), here("two.txt", 0));
+        harness.key_press_modifiers(back.0, back.1);
+        harness.run_ok();
+        assert_eq!(at(&harness), here("one.txt", 15));
         drop(harness);
         remove_project(&dir);
     }

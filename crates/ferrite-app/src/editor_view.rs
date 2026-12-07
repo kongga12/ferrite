@@ -49,12 +49,16 @@ pub struct EditorState {
     /// 지금까지 그린 줄 중 가장 넓은 폭. 전체 줄을 재지 않고 가로 스크롤 범위로 쓴다.
     max_width: f32,
     scroll_to_cursor: bool,
+    /// 커서가 화면 밖이면 가운데로 가져온다(앱이 옮긴 자리). 아니면 보일 만큼만 스크롤한다.
+    center: bool,
 }
 
 impl EditorState {
-    /// 다음 프레임에 커서가 보이도록 스크롤한다(찾기 결과로 이동할 때 등).
+    /// 다음 프레임에 커서가 보이도록 스크롤한다(찾기 결과로 이동할 때 등). 화면 밖이던 줄은 앞뒤가 함께 보이게
+    /// 가운데에 둔다.
     pub fn reveal_cursor(&mut self) {
         self.scroll_to_cursor = true;
+        self.center = true;
     }
 }
 
@@ -233,10 +237,13 @@ pub fn show(
             if state.scroll_to_cursor {
                 state.scroll_to_cursor = false;
                 let cursor = cursor_rect(ui, buffer, state, &geom);
-                ui.scroll_to_rect(
-                    cursor.expand2(Vec2::new(char_width * 4.0, row_height)),
-                    None,
-                );
+                let hidden = !screen_view.y_range().contains(cursor.center().y);
+                // 위아래로 반 화면을 붙인 자리가 보이게 하면 커서가 가운데 온다(가로는 그대로 둔다).
+                let margin = match std::mem::take(&mut state.center) && hidden {
+                    true => (viewport.height() / 2.0 - row_height).max(row_height),
+                    false => row_height,
+                };
+                ui.scroll_to_rect(cursor.expand2(Vec2::new(char_width * 4.0, margin)), None);
             }
             let cursor = cursor_rect(ui, buffer, state, &geom);
             if response.has_focus() {
