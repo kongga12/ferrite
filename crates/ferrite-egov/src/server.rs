@@ -164,6 +164,8 @@ impl Server {
                         "positionEncoding": "utf-16",
                         "textDocumentSync": { "openClose": true, "change": 1 },
                         "definitionProvider": true,
+                        // Mapper 인터페이스 메서드의 "구현"은 XML 문장이다(Java 구현 클래스가 없다).
+                        "implementationProvider": true,
                         "completionProvider": { "triggerCharacters": ["{", "#", "\"", "."] },
                         // 컨트롤러의 요청 매핑(엔드포인트). Spring Boot LS가 없는 egov 3.x 프로젝트용이다.
                         "workspaceSymbolProvider": true,
@@ -173,6 +175,9 @@ impl Server {
             }
             "textDocument/definition" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.definition(params) })
+            }
+            "textDocument/implementation" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": self.implementation(params) })
             }
             "textDocument/completion" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.completion(params) })
@@ -430,6 +435,30 @@ impl Server {
         } else {
             self.xml_targets(&path, offset)
         };
+        self.locations(targets)
+    }
+
+    /// Mapper 인터페이스 메서드(선언이나 부르는 자리)의 XML 문장. 그 밖(DAO 문자열 id, 뷰 이름)은 정의 이동이다.
+    fn implementation(&self, params: &Value) -> Value {
+        let Some(path) = document_path(params).filter(|path| is_java(path)) else {
+            return Value::Null;
+        };
+        let (Some(rope), Ok(position)) = (
+            self.open.get(&path),
+            serde_json::from_value::<Position>(params["position"].clone()),
+        ) else {
+            return Value::Null;
+        };
+        let text = rope.to_string();
+        let offset = rope.char_to_byte(from_lsp(rope, position, ENCODING));
+        let Some(target @ Target::Method { .. }) = java::target_at(&text, offset) else {
+            return Value::Null;
+        };
+        self.locations(self.statements(Some(target)))
+    }
+
+    /// 대상들을 LSP 위치 목록으로. 없으면 null.
+    fn locations(&self, targets: Vec<(PathBuf, Range<usize>)>) -> Value {
         // 대상 파일마다 한 번만 읽는다(열려 있으면 편집 중인 내용).
         let mut ropes: HashMap<PathBuf, Rope> = HashMap::new();
         let mut locations = Vec::new();
@@ -516,6 +545,14 @@ impl Server {
             Some(Target::StatementId(name)) => web::view_files(name, &self.views, &self.web_roots),
             _ => Vec::new(),
         };
+        self.statements(target)
+            .into_iter()
+            .chain(views.into_iter().map(|view| (view, 0..0)))
+            .collect()
+    }
+
+    /// 단서가 가리키는 매퍼 문장들.
+    fn statements(&self, target: Option<Target>) -> Vec<(PathBuf, Range<usize>)> {
         let found = match target {
             Some(Target::Method { namespace, name }) => self.index.find(
                 Kind::Statement,
@@ -537,7 +574,6 @@ impl Server {
         found
             .into_iter()
             .filter_map(|(file, def)| Some((file?.clone(), def.range.clone())))
-            .chain(views.into_iter().map(|view| (view, 0..0)))
             .collect()
     }
 

@@ -57,8 +57,13 @@ fn restart_after(previous_crashes: usize, uptime: Duration) -> (usize, Option<Du
 }
 
 /// 여러 서버에 보내 결과를 합치는 요청. 서버마다 아는 것이 달라 모두에게 묻는다
-/// (jdt.ls는 Java, lemminx는 XML 구조, egov 서버는 매퍼 XML ↔ Java).
-const FAN_OUT: [&str; 2] = ["textDocument/definition", "textDocument/completion"];
+/// (jdt.ls는 Java, lemminx는 XML 구조, egov 서버는 매퍼 XML ↔ Java). 구현도 jdt.ls는 구현 클래스를, egov
+/// 서버는 Mapper 인터페이스의 XML 문장을 안다.
+const FAN_OUT: [&str; 3] = [
+    "textDocument/definition",
+    "textDocument/implementation",
+    "textDocument/completion",
+];
 
 /// 여러 서버에 보낸 요청 하나. 모두 답하면 합쳐 주 서버의 응답으로 앱에 돌려준다.
 struct FanOut {

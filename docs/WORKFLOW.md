@@ -3090,8 +3090,19 @@
   - 고침: `Ctrl+F12`(Eclipse 배치는 `Ctrl+Alt+B`)와 코드 메뉴의 "구현으로 이동"이 `textDocument/implementation`을 묻는다. 하나면 가고, 여럿이면 참조 창에 "구현" 목록으로 보인다. 정의 이동의 처리(라이브러리 소스, 디컴파일한 글을 소스로 바꾸기, 열린 라이브러리 안에서 묻기, 뒤로 가기)를 그대로 쓴다.
   - 실제 jdt.ls(1.61.0)로 먼저 본 것: 구현 찾기는 참조·기호 찾기와 달리 프로젝트만 보는 설정(`java.search.scope`)을 따르지 않는다. `List.add`는 JDK 클래스 23개, `Runnable.run`은 398개(4.9초)를 준다. 프로젝트에 구현이 있으면 그것만 보이고, 라이브러리에만 있으면 하나일 때만 그 소스를 연다. 여럿이면 몇 개인지만 알린다.
   - 검증: 실제 Java 앱 시험(`java를_f5로_…`)에 인터페이스의 메서드에서 구현 클래스로 가는 것을 더했다. 단위 시험(라이브러리 위치 여럿 읽기, 단축키 겹침). 실제 앱(Windows 11): Controller의 `boardService.selectBoardList`에서 `BoardServiceImpl`로, `list.add`는 "라이브러리에 23개", 코드 메뉴.
-  - 한계: 라이브러리에만 여럿 있는 구현은 목록으로 보이지 않는다(열지 않은 클래스라 파일이 없다). MyBatis Mapper 인터페이스처럼 Java 구현이 없는 것은 "구현을 찾지 못했습니다"다(XML 문장은 정의 이동으로 간다).
+  - 한계: 라이브러리에만 여럿 있는 구현은 목록으로 보이지 않는다(열지 않은 클래스라 파일이 없다). MyBatis Mapper 인터페이스처럼 Java 구현이 없는 것은 "구현을 찾지 못했습니다"다(XML 문장은 정의 이동으로 간다. 뒤에 백로그 "Mapper의 구현을 XML로"(2026-12-07)에서 XML 문장으로 간다).
   - 확인하지 못한 것: 다른 언어 서버(TypeScript·Go 등)의 구현 찾기, macOS·Linux의 앱 창.
+  - CI: 수동 `ci.yml`(47721224220) `full` 3개 OS 통과. 이 PR은 디버거 쪽 파일을 건드리지 않아 `adapters.yml`이 저절로 돌지 않으므로 손으로 돌려(47724338719) 구현 이동을 더한 실제 Java 앱 시험이 3개 OS에서 통과한 것을 보았다.
+- [x] Mapper의 구현을 XML로(2026-12-07) — 작음
+  - 까닭: MyBatis Mapper 인터페이스에는 Java 구현 클래스가 없고 일은 XML 문장이 한다. 위 "구현으로 이동"에서 `Ctrl+F12`를 누르면 "구현을 찾지 못했습니다"였다.
+  - 고침
+    - egov 서버가 구현 찾기(`textDocument/implementation`)에도 답한다: Mapper 인터페이스 메서드(선언이나 부르는 자리)면 그 XML 문장. DAO 문자열 id와 뷰 이름은 정의 이동에만 둔다.
+    - 앱은 구현 찾기도 정의처럼 여러 서버에 함께 묻고 합친다.
+    - jdt.ls는 구현이 없는 인터페이스 메서드에 선언 자신을 "구현"으로 준다. 다른 서버가 구현을 찾았으면 몸통 없는 선언(`List<X> select(Y y);`)은 뺀다. 그래서 `Ctrl+F12`는 XML 문장으로 바로 가고, `F12`는 전처럼 XML과 인터페이스를 둘 다 보인다.
+  - 검증: egov 서버 시험(Mapper 호출 → XML 문장, DAO 문자열 id는 구현이 아님). 앱 단위 시험(몸통 없는 선언과 부르는 자리 가리기). 실제 앱(Windows 11, jdt.ls + egov 서버): ServiceImpl의 `boardMapper.selectBoardList`에서 `Ctrl+F12`로 `Board_SQL.xml`의 `<select>`로, `Alt+←`로 돌아오기, `F12`는 두 곳 목록.
+  - 함께 본 것(고치지 않음): 파일로 이동(`Ctrl+P`)에 `BoardServiceImpl`을 치면 jdt.ls가 빌드한 `bin/…/BoardServiceImpl.class`가 먼저 골라져 "바이너리 파일은 열 수 없습니다"가 났다(`.java`까지 치면 된다). Eclipse식 프로젝트는 빌드 결과물이 프로젝트 안 `bin`에 생긴다.
+  - 한계: 몸통 없는 선언인지는 그 줄의 글로 가린다(형 + 이름 + `(` … `;`). 여러 줄에 걸친 선언은 가리지 못해 목록에 함께 나온다.
+  - 확인하지 못한 것: iBatis(`sqlMap`) DAO 방식(구현이 아니라 정의 이동으로 간다), macOS·Linux의 앱 창.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

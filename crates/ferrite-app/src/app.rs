@@ -597,6 +597,19 @@ enum LibraryStep {
     Shown,
 }
 
+/// 몸통 없는 메서드 선언(`List<X> select(Y y);`)인지. 인터페이스·추상 메서드다.
+fn is_bodiless_declaration(line: &str) -> bool {
+    // 이름 앞에 반환 형이 있다. 부르는 자리(`list.add(x);`, `run(x);`, `return f(x);`, `new A();`)는 아니다.
+    let Some((head, _)) = line.trim().split_once('(') else {
+        return false;
+    };
+    let words: Vec<&str> = head.split_whitespace().collect();
+    line.trim_end().ends_with(';')
+        && words.len() >= 2
+        && !head.contains(['.', '='])
+        && !matches!(words[0], "return" | "new" | "throw")
+}
+
 /// 디컴파일한 클래스를 다시 묻는 횟수. 묻는 것이 또 일을 만들어도 되풀이하지 않게 한다.
 const CLASS_ASKS: u8 = 10;
 
@@ -2155,6 +2168,21 @@ impl FerriteApp {
                 };
                 if targets.len() > 1 {
                     targets.retain(|t| !here(t));
+                }
+                // jdt.ls는 구현이 없으면 인터페이스의 선언 자신을 준다. 다른 서버가 구현을 찾았으면(Mapper 메서드의
+                // XML 문장) 몸통 없는 선언은 뺀다.
+                if what == "구현" && targets.len() > 1 {
+                    let docs = &self.docs;
+                    let line = |target: &ferrite_lsp::features::Target| {
+                        let path = real_path(&target.path);
+                        let text = match docs.iter().find(|d| d.path == path) {
+                            Some(doc) => doc.buffer.rope().to_string(),
+                            None => std::fs::read_to_string(&path).unwrap_or_default(),
+                        };
+                        let line = text.lines().nth(target.range.start.line as usize);
+                        line.unwrap_or_default().trim_end().to_owned()
+                    };
+                    targets.retain(|t| !is_bodiless_declaration(&line(t)));
                 }
                 match targets.len() {
                     // 라이브러리에 여럿이면(JDK의 `List`를 구현한 클래스 수십 개 등) 열지 않는다. 구현 찾기는
@@ -6685,6 +6713,25 @@ third"
         assert_eq!(tap(600.0, Modifiers::NONE), (Selection::caret(end), 1));
         drop(harness);
         remove_project(&dir);
+    }
+
+    #[test]
+    fn 몸통_없는_메서드_선언을_가린다() {
+        assert!(is_bodiless_declaration(
+            "    List<String> selectBoardList(String title);"
+        ));
+        assert!(is_bodiless_declaration("abstract int size() ;"));
+        for line in [
+            "    public List<String> selectBoardList(String title) {",
+            "        return mapper.select(title);",
+            "        int n = size();",
+            "        list.add(title);",
+            "        run(title);",
+            "        throw new IllegalStateException(e);",
+            "<select id=\"selectBoardList\" resultType=\"string\">",
+        ] {
+            assert!(!is_bodiless_declaration(line), "{line}");
+        }
     }
 
     #[test]
