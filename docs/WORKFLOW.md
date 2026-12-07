@@ -3103,6 +3103,12 @@
   - 함께 본 것(고치지 않음): 파일로 이동(`Ctrl+P`)에 `BoardServiceImpl`을 치면 jdt.ls가 빌드한 `bin/…/BoardServiceImpl.class`가 먼저 골라져 "바이너리 파일은 열 수 없습니다"가 났다(`.java`까지 치면 된다). Eclipse식 프로젝트는 빌드 결과물이 프로젝트 안 `bin`에 생긴다.
   - 한계: 몸통 없는 선언인지는 그 줄의 글로 가린다(형 + 이름 + `(` … `;`). 여러 줄에 걸친 선언은 가리지 못해 목록에 함께 나온다.
   - 확인하지 못한 것: iBatis(`sqlMap`) DAO 방식(구현이 아니라 정의 이동으로 간다), macOS·Linux의 앱 창.
+  - CI: 수동 `ci.yml`(47728612523) `full` 3개 OS 통과.
+- [x] 빌드 결과물을 파일로 이동·파일에서 찾기에서 빼기(2026-12-07) — 작음
+  - 까닭: 위 "Mapper의 구현을 XML로"에서 본 것. `.gitignore`가 없는 Eclipse식 egov 프로젝트(SVN 등)에서 jdt.ls가 빌드한 `bin/…/*.class`가 파일로 이동(`Ctrl+P`)에서 `.java`보다 먼저 골라져 "바이너리 파일은 열 수 없습니다"가 났다. `bin`에는 매퍼 XML 사본도 생겨 파일에서 찾기에 같은 문장이 두 번 나올 수 있다. 전에는 `.git`·`node_modules`·`target`만 늘 뺐다.
+  - 고침(`project_search.rs`): 루트와 그 아래 두 단계의 프로젝트에서 빌드 결과물 폴더를 찾아 뺀다. Eclipse `.classpath`의 출력 폴더(`kind="output"`의 `path`, 소스 폴더마다 준 `output`. `WebContent/WEB-INF/classes`처럼 깊어도 된다)와 `build.gradle(.kts)` 옆의 `build`. 이름만 보고 빼지는 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다. egov 서버의 색인은 따로 `bin`·`build`·`out`을 이름으로 뺀다).
+  - 검증: 단위 시험(루트의 출력과 소스 폴더별 출력, 하위 모듈의 `WEB-INF/classes`, Gradle `build`, 빌드 결과물이 아닌 `tools/bin`·`docs/build`는 남김, 깨진 `.classpath`). 실제 앱(Windows 11): jdt.ls가 `bin`에 `.class`와 매퍼 XML 사본을 만든 뒤 `Ctrl+P`의 `Board`가 소스 둘만 보이고, 파일에서 찾기가 소스 둘에서만 찾았다.
+  - 한계: 두 단계보다 깊은 모듈의 출력 폴더, 다른 도구의 출력 폴더(`out` 등)는 보지 않는다(`.gitignore`가 있으면 그것을 따른다). 프로젝트 창의 트리에는 그대로 보인다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
