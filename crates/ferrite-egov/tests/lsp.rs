@@ -235,6 +235,19 @@ fn 매퍼_xml과_java_사이를_정의로_이동하고_xml_문장이_없는_메�
         [("Board_SQL.xml".to_owned(), 1)],
         "DAO 문자열 id → iBatis 문장"
     );
+    // 구현 찾기: Mapper 메서드는 XML 문장, DAO 문자열 id는 아니다(정의 이동이다).
+    let implementation = |lsp: &mut LanguageServer, needle: &str| {
+        let rope = Rope::from_str(service_text);
+        let char_idx = rope.byte_to_char(service_text.find(needle).unwrap() + 1);
+        let params = position_params(&service, &rope, char_idx, encoding).unwrap();
+        let id = lsp.request("textDocument/implementation", params);
+        response(lsp, id)
+    };
+    assert_eq!(
+        lines_of(&implementation(&mut lsp, "selectSampleList")),
+        [("Sample_SQL.xml".to_owned(), 1)]
+    );
+    assert!(implementation(&mut lsp, "Board.selectBoard").is_null());
 
     let mapper_text = fs::read_to_string(&mapper_java).unwrap();
     lsp.did_open(&mapper_java, "java", 1, &mapper_text);
