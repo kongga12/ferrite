@@ -218,10 +218,16 @@ pub fn parse_locations(result: &Value) -> Vec<Target> {
 
 /// 정의 응답에 든 첫 라이브러리·JDK 클래스(jdt.ls의 `jdt:` 주소)와 그 안의 범위. 범위는 선언 전체다.
 pub fn parse_library_location(result: &Value) -> Option<(String, LspRange)> {
+    parse_library_locations(result).into_iter().next()
+}
+
+/// 위치 응답에 든 라이브러리·JDK 클래스(`jdt:` 주소)들.
+pub fn parse_library_locations(result: &Value) -> Vec<(String, LspRange)> {
     locations(result)
         .into_iter()
-        .find(|l| l.uri.as_str().starts_with("jdt:"))
+        .filter(|l| l.uri.as_str().starts_with("jdt:"))
         .map(|l| (l.uri.as_str().to_owned(), l.range))
+        .collect()
 }
 
 fn locations(result: &Value) -> Vec<Location> {
@@ -464,6 +470,8 @@ mod tests {
         let file = json!([{ "uri": "file:///C:/a/B.java", "range": range }]);
         assert_eq!(parse_library_location(&file), None);
         assert_eq!(parse_library_location(&Value::Null), None);
+        let mixed = json!([{ "uri": uri, "range": range }, { "uri": "file:///C:/a/B.java", "range": range }, { "uri": uri, "range": range }]);
+        assert_eq!(parse_library_locations(&mixed).len(), 2);
     }
 
     #[test]
