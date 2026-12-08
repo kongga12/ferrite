@@ -3203,6 +3203,12 @@
   - 고침: 이름으로 빼는 폴더를 `.git`·`.gradle`·`node_modules`·`target`으로 줄이고, 나머지는 파일 목록·트리와 같은 `project_search::build_outputs`로 뺀다. Linux의 폴더마다 감시도 빌드 결과물 아래로 들어가지 않는다. 바뀐 것에 설정 파일(`OUTPUT_CONFIGS`)이 있으면 결과물 폴더를 다시 구한다.
   - 검증: 시험 `프로젝트의_바뀐_파일을_모으고_빌드_결과물은_뺀다`(실제 파일 감시)에 출력 폴더를 `gen`으로 바꾼 Gradle 프로젝트를 더했다. `gen`·`target`의 바뀜은 오지 않고 `tools/bin/run.sh`·`docs/build/guide.md`는 오며, `.classpath`를 쓴 뒤에는 그 출력 폴더 `classes`의 바뀜이 오지 않는다. 고침 세 곳(이름 줄이기, 결과물로 빼기, 다시 구하기)을 하나씩 빼면 저마다 깨진다. 실제 앱에서 언어 서버가 받은 알림은 확인하지 못했다(로컬에 그 언어 서버가 없다).
   - 한계: Python `build/`·TypeScript `out/`처럼 `build_outputs`가 모르는 출력 폴더는 이제 감시하고 알린다(Linux는 그만큼 감시 수가 는다). 설정 파일과 같은 묶음에 온 새 출력 폴더의 바뀜은 한 번 지나갈 수 있다.
+  - CI: 수동 `ci.yml`(48010026280) `full` 3개 OS 통과(실제 파일 감시 시험 ok, Linux의 폴더마다 감시 포함).
+- [x] tsconfig의 outDir도 빌드 결과물로(2026-12-08) — 작음
+  - 까닭: TypeScript가 컴파일해 내는 폴더(`compilerOptions.outDir`, 흔히 `dist`·`out`)를 빌드 결과물로 몰라, 그 `.js` 사본이 파일로 이동·찾기에 섞이고 트리에서 흐리지 않았으며 프로젝트 감시(위 항목)도 그 바뀜을 언어 서버에 알렸다.
+  - 고침(`project_search.rs`): `ts_output`이 루트와 그 아래 두 단계의 tsconfig.json을 주석·끝 쉼표째 읽어(`jsonc::strip`) `outDir`을 빌드 결과물로 더한다(`.`이면 빼지 않는다). `OUTPUT_CONFIGS`에 tsconfig.json을 더해 트리·감시가 바뀌면 다시 구한다.
+  - 검증: 단위 시험 `파일_목록은_tsconfig의_outdir를_뺀다`(주석·끝 쉼표가 있는 tsconfig의 `out`은 빼고, tsconfig 없는 `docs/out`은 둔다. 고침을 빼면 깨진다). 실제 앱(Windows 11): tsconfig.json의 `outDir`이 `./dist`인 폴더를 열자 `dist`만 흐렸다. 실제 `tsc`로 컴파일하지는 않았다(로컬에 없다).
+  - 한계: `extends`로 물려받은 `outDir`, tsconfig.json이 아닌 이름(`tsconfig.build.json`)은 모른다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

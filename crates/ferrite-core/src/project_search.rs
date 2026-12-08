@@ -28,8 +28,9 @@ const CONTEXT_CHARS: usize = 40;
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
 /// `build_outputs`가 읽는 설정 파일. 이것이 바뀌면 빌드 결과물 폴더를 다시 구한다.
-pub const OUTPUT_CONFIGS: [&str; 9] = [
+pub const OUTPUT_CONFIGS: [&str; 10] = [
     ".classpath",
+    "tsconfig.json",
     "pom.xml",
     "Cargo.toml",
     "build.gradle",
@@ -42,7 +43,7 @@ pub const OUTPUT_CONFIGS: [&str; 9] = [
 ];
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
-/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`(Maven `<build><directory>`·Gradle `buildDir`로 바꿨으면 그 폴더), CMake의 `build`와 프리셋의
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`(Maven `<build><directory>`·Gradle `buildDir`로 바꿨으면 그 폴더), TypeScript tsconfig.json의 `outDir`, CMake의 `build`와 프리셋의
 /// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
@@ -82,6 +83,12 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
             .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
         {
             outputs.push(dir.join(gradle_output(&script)));
+        }
+        if let Some(out) = std::fs::read_to_string(dir.join("tsconfig.json"))
+            .ok()
+            .and_then(|text| ts_output(&text))
+        {
+            outputs.push(dir.join(out));
         }
         if dir.join("CMakeLists.txt").is_file() {
             outputs.extend(crate::cmake::binary_dirs(&dir));
@@ -132,6 +139,20 @@ pub(crate) fn gradle_output(script: &str) -> String {
         })
         .last()
         .map_or_else(|| "build".to_owned(), |c| c[1].to_owned())
+}
+
+/// TypeScript가 컴파일해 내는 폴더(프로젝트 기준): tsconfig.json(주석·끝 쉼표 허용)의 `compilerOptions.outDir`.
+/// 없거나 프로젝트 폴더 자체(`.`)면 None. `extends`로 물려받은 값은 모른다.
+fn ts_output(text: &str) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(&crate::jsonc::strip(text)).ok()?;
+    let out = config
+        .get("compilerOptions")?
+        .get("outDir")?
+        .as_str()?
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    (!out.is_empty() && out != ".").then(|| out.to_owned())
 }
 
 /// `.classpath`의 출력 폴더들(프로젝트 기준 경로): `kind="output"`의 `path`와 소스 폴더의 `output`.
@@ -619,6 +640,34 @@ mod tests {
         assert_eq!(
             files,
             ["api/build.gradle.kts", "api/build/notes.md", "web/pom.xml"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_tsconfig의_outdir를_뺀다() {
+        assert_eq!(
+            ts_output(r#"{"compilerOptions": {"outDir": "./dist/"}}"#).as_deref(),
+            Some("dist")
+        );
+        assert_eq!(ts_output(r#"{"compilerOptions": {"outDir": "."}}"#), None);
+        assert_eq!(ts_output(r#"{"compilerOptions": {"strict": true}}"#), None);
+        assert_eq!(ts_output("{깨진"), None);
+        let root = temp("ts-outputs");
+        // tsconfig.json은 주석과 끝 쉼표를 쓴다.
+        write(
+            &root,
+            "web/tsconfig.json",
+            "{\n  // 출력\n  \"compilerOptions\": {\"outDir\": \"./out\",},\n}\n".as_bytes(),
+        );
+        write(&root, "web/src/app.ts", b"");
+        write(&root, "web/out/app.js", b"");
+        // tsconfig가 없는 폴더의 `out`은 둔다.
+        write(&root, "docs/out/guide.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            ["docs/out/guide.md", "web/src/app.ts", "web/tsconfig.json"]
         );
         fs::remove_dir_all(&root).unwrap();
     }
