@@ -4,8 +4,8 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use ignore::overrides::OverrideBuilder;
 use ignore::{WalkBuilder, WalkState};
@@ -42,7 +42,7 @@ pub const OUTPUT_CONFIGS: [&str; 9] = [
 ];
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
-/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`, CMake의 `build`와 프리셋의
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`(Maven `<build><directory>`·Gradle `buildDir`로 바꿨으면 그 폴더), CMake의 `build`와 프리셋의
 /// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
@@ -72,23 +72,66 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
             outputs.extend(classpath_outputs(&text).into_iter().map(|o| dir.join(o)));
         }
-        if ["pom.xml", "Cargo.toml"]
-            .iter()
-            .any(|f| dir.join(f).is_file())
-        {
+        if let Ok(pom) = std::fs::read_to_string(dir.join("pom.xml")) {
+            outputs.push(dir.join(maven_output(&pom)));
+        } else if dir.join("Cargo.toml").is_file() {
             outputs.push(dir.join("target"));
         }
-        if ["build.gradle", "build.gradle.kts"]
+        if let Some(script) = ["build.gradle", "build.gradle.kts"]
             .iter()
-            .any(|f| dir.join(f).is_file())
+            .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
         {
-            outputs.push(dir.join("build"));
+            outputs.push(dir.join(gradle_output(&script)));
         }
         if dir.join("CMakeLists.txt").is_file() {
             outputs.extend(crate::cmake::binary_dirs(&dir));
         }
     }
     outputs
+}
+
+/// Maven의 출력 폴더(프로젝트 기준): `<build>` 바로 아래의 `<directory>`, 없으면 `target`. `${project.basedir}` 외의
+/// 속성을 쓰면 값을 모르니 `target`으로 둔다(`<resources>` 안의 `<directory>`는 소스 폴더다).
+fn maven_output(pom: &str) -> String {
+    roxmltree::Document::parse(pom)
+        .ok()
+        .and_then(|doc| {
+            let build = doc
+                .root_element()
+                .children()
+                .find(|n| n.has_tag_name("build"))?;
+            let dir = build
+                .children()
+                .find(|n| n.has_tag_name("directory"))?
+                .text()?
+                .trim();
+            let dir = ["${project.basedir}", "${basedir}"]
+                .iter()
+                .find_map(|base| dir.strip_prefix(base))
+                .unwrap_or(dir)
+                .trim_start_matches(['/', '\\']);
+            (!dir.is_empty() && !dir.contains("${")).then(|| dir.to_owned())
+        })
+        .unwrap_or_else(|| "target".to_owned())
+}
+
+/// Gradle 스크립트가 출력 폴더를 바꾸는 줄: `buildDir = 'out'`, `layout.buildDirectory = file("out")`,
+/// `layout.buildDirectory.set(layout.projectDirectory.dir("out"))`. 따옴표 안에 `$`가 있으면(변수) 맞지 않는다.
+static GRADLE_BUILD_DIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*(?:project\.)?(?:buildDir|layout\.buildDirectory)\s*(?:=|\.set\s*\()[^\n"']*["']([^"'$\n]+)["']"#).unwrap()
+});
+
+/// Gradle의 출력 폴더(프로젝트 기준): 위 꼴의 한 줄, 없으면 `build`. 루트 프로젝트 기준의 값(`rootProject`·`rootDir`)은
+/// 모르니 `build`로 둔다.
+fn gradle_output(script: &str) -> String {
+    GRADLE_BUILD_DIR
+        .captures_iter(script)
+        .filter(|c| {
+            let line = c.get(0).map_or("", |m| m.as_str());
+            !line.contains("rootProject") && !line.contains("rootDir")
+        })
+        .last()
+        .map_or_else(|| "build".to_owned(), |c| c[1].to_owned())
 }
 
 /// `.classpath`의 출력 폴더들(프로젝트 기준 경로): `kind="output"`의 `path`와 소스 폴더의 `output`.
@@ -509,6 +552,74 @@ mod tests {
             ]
         );
         assert_eq!(classpath_outputs("<깨진"), Vec::<String>::new());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 바꾼_출력_폴더를_읽는다() {
+        let pom = |build: &str| maven_output(&format!("<project><build>{build}</build></project>"));
+        // `<resources>` 안의 `<directory>`는 소스 폴더다.
+        assert_eq!(
+            pom(
+                "<directory>out</directory><resources><resource><directory>res</directory></resource></resources>"
+            ),
+            "out"
+        );
+        assert_eq!(
+            pom("<resources><resource><directory>res</directory></resource></resources>"),
+            "target"
+        );
+        assert_eq!(
+            pom("<directory>${project.basedir}/out/mvn</directory>"),
+            "out/mvn"
+        );
+        assert_eq!(pom("<directory>${custom.dir}/x</directory>"), "target");
+        assert_eq!(maven_output("<깨진"), "target");
+        for (script, output) in [
+            ("buildDir = 'out'", "out"),
+            ("project.buildDir = file(\"out/gradle\")", "out/gradle"),
+            ("layout.buildDirectory = file(\"out\")", "out"),
+            (
+                "layout.buildDirectory.set(layout.projectDirectory.dir(\"gen\"))",
+                "gen",
+            ),
+            // 변수·루트 기준·주석·읽기만 하는 줄은 모른다.
+            ("buildDir = \"$rootDir/out\"", "build"),
+            (
+                "layout.buildDirectory = rootProject.layout.buildDirectory.dir(\"sub\")",
+                "build",
+            ),
+            ("// buildDir = 'old'", "build"),
+            (
+                "tasks.register<Copy>(\"dist\") { from(buildDir); into(\"dist\") }",
+                "build",
+            ),
+        ] {
+            assert_eq!(gradle_output(script), output, "{script}");
+        }
+    }
+
+    #[test]
+    fn 파일_목록은_바꾼_출력_폴더를_빼고_쓰지_않는_기본_폴더는_둔다() {
+        let root = temp("custom-outputs");
+        write(
+            &root,
+            "api/build.gradle.kts",
+            b"layout.buildDirectory = file(\"out\")\n",
+        );
+        write(&root, "api/out/classes/A.class", b"");
+        write(&root, "api/build/notes.md", b"");
+        write(
+            &root,
+            "web/pom.xml",
+            b"<project><build><directory>bin</directory></build></project>",
+        );
+        write(&root, "web/bin/classes/B_SQL.xml", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            ["api/build.gradle.kts", "api/build/notes.md", "web/pom.xml"]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
