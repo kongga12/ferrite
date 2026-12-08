@@ -3184,6 +3184,7 @@
   - 고침: `build_outputs`가 Cargo.toml이 있는 프로젝트 폴더의 `target`도 더하고, `OUTPUT_CONFIGS`에 Cargo.toml을 더했다.
   - 검증: 트리 시험 `빌드_결과물_폴더와_그_안을_가린다`에 Cargo.toml을 둔 루트의 `target/debug/build`는 흐리고 `src`는 두는 것을 더했다. 고침을 빼면 깨진다. 실제 앱(Windows 11): Cargo.toml·`src`·`target`이 있는 폴더를 열자 `target`만 흐렸다.
   - 한계: `CARGO_TARGET_DIR`·`.cargo/config.toml`의 `build.target-dir`로 옮긴 폴더는 모른다. 작업 공간의 멤버 크레이트 폴더에도 (없는) `target`을 더하지만 해는 없다.
+  - CI 고침: 수동 `ci.yml`(47971295080) `full` ubuntu에서 이 변경과 상관없는 `gradle_홈이_한글_경로면…`이 Maven Central 429로 깨졌다(위 C·C++ 테스트 항목의 #223과 같다). 이 시험은 `GRADLE_USER_HOME`을 빈 한글 폴더로 바꿔 CI가 `~/.gradle/gradle.properties`에 둔 받기 재시도 설정(`max.retries=6`)을 읽지 않았다. 그 홈에도 같은 설정을 쓴다. 로컬(Windows, Gradle 9.2)에서 그대로 통과한다. 429가 재시도로 넘어가는지는 CI가 다시 429를 받아야 확인된다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
