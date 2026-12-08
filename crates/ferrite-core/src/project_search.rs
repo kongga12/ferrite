@@ -28,9 +28,10 @@ const CONTEXT_CHARS: usize = 40;
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
 /// `build_outputs`가 읽는 설정 파일. 이것이 바뀌면 빌드 결과물 폴더를 다시 구한다.
-pub const OUTPUT_CONFIGS: [&str; 8] = [
+pub const OUTPUT_CONFIGS: [&str; 9] = [
     ".classpath",
     "pom.xml",
+    "Cargo.toml",
     "build.gradle",
     "build.gradle.kts",
     "CMakeLists.txt",
@@ -41,7 +42,7 @@ pub const OUTPUT_CONFIGS: [&str; 8] = [
 ];
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
-/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven의 `target`, Gradle의 `build`, CMake의 `build`와 프리셋의
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`, CMake의 `build`와 프리셋의
 /// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
@@ -71,7 +72,10 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
             outputs.extend(classpath_outputs(&text).into_iter().map(|o| dir.join(o)));
         }
-        if dir.join("pom.xml").is_file() {
+        if ["pom.xml", "Cargo.toml"]
+            .iter()
+            .any(|f| dir.join(f).is_file())
+        {
             outputs.push(dir.join("target"));
         }
         if ["build.gradle", "build.gradle.kts"]
