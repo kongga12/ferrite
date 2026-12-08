@@ -5025,6 +5025,7 @@ mod tests {
         fs::create_dir_all(dir.join("native")).unwrap();
         fs::write(dir.join("native/CMakeLists.txt"), "").unwrap();
         fs::create_dir_all(dir.join("native/cmake-build-debug")).unwrap();
+        fs::create_dir_all(dir.join("lib/build")).unwrap();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
@@ -5062,6 +5063,16 @@ mod tests {
         assert!(
             run_until(&mut harness, |app| built(app, "native/cmake-build-debug")),
             "구성한 빌드 폴더를 알아보지 않음"
+        );
+        // 펼치지 않은 하위 프로젝트에 생긴 설정은 감시에 안 잡혀도 펼칠 때 알아본다.
+        fs::write(dir.join("lib/build.gradle"), "").unwrap();
+        for _ in 0..10 {
+            harness.step();
+        }
+        harness.get_by_label("lib").click();
+        assert!(
+            run_until(&mut harness, |app| built(app, "lib/build")),
+            "펼친 하위 프로젝트의 build.gradle을 읽지 않음"
         );
         // 감시가 폴더를 쥐고 있으면 Windows에서 지우지 못한다.
         drop(harness);
