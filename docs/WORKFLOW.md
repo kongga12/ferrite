@@ -3191,6 +3191,12 @@
   - 고침(`project_search.rs`): `maven_output`이 `<build>` 바로 아래의 `<directory>`를 읽는다(`<resources>` 안의 것은 소스 폴더라 보지 않는다. `${project.basedir}`·`${basedir}`는 풀고, 다른 속성이면 `target`). `gradle_output`이 줄 처음의 `buildDir = '…'`·`layout.buildDirectory = file("…")`·`.set(….dir("…"))` 꼴을 읽는다(따옴표 안에 `$` 변수가 있거나 `rootProject`·`rootDir` 기준이면 `build`).
   - 검증: 단위 시험 `바꾼_출력_폴더를_읽는다`(Maven 4꼴과 깨진 XML, Gradle 4꼴과 모르는 4꼴), `파일_목록은_바꾼_출력_폴더를_빼고_쓰지_않는_기본_폴더는_둔다`(고침을 빼면 깨진다). 실제 Gradle 9.2: `layout.buildDirectory = file("out")`인 프로젝트를 `gradle compileJava`하자 `out/classes/java/main`에 `.class`가 생겼고, 실제 앱(Windows 11)이 그 `out`만 흐렸다.
   - 한계: 스크립트를 돌리지 않고 글자만 읽으므로 변수·함수·`allprojects`/`subprojects` 블록·init 스크립트로 바꾼 폴더는 모른다. Maven은 부모 POM에서 물려받은 `<directory>`를 모른다. 테스트 보고서는 여전히 `build/test-results`·`target/surefire-reports`에서 찾는다(이 항목은 트리·파일 목록만 다룬다).
+  - CI: 수동 `ci.yml`(47984257878) `full` 3개 OS 통과(새 단위 시험 둘 ok).
+- [x] 바꾼 출력 폴더의 테스트 보고서(2026-12-08) — 작음
+  - 까닭: 테스트 보고서 찾기가 폴더 이름을 보았다(Gradle은 `build/test-results`, Maven 모듈 이름은 `target/surefire-reports`, 표시 이름의 소스는 `build`·`target` 위 프로젝트). Gradle `layout.buildDirectory = file("out")`인 프로젝트는 테스트를 돌려도 결과 트리가 "보고서가 없다"고 비었고, Maven `<build><directory>`를 바꾼 모듈은 결과에 모듈 이름이 붙지 않았다.
+  - 고침(`test_report.rs`): `output_owner`가 출력 폴더의 프로젝트를 준다. 이름이 `build`(Gradle)·`target`(Maven)이면 그 위 폴더(전처럼. 빌드 스크립트 없는 하위 프로젝트도 맞는다), 아니면 위 세 단계 안에서 `project_search`의 `gradle_output`·`maven_output`이 그 폴더를 출력으로 읽는 프로젝트다. 보고서 찾기(`report_files`), 작업(`gradle_task`), 모듈(`maven_module`), 표시 이름의 소스(`display_names`)가 이것을 쓴다.
+  - 검증: 단위 시험 `출력_폴더를_바꾼_프로젝트의_보고서를_찾고_작업과_모듈을_읽는다`(루트 `buildDir = 'out'`은 `:test`, 하위 `layout.buildDirectory = file("out/gradle")`은 `:app:test`, Maven `<directory>bin</directory>`은 모듈 `web`). 실제 도구(`test_tools`) `gradle_출력_폴더를_바꾼_프로젝트의_보고서를_읽고_실패만_다시`: Gradle 9.2가 `app/out/test-results`에 보고서를 남기고(`app/build`는 없다) 결과를 읽어 실패 줄로 가고 실패만 다시 돈다(로컬 Windows). 고침을 빼면 둘 다 "보고서가 없음"으로 깨진다. 실제 앱(Windows 11): 출력 폴더를 `out`으로 바꾼 Gradle 프로젝트에서 커서의 테스트 돌리기(`Ctrl+Shift+F10`)가 결과 트리에 통과 1·실패 1을 보였다.
+  - 한계: 출력 폴더를 읽는 한계는 위 항목과 같다(글로만 읽는다). 이름이 `build`·`target`인 폴더는 스크립트가 다른 폴더를 적었어도 전처럼 보고서 자리로 본다(이번 실행보다 오래된 보고서는 시각으로 거른다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

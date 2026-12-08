@@ -1976,6 +1976,99 @@ fn gradle_test_보고서와_실패만_다시() {
 }
 
 #[test]
+#[ignore = "출력 폴더를 바꾼 Gradle 프로젝트의 JUnit 5 테스트를 돌린다(의존성을 받는다). Java 17 이상과 gradle이 필요하다"]
+fn gradle_출력_폴더를_바꾼_프로젝트의_보고서를_읽고_실패만_다시() {
+    if !require("gradle --version") {
+        return;
+    }
+    let root = gradle_project(
+        "gradle-custom-out",
+        &[(
+            "app",
+            "plugins {
+    java
+}
+
+layout.buildDirectory = file(\"out\")
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation(\"org.junit.jupiter:junit-jupiter:5.11.4\")
+    testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+",
+        )],
+    );
+    let java = root.join("app/src/test/java/com/example/board");
+    std::fs::create_dir_all(&java).unwrap();
+    std::fs::write(
+        java.join("CalcTest.java"),
+        "package com.example.board;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.Test;
+
+class CalcTest {
+    @Test
+    void adds() {
+        assertEquals(3, 1 + 2);
+    }
+
+    @Test
+    void addsWrong() {
+        assertEquals(4, 1 + 2);
+    }
+}
+",
+    )
+    .unwrap();
+    let command = "gradle test";
+    let since = SystemTime::now();
+    let (ok, _) = run(
+        &root,
+        &test_report::with_report(Tool::Gradle, command, &root),
+    );
+    assert!(!ok);
+    // 보고서는 `app/build`가 아니라 `app/out/test-results`에 남는다.
+    assert!(root.join("app/out/test-results/test").is_dir());
+    assert!(!root.join("app/build").exists());
+    let cases = junit(Tool::Gradle, &root, &root, since);
+    assert_eq!(
+        outcomes(&cases),
+        [
+            ("adds()".to_owned(), Outcome::Passed),
+            ("addsWrong()".to_owned(), Outcome::Failed),
+        ]
+    );
+    let wrong = cases.iter().find(|c| c.name == "addsWrong()").unwrap();
+    assert_eq!(wrong.task.as_deref(), Some(":app:test"));
+    assert_eq!(
+        test_line(&root, &root, wrong),
+        (java.join("CalcTest.java"), 15)
+    );
+    let since = SystemTime::now();
+    let (ok, _) = run(
+        &root,
+        &test_report::rerun(Tool::Gradle, command, &failed(&cases)).unwrap(),
+    );
+    assert!(!ok);
+    assert_eq!(
+        outcomes(&junit(Tool::Gradle, &root, &root, since)),
+        [("addsWrong()".to_owned(), Outcome::Failed)],
+        "실패한 것만 다시"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "Gradle로 묶음만 돌리게 한 JUnit 5 테스트를 돌린다(의존성을 받는다). Java 17 이상과 gradle이 필요하다"]
 fn gradle_묶음만_돌리는_설정은_실패만_다시가_테스트를_찾지_못한_것을_알아본다() {
     if !require("gradle --version") {

@@ -2184,3 +2184,48 @@ fn 사람에게_보일_출력에서_cargo와_ctest의_json을_뺀다() {
         "   Compiling demo\nbuilt\n{\n  \"other\" : 1\n}\n{\nno end"
     );
 }
+
+#[test]
+fn 출력_폴더를_바꾼_프로젝트의_보고서를_찾고_작업과_모듈을_읽는다() {
+    // Gradle 루트는 `buildDir`을, 하위 프로젝트는 `layout.buildDirectory`를 바꿨다. Maven 모듈은 `<build><directory>`.
+    let root = std::env::temp_dir().join(format!("ferrite-custom-reports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let file = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    file("settings.gradle", "include 'app'");
+    file("build.gradle", "buildDir = 'out'\n");
+    file(
+        "app/build.gradle.kts",
+        "layout.buildDirectory = file(\"out/gradle\")\n",
+    );
+    let top = file("out/test-results/test/TEST-x.xml", GRADLE);
+    let app = file("app/out/gradle/test-results/test/TEST-y.xml", GRADLE);
+    file(
+        "web/pom.xml",
+        "<project><artifactId>web</artifactId><build><directory>bin</directory></build></project>",
+    );
+    let maven = file(
+        "web/bin/surefire-reports/TEST-com.example.board.CalcTest.xml",
+        SUREFIRE,
+    );
+    let before = SystemTime::now() - Duration::from_secs(60);
+    let none = Path::new("/없는/폴더");
+    let mut gradle = report_files(Tool::Gradle, &root, none, before);
+    gradle.sort();
+    assert_eq!(gradle, [app.clone(), top.clone()]);
+    assert_eq!(
+        report_files(Tool::Maven, &root, none, before),
+        std::slice::from_ref(&maven)
+    );
+    assert_eq!(read_report(&top).unwrap()[0].task.as_deref(), Some(":test"));
+    assert_eq!(
+        read_report(&app).unwrap()[0].task.as_deref(),
+        Some(":app:test")
+    );
+    assert_eq!(read_report(&maven).unwrap()[0].task.as_deref(), Some("web"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
