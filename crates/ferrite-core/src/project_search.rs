@@ -92,7 +92,7 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
 
 /// Maven의 출력 폴더(프로젝트 기준): `<build>` 바로 아래의 `<directory>`, 없으면 `target`. `${project.basedir}` 외의
 /// 속성을 쓰면 값을 모르니 `target`으로 둔다(`<resources>` 안의 `<directory>`는 소스 폴더다).
-fn maven_output(pom: &str) -> String {
+pub(crate) fn maven_output(pom: &str) -> String {
     roxmltree::Document::parse(pom)
         .ok()
         .and_then(|doc| {
@@ -123,7 +123,7 @@ static GRADLE_BUILD_DIR: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Gradle의 출력 폴더(프로젝트 기준): 위 꼴의 한 줄, 없으면 `build`. 루트 프로젝트 기준의 값(`rootProject`·`rootDir`)은
 /// 모르니 `build`로 둔다.
-fn gradle_output(script: &str) -> String {
+pub(crate) fn gradle_output(script: &str) -> String {
     GRADLE_BUILD_DIR
         .captures_iter(script)
         .filter(|c| {

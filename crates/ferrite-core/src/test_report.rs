@@ -750,11 +750,7 @@ fn display_names(path: &Path, gradle: bool, cases: &mut [Case]) {
     let name_display =
         |case: &Case| gradle && !case.name.is_empty() && !GRADLE_METHOD.is_match(&case.name);
     let is_display = |case: &Case| !in_report(&case.suite) || name_display(case);
-    let Some(project) = path
-        .ancestors()
-        .find(|a| a.file_name().is_some_and(|n| n == "build" || n == "target"))
-        .and_then(Path::parent)
-    else {
+    let Some(project) = path.ancestors().find_map(|a| output_owner(a, gradle)) else {
         return;
     };
     let (package, simple) = top.rsplit_once('.').unwrap_or(("", top));
@@ -853,6 +849,27 @@ fn display_names(path: &Path, gradle: bool, cases: &mut [Case]) {
     }
 }
 
+/// 빌드 출력 폴더(Gradle `build`, Maven `target`, 또는 스크립트가 바꾼 폴더)를 가진 프로젝트 폴더. 바꾼 폴더는
+/// 위 세 단계 안에서 `build.gradle(.kts)`·pom.xml이 그 폴더를 출력으로 적은 프로젝트다(`project_search`와 같게 읽는다).
+fn output_owner(output: &Path, gradle: bool) -> Option<&Path> {
+    if output.file_name()? == if gradle { "build" } else { "target" } {
+        return output.parent();
+    }
+    output.ancestors().skip(1).take(3).find(|project| {
+        let custom = if gradle {
+            ["build.gradle", "build.gradle.kts"]
+                .iter()
+                .find_map(|f| std::fs::read_to_string(project.join(f)).ok())
+                .map(|script| crate::project_search::gradle_output(&script))
+        } else {
+            std::fs::read_to_string(project.join("pom.xml"))
+                .ok()
+                .map(|pom| crate::project_search::maven_output(&pom))
+        };
+        custom.is_some_and(|dir| project.join(dir) == output)
+    })
+}
+
 /// Maven 보고서(`<모듈>/target/surefire-reports/TEST-….xml`, `failsafe-reports`)를 남긴 모듈의 이름: 그 pom의
 /// `<name>`, 없으면 `<artifactId>`(Maven이 모듈별 결과에 적는 이름. `<name>`은 물려받지 않는다). 식(`${…}`)을
 /// 쓴 `<name>`은 풀지 않고 `<artifactId>`로 갈음한다(그 모듈은 결과와 맞지 않아 실패를 남긴다).
@@ -864,11 +881,8 @@ fn maven_module(path: &Path) -> Option<String> {
     ) {
         return None;
     }
-    let target = reports.parent()?;
-    if target.file_name()? != "target" {
-        return None;
-    }
-    let pom = std::fs::read_to_string(target.parent()?.join("pom.xml")).ok()?;
+    let pom =
+        std::fs::read_to_string(output_owner(reports.parent()?, false)?.join("pom.xml")).ok()?;
     let document = roxmltree::Document::parse(&pom).ok()?;
     let child = |tag: &str| {
         document
@@ -908,11 +922,10 @@ pub fn gradle_test_task(file: &Path) -> Option<String> {
 fn gradle_task(path: &Path) -> Option<String> {
     let task_dir = path.parent()?;
     let results = task_dir.parent()?;
-    let build = results.parent()?;
-    if results.file_name()? != "test-results" || build.file_name()? != "build" {
+    if results.file_name()? != "test-results" {
         return None;
     }
-    let project = gradle_project_path(build.parent()?)?;
+    let project = gradle_project_path(output_owner(results.parent()?, true)?)?;
     Some(format!(
         "{project}:{}",
         task_dir.file_name()?.to_string_lossy()
@@ -1100,9 +1113,7 @@ pub fn report_files(tool: Tool, root: &Path, dir: &Path, since: SystemTime) -> V
                     }
                     _ => path.ancestors().any(|a| {
                         a.file_name().is_some_and(|n| n == "test-results")
-                            && a.parent()
-                                .and_then(Path::file_name)
-                                .is_some_and(|n| n == "build")
+                            && a.parent().and_then(|b| output_owner(b, true)).is_some()
                     }),
                 };
                 if report && fresh(path) {
