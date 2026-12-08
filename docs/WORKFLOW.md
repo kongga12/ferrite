@@ -3166,6 +3166,12 @@
   - 고침: `cmake::binary_dirs`가 CMake 프로젝트 폴더 바로 아래에서 CMakeCache.txt가 든 폴더도 준다. 트리는 CMakeCache.txt가 바뀌거나(그 폴더를 펼쳤을 때), 바뀐 폴더 자체에 CMakeCache.txt가 있으면(Windows는 펼치지 않은 하위 폴더의 바뀜을 그 폴더로 알린다) 결과물 폴더를 다시 구한다.
   - 검증: 단위 시험 `파일_목록은_cmake의_build와_프리셋_빌드_폴더를_뺀다`에 `cmake-build-debug`(뺌)와 CMakeCache.txt 없는 `scripts`(둠)를 더했고, 앱 시험 `빌드_설정_파일이_바뀌면_트리가_빌드_결과물을_다시_흐린다`에 CMakeCache.txt를 쓰면 그 폴더를 흐리는 것을 더했다. 고침을 빼면 둘 다 깨진다. 실제 앱(Windows 11): 앱을 띄운 채 밖에서 `cmake -S . -B cmake-build-debug`를 돌리자 새로 고치지 않아도 그 폴더가 흐려졌다.
   - 한계: 프로젝트 폴더 바로 아래만 본다(`builds/debug`처럼 깊은 곳은 모른다). Linux·macOS에서는 펼치지 않은 새 빌드 폴더의 구성을 감시가 알리지 않을 수 있어 새로 고쳐야 할 수 있다(확인하지 못했다).
+  - CI: 수동 `ci.yml`(47948262175) `full` 3개 OS 통과(바꾼 두 시험 ok).
+- [x] 펼칠 때 빌드 결과물을 다시 구한다(2026-12-08) — 작음
+  - 까닭: 파일 감시는 열린 문서의 폴더와 펼친 트리 폴더만 본다(비재귀). 펼치지 않은 하위 프로젝트(`lib/`)에 git checkout 등으로 build.gradle·CMakeLists.txt·`.classpath`가 생기면 알려지지 않거나(Linux) 그 폴더 이름으로만 알려져(Windows) 트리가 결과물 폴더를 다시 구하지 않았다. 펼쳐도 `lib/build`가 소스처럼 보였다(위 두 항목의 한계).
+  - 고침: `FileTree::dir_ui`가 폴더 목록을 새로 읽을 때, 그 폴더가 `build_outputs`가 프로젝트를 찾는 깊이(루트와 그 아래 두 단계)면 결과물 폴더도 다시 구한다. 펼칠 때와, 감시가 알린 바뀜으로 목록을 버린 뒤 다시 그릴 때다.
+  - 검증: 앱 시험 `빌드_설정_파일이_바뀌면_트리가_빌드_결과물을_다시_흐린다`에 펼치지 않은 `lib`에 build.gradle을 쓴 뒤 펼치면 `lib/build`를 흐리는 것을 더했다. 고침을 빼면 "펼친 하위 프로젝트의 build.gradle을 읽지 않음"으로 깨진다. 실제 앱(Windows 11): 앱을 띄운 채 접힌 `lib`에 밖에서 build.gradle을 쓰고 펼치자 `build`만 흐리고 `src`는 그대로였다.
+  - 한계: 접어 둔 채 목록을 이미 읽은(한 번 펼쳤던) 폴더는 감시가 보므로 위 `changed`가 다룬다. 루트 아래 세 단계보다 깊은 폴더는 `build_outputs`가 프로젝트로 보지 않으니 다시 구하지 않는다. 목록을 다시 읽을 때마다(저장 등으로 바뀐 폴더) 루트 아래 두 단계를 다시 훑는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

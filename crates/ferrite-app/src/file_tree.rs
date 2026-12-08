@@ -93,11 +93,22 @@ impl FileTree {
     }
 
     fn dir_ui(&mut self, ui: &mut egui::Ui, dir: &Path, action: &mut Option<TreeAction>) {
-        let listing = self
-            .children
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| read_dir_sorted(dir).map_err(|e| e.to_string()))
-            .clone();
+        let listing = match self.children.get(dir) {
+            Some(listing) => listing.clone(),
+            None => {
+                let listing = read_dir_sorted(dir).map_err(|e| e.to_string());
+                self.children.insert(dir.to_path_buf(), listing.clone());
+                // 감시는 펼친 폴더만 본다. 펼치지 않은 하위 프로젝트에 생긴 설정 파일(git checkout 등)은 알려지지 않으니,
+                // 빌드 결과물을 찾는 깊이(루트 아래 2단계)의 폴더를 새로 읽을 때 결과물 폴더도 다시 구한다.
+                if dir
+                    .strip_prefix(&self.root)
+                    .is_ok_and(|rel| rel.components().count() <= 2)
+                {
+                    self.outputs = ferrite_core::project_search::build_outputs(&self.root);
+                }
+                listing
+            }
+        };
         let entries = match listing {
             Ok(entries) => entries,
             Err(e) => {
