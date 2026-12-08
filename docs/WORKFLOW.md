@@ -3185,6 +3185,12 @@
   - 검증: 트리 시험 `빌드_결과물_폴더와_그_안을_가린다`에 Cargo.toml을 둔 루트의 `target/debug/build`는 흐리고 `src`는 두는 것을 더했다. 고침을 빼면 깨진다. 실제 앱(Windows 11): Cargo.toml·`src`·`target`이 있는 폴더를 열자 `target`만 흐렸다.
   - 한계: `CARGO_TARGET_DIR`·`.cargo/config.toml`의 `build.target-dir`로 옮긴 폴더는 모른다. 작업 공간의 멤버 크레이트 폴더에도 (없는) `target`을 더하지만 해는 없다.
   - CI 고침: 수동 `ci.yml`(47971295080) `full` ubuntu에서 이 변경과 상관없는 `gradle_홈이_한글_경로면…`이 Maven Central 429로 깨졌다(위 C·C++ 테스트 항목의 #223과 같다). 이 시험은 `GRADLE_USER_HOME`을 빈 한글 폴더로 바꿔 CI가 `~/.gradle/gradle.properties`에 둔 받기 재시도 설정(`max.retries=6`)을 읽지 않았다. 그 홈에도 같은 설정을 쓴다. 로컬(Windows, Gradle 9.2)에서 그대로 통과한다. 429가 재시도로 넘어가는지는 CI가 다시 429를 받아야 확인된다.
+  - CI: 수동 `ci.yml`(47975751685) `full` 3개 OS 통과(트리 시험과 Gradle 한글 홈 시험 ok, 이번에는 429가 없었다).
+- [x] 바꾼 출력 폴더 읽기(2026-12-08) — 작음
+  - 까닭: 빌드 결과물은 Maven `target`, Gradle `build`로 이름이 정해져 있었다. pom.xml의 `<build><directory>`나 Gradle의 `buildDir`·`layout.buildDirectory`로 출력 폴더를 바꾼 프로젝트는 그 폴더의 `.class`·매퍼 XML 사본이 파일로 이동·찾기에 섞이고 트리에서도 흐리지 않았으며, 쓰지 않는 `build`를 거꾸로 뺐다.
+  - 고침(`project_search.rs`): `maven_output`이 `<build>` 바로 아래의 `<directory>`를 읽는다(`<resources>` 안의 것은 소스 폴더라 보지 않는다. `${project.basedir}`·`${basedir}`는 풀고, 다른 속성이면 `target`). `gradle_output`이 줄 처음의 `buildDir = '…'`·`layout.buildDirectory = file("…")`·`.set(….dir("…"))` 꼴을 읽는다(따옴표 안에 `$` 변수가 있거나 `rootProject`·`rootDir` 기준이면 `build`).
+  - 검증: 단위 시험 `바꾼_출력_폴더를_읽는다`(Maven 4꼴과 깨진 XML, Gradle 4꼴과 모르는 4꼴), `파일_목록은_바꾼_출력_폴더를_빼고_쓰지_않는_기본_폴더는_둔다`(고침을 빼면 깨진다). 실제 Gradle 9.2: `layout.buildDirectory = file("out")`인 프로젝트를 `gradle compileJava`하자 `out/classes/java/main`에 `.class`가 생겼고, 실제 앱(Windows 11)이 그 `out`만 흐렸다.
+  - 한계: 스크립트를 돌리지 않고 글자만 읽으므로 변수·함수·`allprojects`/`subprojects` 블록·init 스크립트로 바꾼 폴더는 모른다. Maven은 부모 POM에서 물려받은 `<directory>`를 모른다. 테스트 보고서는 여전히 `build/test-results`·`target/surefire-reports`에서 찾는다(이 항목은 트리·파일 목록만 다룬다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
