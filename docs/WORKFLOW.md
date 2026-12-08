@@ -3172,6 +3172,12 @@
   - 고침: `FileTree::dir_ui`가 폴더 목록을 새로 읽을 때, 그 폴더가 `build_outputs`가 프로젝트를 찾는 깊이(루트와 그 아래 두 단계)면 결과물 폴더도 다시 구한다. 펼칠 때와, 감시가 알린 바뀜으로 목록을 버린 뒤 다시 그릴 때다.
   - 검증: 앱 시험 `빌드_설정_파일이_바뀌면_트리가_빌드_결과물을_다시_흐린다`에 펼치지 않은 `lib`에 build.gradle을 쓴 뒤 펼치면 `lib/build`를 흐리는 것을 더했다. 고침을 빼면 "펼친 하위 프로젝트의 build.gradle을 읽지 않음"으로 깨진다. 실제 앱(Windows 11): 앱을 띄운 채 접힌 `lib`에 밖에서 build.gradle을 쓰고 펼치자 `build`만 흐리고 `src`는 그대로였다.
   - 한계: 접어 둔 채 목록을 이미 읽은(한 번 펼쳤던) 폴더는 감시가 보므로 위 `changed`가 다룬다. 루트 아래 세 단계보다 깊은 폴더는 `build_outputs`가 프로젝트로 보지 않으니 다시 구하지 않는다. 목록을 다시 읽을 때마다(저장 등으로 바뀐 폴더) 루트 아래 두 단계를 다시 훑는다.
+  - CI: 수동 `ci.yml`(47959952184) `full` 3개 OS 통과(바꾼 앱 시험 ok).
+- [x] 트리에서 Maven `target` 흐리기(2026-12-08) — 작음
+  - 까닭: 파일로 이동·파일에서 찾기는 `target`을 이름으로 늘 뺐지만, 트리의 빌드 결과물(`build_outputs`)에는 Maven이 없었다. egov Maven 프로젝트의 `target/classes`에 있는 매퍼 XML 사본이 소스처럼 보여, 고치면 다음 빌드에 덮였다.
+  - 고침: `build_outputs`가 pom.xml이 있는 프로젝트 폴더(루트와 그 아래 두 단계)의 `target`을 더한다. `OUTPUT_CONFIGS`에 pom.xml을 더해 감시가 pom.xml을 알리면 다시 구한다.
+  - 검증: 트리 시험 `빌드_결과물_폴더와_그_안을_가린다`에 pom.xml이 있는 `web/target/classes/egov/A_SQL.xml`은 흐리고 pom.xml 없는 루트의 `target`은 두는 것을 더했다. 고침을 빼면 깨진다. 실제 앱(Windows 11): pom.xml·`src`·`target/classes`가 있는 폴더를 열자 `target`만 흐리고 마우스를 올리면 "빌드 결과물" 안내가 떴다.
+  - 한계: pom.xml의 `<build><directory>`로 바꾼 출력 폴더는 모른다(`target`만 본다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
