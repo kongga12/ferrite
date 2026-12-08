@@ -60,16 +60,10 @@ impl FsWatcher {
     }
 }
 
-/// 프로젝트 전체에서 감시하지 않는 폴더(빌드 결과물·의존성·도구). 바뀜이 많고 언어 서버가 볼 일이 없다.
-const SKIP_DIRS: [&str; 7] = [
-    ".git",
-    ".gradle",
-    "bin",
-    "build",
-    "node_modules",
-    "out",
-    "target",
-];
+/// 프로젝트 전체에서 이름만 보고 감시하지 않는 폴더(버전 관리·의존성·도구, `target`). 바뀜이 많고 언어 서버가
+/// 볼 일이 없다. `bin`·`build`·`out`은 이름으로 빼지 않고 빌드 결과물(`project_search::build_outputs`)일 때만
+/// 뺀다(Python·Go의 `bin` 스크립트, `docs/build`는 소스다).
+const SKIP_DIRS: [&str; 4] = [".git", ".gradle", "node_modules", "target"];
 
 /// 프로젝트 밖에서 이보다 얕은 폴더(홈 아래면 홈부터, 아니면 드라이브부터 센 깊이)는 감시하지 않는다.
 /// TS 서버는 프로젝트 밖 파일들의 공통 부모로 `C:\Users\<이름>\AppData` 같은 넓은 폴더를 등록하기도 한다.
@@ -109,6 +103,8 @@ pub struct ProjectWatcher {
     events: Receiver<notify::Result<notify::Event>>,
     root: PathBuf,
     outside: BTreeSet<PathBuf>,
+    /// 빌드 결과물 폴더. 설정 파일(`project_search::OUTPUT_CONFIGS`)이 바뀌면 다시 구한다.
+    outputs: Vec<PathBuf>,
 }
 
 impl ProjectWatcher {
@@ -123,6 +119,7 @@ impl ProjectWatcher {
             events,
             root: root.to_path_buf(),
             outside: BTreeSet::new(),
+            outputs: ferrite_core::project_search::build_outputs(root),
         };
         if cfg!(target_os = "linux") {
             this.watch_tree(root);
@@ -147,6 +144,7 @@ impl ProjectWatcher {
             for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
                 if entry.file_type().is_ok_and(|t| t.is_dir())
                     && !SKIP_DIRS.iter().any(|s| entry.file_name() == *s)
+                    && !self.built(&entry.path())
                 {
                     stack.push(entry.path());
                 }
@@ -185,11 +183,18 @@ impl ProjectWatcher {
         self.outside = dirs;
     }
 
+    fn built(&self, path: &Path) -> bool {
+        self.outputs.iter().any(|output| path.starts_with(output))
+    }
+
     fn ignored(&self, path: &Path) -> bool {
         match path.strip_prefix(&self.root) {
-            Ok(relative) => relative
-                .components()
-                .any(|c| SKIP_DIRS.iter().any(|s| c.as_os_str() == *s)),
+            Ok(relative) => {
+                relative
+                    .components()
+                    .any(|c| SKIP_DIRS.iter().any(|s| c.as_os_str() == *s))
+                    || self.built(path)
+            }
             Err(_) => !self.outside.iter().any(|d| under(path, d)),
         }
     }
@@ -216,6 +221,14 @@ impl ProjectWatcher {
                 }
                 paths.insert(path);
             }
+        }
+        let config = paths.iter().any(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| ferrite_core::project_search::OUTPUT_CONFIGS.contains(&n))
+        });
+        if config {
+            self.outputs = ferrite_core::project_search::build_outputs(&self.root);
         }
         let mut changes = Vec::new();
         for path in paths {
@@ -269,16 +282,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/a")).unwrap();
         fs::create_dir_all(dir.join("target/classes")).unwrap();
+        // Gradle이 출력 폴더를 `gen`으로 바꿨다. `build`·`bin`은 이름만 같은 소스다.
+        fs::write(
+            dir.join("build.gradle.kts"),
+            "layout.buildDirectory = file(\"gen\")
+",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("gen/classes")).unwrap();
+        fs::create_dir_all(dir.join("docs/build")).unwrap();
+        fs::create_dir_all(dir.join("tools/bin")).unwrap();
         let root = crate::app::real_path(&dir);
         let mut watcher = ProjectWatcher::new(&root, egui::Context::default()).unwrap();
 
         let java = root.join("src").join("a").join("A.java");
-        fs::write(&java, "class A {}").unwrap();
         fs::write(root.join("target/classes/A.class"), "x").unwrap();
-        let seen = wait_for(&mut watcher, &(java.clone(), FileChange::Created));
+        fs::write(root.join("gen/classes/A.class"), "x").unwrap();
+        fs::write(&java, "class A {}").unwrap();
+        let script = root.join("tools").join("bin").join("run.sh");
+        fs::write(&script, "echo").unwrap();
+        let guide = root.join("docs").join("build").join("guide.md");
+        fs::write(&guide, "# 안내").unwrap();
+        // 셋이 한 번에 올 수 있으니 다 올 때까지 함께 모은다.
+        let wants = [
+            (java.clone(), FileChange::Created),
+            (script, FileChange::Created),
+            (guide, FileChange::Created),
+        ];
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        while !wants.iter().all(|want| seen.contains(want)) {
+            seen.extend(watcher.changes());
+            assert!(started.elapsed() < Duration::from_secs(10), "{seen:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(
             seen.iter()
-                .all(|(p, _)| !p.starts_with(root.join("target"))),
+                .all(|(p, _)| !p.starts_with(root.join("target"))
+                    && !p.starts_with(root.join("gen"))),
             "{seen:?}"
         );
 
@@ -292,6 +333,25 @@ mod tests {
 
         fs::remove_file(&java).unwrap();
         wait_for(&mut watcher, &(java, FileChange::Deleted));
+
+        // 설정 파일이 바뀌면 빌드 결과물을 다시 구한다(`.classpath`의 출력 폴더 `classes`).
+        fs::create_dir_all(root.join("classes")).unwrap();
+        let classpath = root.join(".classpath");
+        fs::write(
+            &classpath,
+            r#"<classpath><classpathentry kind="output" path="classes"/></classpath>"#,
+        )
+        .unwrap();
+        wait_for(&mut watcher, &(classpath, FileChange::Created));
+        fs::write(root.join("classes/A.class"), "x").unwrap();
+        let after = root.join("src").join("a").join("B.java");
+        fs::write(&after, "class B {}").unwrap();
+        let seen = wait_for(&mut watcher, &(after, FileChange::Created));
+        assert!(
+            seen.iter()
+                .all(|(p, _)| !p.starts_with(root.join("classes"))),
+            "{seen:?}"
+        );
         drop(watcher);
         crate::app::remove_project(&dir);
     }

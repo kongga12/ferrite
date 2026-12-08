@@ -3197,6 +3197,12 @@
   - 고침(`test_report.rs`): `output_owner`가 출력 폴더의 프로젝트를 준다. 이름이 `build`(Gradle)·`target`(Maven)이면 그 위 폴더(전처럼. 빌드 스크립트 없는 하위 프로젝트도 맞는다), 아니면 위 세 단계 안에서 `project_search`의 `gradle_output`·`maven_output`이 그 폴더를 출력으로 읽는 프로젝트다. 보고서 찾기(`report_files`), 작업(`gradle_task`), 모듈(`maven_module`), 표시 이름의 소스(`display_names`)가 이것을 쓴다.
   - 검증: 단위 시험 `출력_폴더를_바꾼_프로젝트의_보고서를_찾고_작업과_모듈을_읽는다`(루트 `buildDir = 'out'`은 `:test`, 하위 `layout.buildDirectory = file("out/gradle")`은 `:app:test`, Maven `<directory>bin</directory>`은 모듈 `web`). 실제 도구(`test_tools`) `gradle_출력_폴더를_바꾼_프로젝트의_보고서를_읽고_실패만_다시`: Gradle 9.2가 `app/out/test-results`에 보고서를 남기고(`app/build`는 없다) 결과를 읽어 실패 줄로 가고 실패만 다시 돈다(로컬 Windows). 고침을 빼면 둘 다 "보고서가 없음"으로 깨진다. 실제 앱(Windows 11): 출력 폴더를 `out`으로 바꾼 Gradle 프로젝트에서 커서의 테스트 돌리기(`Ctrl+Shift+F10`)가 결과 트리에 통과 1·실패 1을 보였다.
   - 한계: 출력 폴더를 읽는 한계는 위 항목과 같다(글로만 읽는다). 이름이 `build`·`target`인 폴더는 스크립트가 다른 폴더를 적었어도 전처럼 보고서 자리로 본다(이번 실행보다 오래된 보고서는 시각으로 거른다).
+  - CI: 수동 `ci.yml`(47991989162) `full` 3개 OS 통과(새 단위 시험과 실제 Gradle 시험 ok).
+- [x] 프로젝트 감시가 빌드 결과물로 거른다(2026-12-08) — 작음
+  - 까닭: 에이전트·git이 디스크에 쓴 것을 언어 서버에 알리는 프로젝트 감시(`watcher.rs`)는 `bin`·`build`·`out`을 이름만 보고 뺐다. Python·Go의 `bin` 스크립트나 `docs/build`를 밖에서 고쳐도 언어 서버가 몰랐고, 거꾸로 이름이 다른 빌드 결과물(`.classpath`의 `classes`, 바꾼 Gradle·Maven 출력 폴더, CMake 프리셋 폴더)의 바뀜은 그대로 보냈다.
+  - 고침: 이름으로 빼는 폴더를 `.git`·`.gradle`·`node_modules`·`target`으로 줄이고, 나머지는 파일 목록·트리와 같은 `project_search::build_outputs`로 뺀다. Linux의 폴더마다 감시도 빌드 결과물 아래로 들어가지 않는다. 바뀐 것에 설정 파일(`OUTPUT_CONFIGS`)이 있으면 결과물 폴더를 다시 구한다.
+  - 검증: 시험 `프로젝트의_바뀐_파일을_모으고_빌드_결과물은_뺀다`(실제 파일 감시)에 출력 폴더를 `gen`으로 바꾼 Gradle 프로젝트를 더했다. `gen`·`target`의 바뀜은 오지 않고 `tools/bin/run.sh`·`docs/build/guide.md`는 오며, `.classpath`를 쓴 뒤에는 그 출력 폴더 `classes`의 바뀜이 오지 않는다. 고침 세 곳(이름 줄이기, 결과물로 빼기, 다시 구하기)을 하나씩 빼면 저마다 깨진다. 실제 앱에서 언어 서버가 받은 알림은 확인하지 못했다(로컬에 그 언어 서버가 없다).
+  - 한계: Python `build/`·TypeScript `out/`처럼 `build_outputs`가 모르는 출력 폴더는 이제 감시하고 알린다(Linux는 그만큼 감시 수가 는다). 설정 파일과 같은 묶음에 온 새 출력 폴더의 바뀜은 한 번 지나갈 수 있다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
