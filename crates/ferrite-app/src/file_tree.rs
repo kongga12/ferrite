@@ -18,7 +18,7 @@ pub struct FileTree {
     root: PathBuf,
     /// 펼친 적 있는 디렉터리의 목록 캐시. 읽기 실패는 메시지로 보관해 트리에 표시한다.
     children: HashMap<PathBuf, Result<Vec<Entry>, String>>,
-    /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Maven `target`, Gradle·CMake `build`, CMake 프리셋의 빌드 폴더). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
+    /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Maven·Cargo `target`, Gradle·CMake `build`, CMake 프리셋의 빌드 폴더). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
     /// 고치면 다음 빌드에 덮인다.
     outputs: Vec<PathBuf>,
 }
@@ -239,6 +239,11 @@ mod tests {
         tree.refresh();
         assert!(tree.built(&root.join("web/target/classes/egov/A_SQL.xml")));
         assert!(!tree.built(&root.join("target")), "루트에는 pom.xml이 없다");
+        // Cargo 프로젝트의 `target`도 같다.
+        fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        tree.refresh();
+        assert!(tree.built(&root.join("target/debug/build")));
+        assert!(!tree.built(&root.join("src")));
         // CMake 프로젝트의 `build`와 프리셋의 빌드 폴더.
         fs::create_dir_all(root.join("native")).unwrap();
         fs::write(root.join("native/CMakeLists.txt"), "").unwrap();

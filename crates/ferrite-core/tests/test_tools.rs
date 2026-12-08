@@ -2800,6 +2800,13 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
     )
     .unwrap();
     let home = temp_dir("그레이들 홈");
+    // 빈 홈이라 JUnit을 Maven Central에서 새로 받는다. 홈을 바꾸면 CI가 `~/.gradle`에 둔 받기 재시도 설정을 읽지
+    // 않아 429(Too Many Requests)에 바로 깨졌으니 이 홈에도 같은 설정을 둔다.
+    std::fs::write(
+        home.join("gradle.properties"),
+        "systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n",
+    )
+    .unwrap();
     let env = std::collections::BTreeMap::from([(
         "GRADLE_USER_HOME".to_owned(),
         home.to_string_lossy().into_owned(),
