@@ -2231,6 +2231,35 @@ fn 출력_폴더를_바꾼_프로젝트의_보고서를_찾고_작업과_모듈�
 }
 
 #[test]
+fn 부모_pom이_물려준_출력_폴더의_보고서에서_모듈을_읽는다() {
+    let root = std::env::temp_dir().join(format!("ferrite-parent-reports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let file = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    file(
+        "pom.xml",
+        "<project><artifactId>board-parent</artifactId><modules><module>web</module></modules><build><directory>out</directory></build></project>",
+    );
+    file(
+        "web/pom.xml",
+        "<project><parent><artifactId>board-parent</artifactId></parent><artifactId>web</artifactId></project>",
+    );
+    let report = file(
+        "web/out/surefire-reports/TEST-com.example.board.CalcTest.xml",
+        SUREFIRE,
+    );
+    assert_eq!(
+        read_report(&report).unwrap()[0].task.as_deref(),
+        Some("web")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn 루트의_subprojects가_바꾼_출력_폴더의_보고서를_찾고_작업을_읽는다() {
     let root = std::env::temp_dir().join(format!("ferrite-shared-reports-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

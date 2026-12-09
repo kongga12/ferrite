@@ -101,8 +101,8 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
             outputs.extend(classpath_outputs(&text).into_iter().map(|o| dir.join(o)));
         }
-        if let Ok(pom) = std::fs::read_to_string(dir.join("pom.xml")) {
-            outputs.push(dir.join(maven_output(&pom)));
+        if let Some(output) = maven_project_output(&dir) {
+            outputs.push(dir.join(output));
         } else if dir.join("Cargo.toml").is_file() {
             outputs.push(cargo_target(&dir));
         }
@@ -141,29 +141,83 @@ fn cargo_target(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| dir.join("target"))
 }
 
-/// Maven의 출력 폴더(프로젝트 기준):`<build>` 바로 아래의 `<directory>`, 없으면 `target`. `${project.basedir}` 외의
-/// 속성을 쓰면 값을 모르니 `target`으로 둔다(`<resources>` 안의 `<directory>`는 소스 폴더다).
-pub(crate) fn maven_output(pom: &str) -> String {
-    roxmltree::Document::parse(pom)
+/// Maven 프로젝트 폴더의 출력 폴더(프로젝트 기준). 제 pom.xml의 `<build><directory>`, 없으면 부모 POM(`<parent>`의
+/// `<relativePath>`, 기본 `../pom.xml`)에서 물려받은 값(값은 물려받는 쪽 기준으로 푼다), 없으면 `target`. pom.xml이
+/// 없으면 `None`. 저장소에서 받는 부모(`<relativePath/>`, 그 자리의 pom이 다른 `artifactId`)는 보지 않는다.
+pub(crate) fn maven_project_output(dir: &Path) -> Option<String> {
+    let mut pom = std::fs::read_to_string(dir.join("pom.xml")).ok()?;
+    let mut here = dir.to_path_buf();
+    // 부모의 고리를 막는다.
+    for _ in 0..8 {
+        if let Some(output) = maven_directory(&pom) {
+            return Some(output);
+        }
+        let Some((parent_dir, parent)) = maven_parent(&here, &pom) else {
+            break;
+        };
+        here = parent_dir;
+        pom = parent;
+    }
+    Some("target".to_owned())
+}
+
+/// pom의 `<build>` 바로 아래 `<directory>`(`<resources>` 안의 것은 소스 폴더다). 적지 않았으면 `None`.
+/// `${project.basedir}` 외의 속성을 쓰면 값을 모르니 `target`으로 둔다.
+fn maven_directory(pom: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(pom).ok()?;
+    let build = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("build"))?;
+    let dir = build
+        .children()
+        .find(|n| n.has_tag_name("directory"))?
+        .text()
+        .unwrap_or("")
+        .trim();
+    let dir = ["${project.basedir}", "${basedir}"]
+        .iter()
+        .find_map(|base| dir.strip_prefix(base))
+        .unwrap_or(dir)
+        .trim_start_matches(['/', '\\']);
+    Some(if dir.is_empty() || dir.contains("${") {
+        "target".to_owned()
+    } else {
+        dir.to_owned()
+    })
+}
+
+/// pom의 부모 POM: (그 폴더, 글). `<relativePath>`가 폴더면 그 안의 pom.xml이고, 그 pom의 `artifactId`가
+/// `<parent>`의 것과 다르면 Maven처럼 그 파일을 부모로 보지 않는다.
+fn maven_parent(dir: &Path, pom: &str) -> Option<(PathBuf, String)> {
+    let doc = roxmltree::Document::parse(pom).ok()?;
+    let parent = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("parent"))?;
+    fn child(node: roxmltree::Node, tag: &str) -> Option<String> {
+        node.children()
+            .find(|n| n.has_tag_name(tag))
+            .map(|n| n.text().unwrap_or("").trim().to_owned())
+    }
+    let relative = child(parent, "relativePath").unwrap_or_else(|| "../pom.xml".to_owned());
+    if relative.is_empty() {
+        return None;
+    }
+    let mut path = crate::cmake::join(dir, &relative);
+    if path.is_dir() {
+        path.push("pom.xml");
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let found = roxmltree::Document::parse(&text)
         .ok()
-        .and_then(|doc| {
-            let build = doc
-                .root_element()
-                .children()
-                .find(|n| n.has_tag_name("build"))?;
-            let dir = build
-                .children()
-                .find(|n| n.has_tag_name("directory"))?
-                .text()?
-                .trim();
-            let dir = ["${project.basedir}", "${basedir}"]
-                .iter()
-                .find_map(|base| dir.strip_prefix(base))
-                .unwrap_or(dir)
-                .trim_start_matches(['/', '\\']);
-            (!dir.is_empty() && !dir.contains("${")).then(|| dir.to_owned())
-        })
-        .unwrap_or_else(|| "target".to_owned())
+        .and_then(|doc| child(doc.root_element(), "artifactId"));
+    if let (Some(want), Some(found)) = (child(parent, "artifactId"), found)
+        && want != found
+    {
+        return None;
+    }
+    Some((path.parent()?.to_path_buf(), text))
 }
 
 /// Gradle 스크립트가 출력 폴더를 바꾸는 줄: `buildDir = 'out'`, `layout.buildDirectory = file("out")`,
@@ -805,7 +859,10 @@ mod tests {
 
     #[test]
     fn 바꾼_출력_폴더를_읽는다() {
-        let pom = |build: &str| maven_output(&format!("<project><build>{build}</build></project>"));
+        let pom = |build: &str| {
+            maven_directory(&format!("<project><build>{build}</build></project>"))
+                .unwrap_or_else(|| "target".to_owned())
+        };
         // `<resources>` 안의 `<directory>`는 소스 폴더다.
         assert_eq!(
             pom(
@@ -822,7 +879,7 @@ mod tests {
             "out/mvn"
         );
         assert_eq!(pom("<directory>${custom.dir}/x</directory>"), "target");
-        assert_eq!(maven_output("<깨진"), "target");
+        assert_eq!(maven_directory("<깨진"), None);
         for (script, output) in [
             ("buildDir = 'out'", "out"),
             ("project.buildDir = file(\"out/gradle\")", "out/gradle"),
@@ -993,6 +1050,76 @@ includeBuild("plugins")
                 "settings.gradle",
                 "tool/build.gradle",
                 "tool/out/notes.md",
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_부모_pom이_물려준_출력_폴더를_뺀다() {
+        let root = temp("maven-parent");
+        let pom = |rel: &str, inner: &str| {
+            write(
+                &root,
+                rel,
+                format!("<project><modelVersion>4.0.0</modelVersion>{inner}</project>").as_bytes(),
+            );
+        };
+        pom(
+            "pom.xml",
+            "<artifactId>board-parent</artifactId><build><directory>${project.basedir}/out</directory></build>",
+        );
+        write(&root, "out/classes/Root.class", b"");
+        // 기본 `../pom.xml`에서 물려받는다(값은 자식 기준).
+        pom(
+            "web/pom.xml",
+            "<parent><artifactId>board-parent</artifactId></parent><artifactId>web</artifactId>",
+        );
+        write(&root, "web/src/A.java", b"");
+        write(&root, "web/out/classes/A.class", b"");
+        // 제가 정한 값이 이긴다.
+        pom(
+            "api/pom.xml",
+            "<parent><artifactId>board-parent</artifactId></parent><artifactId>api</artifactId><build><directory>bin</directory></build>",
+        );
+        write(&root, "api/bin/classes/B.class", b"");
+        write(&root, "api/out/notes.md", b"");
+        // 폴더로 적은 `relativePath`, 할아버지까지 따라간다.
+        pom(
+            "services/pom.xml",
+            "<parent><artifactId>board-parent</artifactId></parent><artifactId>services</artifactId>",
+        );
+        pom(
+            "services/board/pom.xml",
+            "<parent><artifactId>services</artifactId><relativePath>..</relativePath></parent><artifactId>board</artifactId>",
+        );
+        write(&root, "services/board/out/classes/C.class", b"");
+        // 저장소의 부모(`<relativePath/>`)와 그 자리의 다른 pom은 물려주지 않는다.
+        pom(
+            "ext/pom.xml",
+            "<parent><artifactId>board-parent</artifactId><relativePath/></parent><artifactId>ext</artifactId>",
+        );
+        write(&root, "ext/out/notes.md", b"");
+        pom(
+            "lib/pom.xml",
+            "<parent><artifactId>spring-boot-starter-parent</artifactId></parent><artifactId>lib</artifactId>",
+        );
+        write(&root, "lib/out/notes.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                "api/out/notes.md",
+                "api/pom.xml",
+                "ext/out/notes.md",
+                "ext/pom.xml",
+                "lib/out/notes.md",
+                "lib/pom.xml",
+                "pom.xml",
+                "services/board/pom.xml",
+                "services/pom.xml",
+                "web/pom.xml",
+                "web/src/A.java",
             ]
         );
         fs::remove_dir_all(&root).unwrap();
