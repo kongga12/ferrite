@@ -5026,6 +5026,9 @@ mod tests {
         fs::write(dir.join("native/CMakeLists.txt"), "").unwrap();
         fs::create_dir_all(dir.join("native/cmake-build-debug")).unwrap();
         fs::create_dir_all(dir.join("lib/build")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
@@ -5042,6 +5045,19 @@ mod tests {
         assert!(
             run_until(&mut harness, |app| built(app, "bin")),
             ".classpath를 다시 읽지 않음"
+        );
+        // 펼친 `.cargo`의 설정이 빌드 폴더를 옮기면 그 폴더를 흐린다(트리 감시는 펼친 폴더만 본다).
+        assert!(!built(harness.state(), "out"));
+        harness.get_by_label(".cargo").click();
+        harness.run();
+        fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"out\"\n",
+        )
+        .unwrap();
+        assert!(
+            run_until(&mut harness, |app| built(app, "out")),
+            ".cargo/config.toml을 다시 읽지 않음"
         );
         // 펼친 하위 폴더의 CMake 프리셋도 같다.
         harness.get_by_label("native").click();

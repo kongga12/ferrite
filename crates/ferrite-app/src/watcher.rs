@@ -292,6 +292,9 @@ mod tests {
         fs::create_dir_all(dir.join("gen/classes")).unwrap();
         fs::create_dir_all(dir.join("docs/build")).unwrap();
         fs::create_dir_all(dir.join("tools/bin")).unwrap();
+        fs::create_dir_all(dir.join("rs/.cargo")).unwrap();
+        fs::create_dir_all(dir.join("rs/out")).unwrap();
+        fs::write(dir.join("rs/Cargo.toml"), "[package]\nname = \"rs\"\n").unwrap();
         let root = crate::app::real_path(&dir);
         let mut watcher = ProjectWatcher::new(&root, egui::Context::default()).unwrap();
 
@@ -350,6 +353,20 @@ mod tests {
         assert!(
             seen.iter()
                 .all(|(p, _)| !p.starts_with(root.join("classes"))),
+            "{seen:?}"
+        );
+
+        // `.cargo/config.toml`이 빌드 폴더를 옮겨도 다시 구한다.
+        let cargo_config = root.join("rs").join(".cargo").join("config.toml");
+        fs::write(&cargo_config, "[build]\ntarget-dir = \"out\"\n").unwrap();
+        wait_for(&mut watcher, &(cargo_config, FileChange::Created));
+        fs::write(root.join("rs/out/lib.rlib"), "x").unwrap();
+        let after = root.join("src").join("a").join("C.java");
+        fs::write(&after, "class C {}").unwrap();
+        let seen = wait_for(&mut watcher, &(after, FileChange::Created));
+        assert!(
+            seen.iter()
+                .all(|(p, _)| !p.starts_with(root.join("rs").join("out"))),
             "{seen:?}"
         );
         drop(watcher);
