@@ -3222,6 +3222,12 @@
   - 검증: 단위 시험 `빌드_결과물은_pom이_묶은_깊은_maven_모듈까지_본다`(루트 → `services` → `board` → `api`·`batch`. `api/out`과 `batch/target`이 결과물이고 파일 목록에 `api/out`이 없다. 고침을 빼면 깨진다). 실제 Maven(오프라인, JDK 21): 같은 꼴의 집합 pom들로 `mvn -o compile`하자 `services/board/api/out/classes`에 `.class`가 생겼고, 실제 앱(Windows 11)이 그 `out`만 흐렸다.
   - 한계: 프로필 안의 `<modules>`, pom.xml이 아닌 이름의 모듈 pom(`<module>web/pom-dev.xml</module>`), 부모 POM에서 물려받은 `<directory>`는 모른다.
   - CI 고침: 수동 `ci.yml`(48198788320) `full` ubuntu에서 이 변경과 상관없는 `gradle_홈이_한글_경로면…`이 다시 Maven Central 429로 깨졌다. 위 Cargo 항목에서 그 홈에 둔 Gradle 받기 재시도 설정은 22초 만에 깨진 것으로 보아 429를 넘기지 못했다. 시험이 출력에 `status code 429`가 있으면 30초·90초 기다려 `gradle test`를 처음부터 다시 돌린다(보고서는 첫 실행 전 시각으로 거르므로 다시 돈 것도 읽는다). 로컬(Windows, Gradle 9.2)에서 통과한다. 다시 돌리기가 429를 넘기는지는 CI가 또 429를 받아야 확인된다.
+  - CI: 수동 `ci.yml`(48203520003) `full` 3개 OS 통과(새 시험과 Gradle 한글 홈 시험 ok, 이번에는 429가 없어 다시 돌리지 않았다).
+- [x] tsconfig extends 따라가기(2026-12-09) — 작음
+  - 까닭: 위 "tsconfig의 outDir도 빌드 결과물로"는 그 파일의 `outDir`만 읽었다. 모노레포에서 패키지마다 공통 설정을 `extends`해 `outDir`을 물려받으면(`"outDir": "${configDir}/dist"`) 그 `dist`를 빌드 결과물로 몰랐다.
+  - 고침(`project_search.rs`): `ts_output`이 설정 파일을 받아 `outDir`이 없으면 `extends`(글 하나나 배열, 배열은 뒤의 것이 이긴다)를 따라간다. 값은 tsc처럼 그것을 적은 설정 파일 기준으로 풀고, `${configDir}`는 처음 설정 파일의 폴더로 푼다. `.json`을 뺀 이름도 찾고, 패키지 이름(`@tsconfig/node20`)은 보지 않으며, 물려받는 고리는 깊이 8에서 멈춘다.
+  - 검증: 단위 시험 `파일_목록은_tsconfig의_outdir를_뺀다`를 파일로 바꾸고 `extends` 꼴(`.json` 뺀 이름, 배열의 뒤, `${configDir}`, 패키지 이름, 제 자신 고리)을 더했다. `packages/a`가 `configs/tsconfig.lib`을 물려받아 `packages/a/dist`가 파일 목록에서 빠진다. 물려받기를 빼면 깨진다. 실제 앱(Windows 11): 같은 꼴의 폴더에서 `packages/a/dist`만 흐렸다. 실제 `tsc`로 풀린 출력 자리를 확인하지는 않았다(로컬에 없다. 경로 풀이는 TypeScript 문서의 규칙대로다).
+  - 한계: `node_modules`의 패키지 설정에서 물려받은 `outDir`, `tsconfig.json`이 아닌 이름의 프로젝트 설정은 모른다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
