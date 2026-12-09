@@ -3209,6 +3209,12 @@
   - 고침(`project_search.rs`): `ts_output`이 루트와 그 아래 두 단계의 tsconfig.json을 주석·끝 쉼표째 읽어(`jsonc::strip`) `outDir`을 빌드 결과물로 더한다(`.`이면 빼지 않는다). `OUTPUT_CONFIGS`에 tsconfig.json을 더해 트리·감시가 바뀌면 다시 구한다.
   - 검증: 단위 시험 `파일_목록은_tsconfig의_outdir를_뺀다`(주석·끝 쉼표가 있는 tsconfig의 `out`은 빼고, tsconfig 없는 `docs/out`은 둔다. 고침을 빼면 깨진다). 실제 앱(Windows 11): tsconfig.json의 `outDir`이 `./dist`인 폴더를 열자 `dist`만 흐렸다. 실제 `tsc`로 컴파일하지는 않았다(로컬에 없다).
   - 한계: `extends`로 물려받은 `outDir`, tsconfig.json이 아닌 이름(`tsconfig.build.json`)은 모른다.
+  - CI: 수동 `ci.yml`(48021905794) `full` 3개 OS 통과(새 시험 ok).
+- [x] 깊은 Gradle 하위 프로젝트(2026-12-09) — 작음
+  - 까닭: 빌드 결과물은 루트와 그 아래 두 단계의 폴더만 프로젝트로 보았다. `include(":services:board:api")`처럼 깊은 하위 프로젝트의 `build`는 파일로 이동·찾기에 섞이고 트리에서 흐리지 않았으며 감시도 알렸다. 빌드 파일 없이 루트의 `subprojects {}`가 정하는 하위 프로젝트는 얕아도 `build`를 몰랐다.
+  - 고침(`project_search.rs`): `gradle_subprojects`가 settings.gradle(.kts)의 `include(…)`(괄호 안 여러 줄)·`include '…', '…'`를 읽어 경로를 폴더로 바꾸고(`:a:b` → `a/b`), `project(":x").projectDir = file("…")`로 옮긴 프로젝트는 그 폴더로 한다(주석과 그 정규식은 `test_report`의 것을 함께 쓴다). 그 폴더도 프로젝트로 보고, 빌드 파일이 없으면 `build`를 결과물로 더한다.
+  - 검증: 단위 시험 `파일_목록은_settings_gradle이_묶은_깊은_하위_프로젝트의_build도_뺀다`(출력 폴더를 바꾼 세 단계 깊은 프로젝트, 빌드 파일 없는 깊은 프로젝트, 옮긴 프로젝트는 빼고, 주석으로 뺀 `include`와 `includeBuild`의 `build`는 둔다. Groovy 꼴도. 고침을 빼면 깨진다). 실제 Gradle 9.2: 루트 `subprojects { apply(plugin = "java") }`로 `:services:board:core`와 `modules/application`으로 옮긴 `:app`을 컴파일하자 `services/board/core/build`·`modules/application/build`에 `.class`가 생겼다. 실제 앱(Windows 11): 그 폴더를 열어 펼치자 `services/board/core/build`만 흐렸다.
+  - 한계: 설정은 글로만 읽는다(반복문·변수로 정한 `include`는 모른다). 깊은 하위 프로젝트의 설정 파일이 바뀌어도 트리는 그 폴더를 펼칠 때(위 "펼칠 때 빌드 결과물을 다시 구한다"의 깊이 안)만 다시 구한다. settings.gradle은 루트와 그 아래 두 단계에서만 찾는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
