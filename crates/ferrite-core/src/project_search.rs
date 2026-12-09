@@ -28,11 +28,13 @@ const CONTEXT_CHARS: usize = 40;
 pub const MAX_TEXT_MATCHES: usize = 20_000;
 
 /// `build_outputs`가 읽는 설정 파일. 이것이 바뀌면 빌드 결과물 폴더를 다시 구한다.
-pub const OUTPUT_CONFIGS: [&str; 10] = [
+pub const OUTPUT_CONFIGS: [&str; 11] = [
     ".classpath",
     "tsconfig.json",
     "pom.xml",
     "Cargo.toml",
+    // `.cargo/config.toml`의 `[build] target-dir`.
+    "config.toml",
     "build.gradle",
     "build.gradle.kts",
     "CMakeLists.txt",
@@ -43,7 +45,7 @@ pub const OUTPUT_CONFIGS: [&str; 10] = [
 ];
 
 /// 루트와 그 아래 두 단계의 프로젝트가 빌드 결과물을 두는 폴더: Eclipse `.classpath`의 출력 폴더(`bin`,
-/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`(Maven `<build><directory>`·Gradle `buildDir`로 바꿨으면 그 폴더), TypeScript tsconfig.json의 `outDir`, CMake의 `build`와 프리셋의
+/// `WebContent/WEB-INF/classes` 등. 소스 폴더마다 따로 줄 수도 있다), Maven·Cargo의 `target`, Gradle의 `build`(Maven `<build><directory>`·Gradle `buildDir`·Cargo `target-dir`로 바꿨으면 그 폴더), TypeScript tsconfig.json의 `outDir`, CMake의 `build`와 프리셋의
 /// 빌드 폴더(`out/build/x64-debug` 등. CMake가 만든 `CMakeFiles`의 `.c`·`.cpp` 사본이 섞인다). `.gitignore`가 없는
 /// egov 프로젝트(SVN 등)에서 `.class`와 매퍼 XML의 사본이 파일로 이동·파일에서 찾기에 섞였다. 이름만 보고 빼지
 /// 않는다(Go·Python 프로젝트의 `bin`에는 스크립트가 있다).
@@ -97,7 +99,7 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         if let Ok(pom) = std::fs::read_to_string(dir.join("pom.xml")) {
             outputs.push(dir.join(maven_output(&pom)));
         } else if dir.join("Cargo.toml").is_file() {
-            outputs.push(dir.join("target"));
+            outputs.push(cargo_target(&dir));
         }
         if let Some(script) = ["build.gradle", "build.gradle.kts"]
             .iter()
@@ -117,7 +119,21 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
     outputs
 }
 
-/// Maven의 출력 폴더(프로젝트 기준): `<build>` 바로 아래의 `<directory>`, 없으면 `target`. `${project.basedir}` 외의
+/// Cargo의 빌드 폴더: 프로젝트 폴더와 그 위 폴더들의 `.cargo/config.toml` 중 가장 가까운 `[build] target-dir`(그
+/// `.cargo`를 둔 폴더 기준. 워크스페이스 멤버도 루트의 설정을 따른다), 없으면 `target`. `CARGO_TARGET_DIR`(편집기를
+/// 띄운 환경)과 확장자 없는 옛 `.cargo/config`는 보지 않는다.
+fn cargo_target(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find_map(|base| {
+            let text = std::fs::read_to_string(base.join(".cargo").join("config.toml")).ok()?;
+            let config: toml::Table = text.parse().ok()?;
+            let target = config.get("build")?.get("target-dir")?.as_str()?;
+            Some(crate::cmake::join(base, target))
+        })
+        .unwrap_or_else(|| dir.join("target"))
+}
+
+/// Maven의 출력 폴더(프로젝트 기준):`<build>` 바로 아래의 `<directory>`, 없으면 `target`. `${project.basedir}` 외의
 /// 속성을 쓰면 값을 모르니 `target`으로 둔다(`<resources>` 안의 `<directory>`는 소스 폴더다).
 pub(crate) fn maven_output(pom: &str) -> String {
     roxmltree::Document::parse(pom)
@@ -962,6 +978,66 @@ includeBuild("plugins")
                 "packages/a/tsconfig.json",
                 "web/src/app.ts",
                 "web/tsconfig.json"
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_cargo_config의_target_dir를_뺀다() {
+        let root = temp("cargo-target-dir");
+        // 워크스페이스 루트의 설정을 멤버도 따른다(경로는 `.cargo`를 둔 폴더 기준).
+        write(
+            &root,
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write(
+            &root,
+            ".cargo/config.toml",
+            b"[build]\ntarget-dir = \"out\"\n",
+        );
+        write(
+            &root,
+            "crates/core/Cargo.toml",
+            b"[package]\nname = \"core\"\n",
+        );
+        write(&root, "crates/core/src/lib.rs", b"");
+        write(&root, "out/debug/core.d", b"");
+        // 가까운 설정이 이긴다. `target-dir`가 없는 설정은 건너뛴다.
+        write(
+            &root,
+            "tools/gen/Cargo.toml",
+            b"[package]\nname = \"gen\"\n",
+        );
+        write(
+            &root,
+            "tools/gen/.cargo/config.toml",
+            b"build.target-dir = \"../../dist/gen\"\n",
+        );
+        write(&root, "dist/gen/debug/gen.exe", b"");
+        write(
+            &root,
+            "tools/fmt/Cargo.toml",
+            b"[package]\nname = \"fmt\"\n",
+        );
+        write(
+            &root,
+            "tools/fmt/.cargo/config.toml",
+            b"[alias]\nb = \"build\"\n",
+        );
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                ".cargo/config.toml",
+                "Cargo.toml",
+                "crates/core/Cargo.toml",
+                "crates/core/src/lib.rs",
+                "tools/fmt/.cargo/config.toml",
+                "tools/fmt/Cargo.toml",
+                "tools/gen/.cargo/config.toml",
+                "tools/gen/Cargo.toml"
             ]
         );
         fs::remove_dir_all(&root).unwrap();

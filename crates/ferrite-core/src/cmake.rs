@@ -152,7 +152,7 @@ fn valid(name: &str) -> bool {
 }
 
 /// `dir`에서 본 `path`. `..`을 글자로 푼다(열린 파일의 경로와 맞춘다).
-fn join(dir: &Path, path: &str) -> PathBuf {
+pub(crate) fn join(dir: &Path, path: &str) -> PathBuf {
     let mut joined = PathBuf::new();
     for part in dir.join(path).components() {
         match part {

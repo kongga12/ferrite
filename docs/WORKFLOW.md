@@ -3228,6 +3228,12 @@
   - 고침(`project_search.rs`): `ts_output`이 설정 파일을 받아 `outDir`이 없으면 `extends`(글 하나나 배열, 배열은 뒤의 것이 이긴다)를 따라간다. 값은 tsc처럼 그것을 적은 설정 파일 기준으로 풀고, `${configDir}`는 처음 설정 파일의 폴더로 푼다. `.json`을 뺀 이름도 찾고, 패키지 이름(`@tsconfig/node20`)은 보지 않으며, 물려받는 고리는 깊이 8에서 멈춘다.
   - 검증: 단위 시험 `파일_목록은_tsconfig의_outdir를_뺀다`를 파일로 바꾸고 `extends` 꼴(`.json` 뺀 이름, 배열의 뒤, `${configDir}`, 패키지 이름, 제 자신 고리)을 더했다. `packages/a`가 `configs/tsconfig.lib`을 물려받아 `packages/a/dist`가 파일 목록에서 빠진다. 물려받기를 빼면 깨진다. 실제 앱(Windows 11): 같은 꼴의 폴더에서 `packages/a/dist`만 흐렸다. 실제 `tsc`로 풀린 출력 자리를 확인하지는 않았다(로컬에 없다. 경로 풀이는 TypeScript 문서의 규칙대로다).
   - 한계: `node_modules`의 패키지 설정에서 물려받은 `outDir`, `tsconfig.json`이 아닌 이름의 프로젝트 설정은 모른다.
+  - CI: 수동 `ci.yml`(48208834621) `full` 3개 OS 통과(새 시험 ok). Windows는 처음에 이 변경과 상관없는 앱 시험 `스키마_브라우저로_표와_열을_보고_콘솔에서_조회한다`에서 2시간 넘게 멈춰 취소했고, 그 작업만 다시 돌려 28분에 통과했다.
+- [x] Cargo target-dir 읽기(2026-12-09) — 작음
+  - 까닭: Cargo 프로젝트의 빌드 결과물은 늘 `target`으로 보았다. `.cargo/config.toml`의 `[build] target-dir`로 빌드 폴더를 옮기면(워크스페이스가 함께 쓰는 `out`, 위 폴더의 `built/앱` 등) 그 폴더의 `.d`·`.rlib`·실행 파일이 파일로 이동·파일에서 찾기에 섞이고 트리에서도 흐리지 않았다.
+  - 고침(`project_search.rs`): `cargo_target`이 프로젝트 폴더와 그 위 폴더들에서 `.cargo/config.toml`을 가까운 것부터 읽어 처음 나온 `build.target-dir`을 그 `.cargo`를 둔 폴더 기준으로 푼다(Cargo와 같다. 워크스페이스 멤버도 루트의 설정을 따른다). `..`은 CMake 쪽의 `cmake::join`으로 글자로 푼다. 없으면 `target`. `OUTPUT_CONFIGS`에 `config.toml`을 더해 트리·감시가 설정이 바뀌면 다시 구한다.
+  - 검증: 단위 시험 `파일_목록은_cargo_config의_target_dir를_뺀다`(루트 설정을 따르는 멤버, 가까운 설정의 `../../dist/gen`, `target-dir` 없는 가까운 설정은 건너뜀). `cargo_target`을 빼거나 `..` 풀이를 빼면 깨진다. 앱 시험 `빌드_설정_파일이_바뀌면…`에 `.cargo/config.toml`을 밖에서 쓰면 `out`을 흐리는 단계를 더했다(`config.toml`을 목록에서 빼면 깨진다). 실제 도구: `target-dir = "../built/hello"`로 `cargo build`하면 `built/hello/debug`에 빌드된다(로컬 Windows). 실제 앱(Windows 11): 그 폴더에서 `built/hello`만 흐리고 파일로 이동에 빌드 결과물이 나오지 않았다.
+  - 한계: 편집기를 띄운 환경의 `CARGO_TARGET_DIR`, 확장자 없는 옛 `.cargo/config`, `$CARGO_HOME`의 설정(프로젝트 위 폴더가 아니면), `--config`·프로필별 값은 보지 않는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
