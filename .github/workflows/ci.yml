@@ -38,6 +38,8 @@ jobs:
   linux:
     name: ubuntu-latest
     runs-on: ubuntu-latest
+    # 멈춘 시험이 기본 6시간을 다 쓰지 않게 한다(평소 5분, 가장 길게 15분).
+    timeout-minutes: 45
     # DB 시험: MariaDB·Oracle XE 11g·CUBRID는 서비스 컨테이너로 띄운다(Linux 러너만 된다). PostgreSQL은
     # 러너에 깔린 initdb로 시험이 임시 클러스터를 띄운다. Oracle·CUBRID는 러너의 JDK로 JDBC 사이드카를 돌린다.
     # CUBRID는 상태 검사가 없어 시험이 연결될 때까지 다시 연결한다.
@@ -205,6 +207,9 @@ jobs:
     name: full (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ${{ matrix.os }}
+    # 평소 20~30분(Windows가 가장 길다). 캐시가 비어 처음부터 빌드해도 넘지 않게 넉넉히 둔다. Windows에서 앱 시험이
+    # 2시간 넘게 멈춘 적이 있다(#237).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -319,6 +324,7 @@ jobs:
   coverage:
     name: coverage (ferrite-core ≥ 70%)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
