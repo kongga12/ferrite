@@ -107,11 +107,8 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         } else if gradle_projects.contains(&dir) {
             outputs.push(dir.join("build"));
         }
-        if let Some(out) = std::fs::read_to_string(dir.join("tsconfig.json"))
-            .ok()
-            .and_then(|text| ts_output(&text))
-        {
-            outputs.push(dir.join(out));
+        if let Some(out) = ts_output(&dir.join("tsconfig.json")) {
+            outputs.push(out);
         }
         if dir.join("CMakeLists.txt").is_file() {
             outputs.extend(crate::cmake::binary_dirs(&dir));
@@ -223,18 +220,56 @@ static GRADLE_INCLUDE: LazyLock<Regex> =
 static GRADLE_QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"["']([^"'$\n]+)["']"#).unwrap());
 
-/// TypeScript가 컴파일해 내는 폴더(프로젝트 기준): tsconfig.json(주석·끝 쉼표 허용)의 `compilerOptions.outDir`.
-/// 없거나 프로젝트 폴더 자체(`.`)면 None. `extends`로 물려받은 값은 모른다.
-fn ts_output(text: &str) -> Option<String> {
-    let config: serde_json::Value = serde_json::from_str(&crate::jsonc::strip(text)).ok()?;
-    let out = config
-        .get("compilerOptions")?
-        .get("outDir")?
-        .as_str()?
-        .trim()
-        .trim_start_matches("./")
-        .trim_end_matches('/');
-    (!out.is_empty() && out != ".").then(|| out.to_owned())
+/// TypeScript가 컴파일해 내는 폴더: tsconfig.json(주석·끝 쉼표 허용)의 `compilerOptions.outDir`. 없으면 `extends`로
+/// 물려받은 값(배열이면 뒤의 것이 이긴다)이다. tsc처럼 그 값을 적은 설정 파일 기준으로 풀고, `${configDir}`는 처음
+/// 설정 파일의 폴더다. 프로젝트 폴더 자체(`.`)면 None. 패키지 이름의 `extends`(`@tsconfig/node20`)는 보지 않는다.
+fn ts_output(config: &Path) -> Option<PathBuf> {
+    ts_output_from(config, config.parent()?, 0)
+}
+
+fn ts_output_from(config: &Path, config_dir: &Path, depth: usize) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&crate::jsonc::strip(&text)).ok()?;
+    let here = config.parent()?;
+    if let Some(out) = value
+        .get("compilerOptions")
+        .and_then(|options| options.get("outDir"))
+        .and_then(|out| out.as_str())
+    {
+        let (base, out) = match out.trim().strip_prefix("${configDir}") {
+            Some(rest) => (config_dir, rest),
+            None => (here, out.trim()),
+        };
+        let out = out
+            .trim_start_matches('/')
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        return (!out.is_empty() && out != "." && !out.contains('$')).then(|| base.join(out));
+    }
+    // ponytail: 깊이 8에서 멈춘다(서로 물려받는 고리).
+    if depth >= 8 {
+        return None;
+    }
+    let parents: Vec<&str> = match value.get("extends") {
+        Some(serde_json::Value::String(parent)) => vec![parent],
+        Some(serde_json::Value::Array(parents)) => {
+            parents.iter().filter_map(|p| p.as_str()).collect()
+        }
+        _ => Vec::new(),
+    };
+    parents
+        .iter()
+        .rev()
+        .filter(|parent| parent.starts_with('.') || Path::new(parent).is_absolute())
+        .find_map(|parent| {
+            // `"./tsconfig.base"`처럼 `.json`을 빼고 적어도 된다.
+            let path = here.join(parent);
+            let path = match path.is_file() {
+                true => path,
+                false => PathBuf::from(format!("{}.json", path.display())),
+            };
+            ts_output_from(&path, config_dir, depth + 1)
+        })
 }
 
 /// `.classpath`의 출력 폴더들(프로젝트 기준 경로): `kind="output"`의 `path`와 소스 폴더의 `output`.
@@ -837,14 +872,76 @@ includeBuild("plugins")
 
     #[test]
     fn 파일_목록은_tsconfig의_outdir를_뺀다() {
-        assert_eq!(
-            ts_output(r#"{"compilerOptions": {"outDir": "./dist/"}}"#).as_deref(),
-            Some("dist")
-        );
-        assert_eq!(ts_output(r#"{"compilerOptions": {"outDir": "."}}"#), None);
-        assert_eq!(ts_output(r#"{"compilerOptions": {"strict": true}}"#), None);
-        assert_eq!(ts_output("{깨진"), None);
         let root = temp("ts-outputs");
+        let out = |rel: &str, text: &str| {
+            write(&root, rel, text.as_bytes());
+            ts_output(&root.join(rel))
+        };
+        assert_eq!(
+            out("t/a.json", r#"{"compilerOptions": {"outDir": "./dist/"}}"#),
+            Some(root.join("t/dist"))
+        );
+        assert_eq!(
+            out("t/b.json", r#"{"compilerOptions": {"outDir": "."}}"#),
+            None
+        );
+        assert_eq!(
+            out("t/c.json", r#"{"compilerOptions": {"strict": true}}"#),
+            None
+        );
+        assert_eq!(out("t/d.json", "{깨진"), None);
+        // `extends`: 물려준 설정 기준 경로, 배열은 뒤의 것, `${configDir}`는 물려받는 쪽, 패키지 이름은 보지 않는다.
+        write(
+            &root,
+            "configs/tsconfig.lib.json",
+            br#"{"compilerOptions": {"outDir": "${configDir}/dist"}}"#,
+        );
+        write(
+            &root,
+            "t/base-a.json",
+            br#"{"compilerOptions": {"outDir": "./lib"}}"#,
+        );
+        write(
+            &root,
+            "t/base-b.json",
+            br#"{"compilerOptions": {"outDir": "./build"}}"#,
+        );
+        write(
+            &root,
+            "t/base-c.json",
+            br#"{"compilerOptions": {"strict": true}}"#,
+        );
+        assert_eq!(
+            out("t/e.json", r#"{"extends": "./base-a"}"#),
+            Some(root.join("t/lib"))
+        );
+        assert_eq!(
+            out(
+                "t/f.json",
+                r#"{"extends": ["./base-a.json", "./base-b.json", "./base-c.json"]}"#
+            ),
+            Some(root.join("t/build"))
+        );
+        assert_eq!(
+            out(
+                "t/g.json",
+                r#"{"extends": "@tsconfig/node20/tsconfig.json"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            out("t/h.json", r#"{"extends": "./h.json"}"#),
+            None,
+            "제 자신을 물려받는 고리"
+        );
+        fs::remove_dir_all(root.join("t")).unwrap();
+        write(
+            &root,
+            "packages/a/tsconfig.json",
+            br#"{"extends": "../../configs/tsconfig.lib.json"}"#,
+        );
+        write(&root, "packages/a/src/index.ts", b"");
+        write(&root, "packages/a/dist/index.js", b"");
         // tsconfig.json은 주석과 끝 쉼표를 쓴다.
         write(
             &root,
@@ -858,7 +955,14 @@ includeBuild("plugins")
         let files = list_files(&root, &AtomicBool::new(false));
         assert_eq!(
             files,
-            ["docs/out/guide.md", "web/src/app.ts", "web/tsconfig.json"]
+            [
+                "configs/tsconfig.lib.json",
+                "docs/out/guide.md",
+                "packages/a/src/index.ts",
+                "packages/a/tsconfig.json",
+                "web/src/app.ts",
+                "web/tsconfig.json"
+            ]
         );
         fs::remove_dir_all(&root).unwrap();
     }
