@@ -3260,6 +3260,12 @@
     - 실제 도구: Maven 3(오프라인)으로 `compile`하면 손자 모듈이 `services/board/out/classes`에 빌드된다(로컬 Windows).
     - 실제 앱(Windows 11): 그 폴더에서 `services/board/out`만 흐리고, 파일로 이동에 `.class`가 나오지 않았다.
   - 한계: 저장소에서 받는 부모(Spring Boot 등)의 값, `${project.basedir}` 외의 속성(`${project.parent.basedir}` 등), 프로필이 바꾼 `<directory>`는 모른다. 실제 Surefire 실행으로 보고서를 읽지는 않았다(단위 시험의 보고서 꼴은 기존 Maven 시험과 같다).
+  - CI: 수동 `ci.yml`(48252545870) `full` 3개 OS 통과(새 단위 시험 둘 ok, 기존 실제 Maven 시험도 통과).
+- [x] CI 작업 시간 제한(2026-12-09) — 작음
+  - 까닭: `ci.yml`의 작업에 `timeout-minutes`가 없어 GitHub 기본값(6시간)을 썼다. #237 수동 실행에서 Windows `full`이 앱 시험 `스키마_브라우저로_표와_열을_보고_콘솔에서_조회한다`에서 2시간 넘게 멈춰, 손으로 취소하기 전까지 결과를 받지 못했다. `adapters.yml`에는 이미 있었다.
+  - 고침(`.github/workflows/ci.yml`): `linux` 45분, `full` 90분, `coverage` 30분. 최근 성공 실행 30번(2026-12-09 기준)에서 잰 시간은 `ubuntu-latest` 평균 5분·최대 15분, `full` Windows 평균 29분·최대 32분, ubuntu·macOS 평균 19~21분·최대 24분이다. 캐시가 비어 처음부터 빌드하는 경우(주 1회 `schedule` 등)를 생각해 넉넉히 두었다.
+  - 검증: 이 PR의 CI와 수동 `full` 실행이 바뀐 파일로 정상 도는 것으로 문법을 확인한다(로컬에 actionlint·PyYAML이 없다). 시간 제한이 실제로 걸려 작업을 끊는 것은 확인하지 않았다.
+  - 한계: 멈춘 원인(스키마 브라우저 시험의 Windows 멈춤)은 고치지 않았다. 이제는 90분에 실패로 끝나니 그 작업만 다시 돌린다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
