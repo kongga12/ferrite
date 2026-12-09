@@ -3246,6 +3246,20 @@
   - 고침: `project_search::gradle_project_output`이 프로젝트 폴더의 출력 폴더를 build_outputs와 같게 정한다. 제 스크립트의 값, 없으면 그 프로젝트를 `include`한 빌드 루트(위로 가까운 settings가 있는 폴더)의 `subprojects {}`·`allprojects {}`가 물려준 값, 없으면 `build`다. 빌드 파일도 물려받은 값도 없으면 프로젝트로 보지 않는다. `output_owner`가 이것을 쓰고, 보고서 찾기·작업 경로(`:app:test`)·`@DisplayName` 자리 찾기가 모두 `output_owner`를 거친다(`@DisplayName` 쪽은 따로 시험하지 않았다). 쓰이지 않게 된 `gradle_output`은 지웠다.
   - 검증: 단위 시험 `루트의_subprojects가_바꾼_출력_폴더의_보고서를_찾고_작업을_읽는다`(빌드 파일 없는 `app`·정하지 않은 `lib`의 `out` 보고서를 찾고 작업을 읽음, 루트의 `out`과 `include`하지 않은 `docs/out`은 보고서가 아님). 두 쪽 물려받기 중 하나를 빼거나 `include` 확인을 빼면 깨진다. 실제 도구(`test_tools`): `gradle_루트가_물려준_출력_폴더의_보고서를_읽는다`는 빌드 파일 없는 하위 프로젝트를 루트 `subprojects {}`(java·JUnit 5·`out`)로 Gradle 9.2가 돌려 `app/out/test-results`의 결과·작업(`:app:test`)·실패 줄을 읽는다(로컬 Windows). 빌드 파일 없는 쪽 물려받기를 빼면 깨진다. 기존 `gradle_출력_폴더를_바꾼…`도 그대로 통과.
   - 한계: 위 항목의 블록 읽기 한계를 그대로 물려받는다. 실제 앱 창의 결과 트리로는 확인하지 않았다(실제 도구 시험이 같은 보고서 읽기를 거친다).
+  - CI: 수동 `ci.yml`(48246100503) `full` 3개 OS 통과(새 단위 시험·새 실제 Gradle 시험 ok).
+- [x] 부모 POM의 <directory>(2026-12-09) — 작음
+  - 까닭: Maven은 `<build><directory>`를 부모 POM에서 물려받는다. 부모 POM에서 `${project.basedir}/out`처럼 출력 폴더를 한 번 정하면, 그것을 적지 않은 자식 모듈도 `out`에 빌드한다. 그런데 자식 제 pom.xml만 읽어 `target`으로 보았다. 그래서 자식의 `.class`·매퍼 XML 사본이 파일로 이동·찾기에 섞였고, 그 자리의 Surefire 보고서에서 모듈 이름도 못 읽었다.
+  - 고침(`project_search.rs`)
+    - `maven_project_output`: 제 pom.xml의 `<build><directory>`(`maven_directory`, 적지 않았으면 `None`)를 먼저 본다. 없으면 `<parent>`의 `<relativePath>`(기본 `../pom.xml`, 폴더면 그 안의 pom.xml)를 따라 부모·할아버지에서 찾는다(깊이 8). 값은 물려받는 쪽 기준으로 푼다.
+    - `<relativePath/>`(저장소에서 받는 부모)와, 그 자리의 pom이 `<parent>`와 다른 `artifactId`인 경우는 Maven처럼 따르지 않는다.
+    - `build_outputs`와 `test_report::output_owner`가 이 함수를 쓴다(`maven_output`을 바꿨다).
+  - 검증
+    - 단위 시험 `파일_목록은_부모_pom이_물려준_출력_폴더를_뺀다`: 기본 자리에서 물려받기, 제 값이 이김, 폴더로 적은 `relativePath`로 할아버지까지, `<relativePath/>`, 다른 `artifactId`를 본다.
+    - 단위 시험 `부모_pom이_물려준_출력_폴더의_보고서에서_모듈을_읽는다`: `web/out/surefire-reports`의 보고서에서 모듈 `web`을 읽는다.
+    - 부모 따라가기, `artifactId` 확인, 폴더 꼴 `relativePath` 처리 중 하나를 빼면 깨진다.
+    - 실제 도구: Maven 3(오프라인)으로 `compile`하면 손자 모듈이 `services/board/out/classes`에 빌드된다(로컬 Windows).
+    - 실제 앱(Windows 11): 그 폴더에서 `services/board/out`만 흐리고, 파일로 이동에 `.class`가 나오지 않았다.
+  - 한계: 저장소에서 받는 부모(Spring Boot 등)의 값, `${project.basedir}` 외의 속성(`${project.parent.basedir}` 등), 프로필이 바꾼 `<directory>`는 모른다. 실제 Surefire 실행으로 보고서를 읽지는 않았다(단위 시험의 보고서 꼴은 기존 Maven 시험과 같다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
