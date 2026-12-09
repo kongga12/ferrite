@@ -992,11 +992,11 @@ fn gradle_settings_above(dir: &Path) -> Option<(PathBuf, String)> {
 }
 
 /// 설정의 주석: 블록 주석과 줄 전체가 주석인 줄(문자열 속 `//`는 건드리지 않게 줄 끝 주석은 둔다).
-static GRADLE_COMMENT: LazyLock<Regex> =
+pub(crate) static GRADLE_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?ms)/\*.*?\*/|^[ \t]*//[^\n]*").unwrap());
 /// 프로젝트 폴더를 적은 줄: `project(":app").projectDir = file("modules/app")`,
 /// `project(':app').projectDir = new File(settingsDir, 'modules/app')`(`rootDir`·`File(…)`도). (경로, 폴더).
-static GRADLE_PROJECT_DIR: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static GRADLE_PROJECT_DIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"project\s*\(\s*["']([^"']+)["']\s*\)\s*\.\s*projectDir\s*=\s*(?:new\s+)?(?:file|File)\s*\(\s*(?:(?:settingsDir|rootDir|rootProject\.projectDir)\s*,\s*)?["']([^"'$]+)["']\s*\)"#).unwrap()
 });
 /// 품은 빌드: `includeBuild("lib")`, `includeBuild 'lib'`. (폴더).

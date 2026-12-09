@@ -68,6 +68,17 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         projects.extend(children(&child));
         projects.push(child);
     }
+    // 설정이 묶은 Gradle 하위 프로젝트: 두 단계보다 깊어도(`include(":services:board:api")`) 보고, 빌드 파일이
+    // 없어도(루트의 `subprojects {}`가 정한다) `build`를 낸다.
+    let gradle_projects: Vec<PathBuf> = projects
+        .iter()
+        .flat_map(|dir| gradle_subprojects(dir))
+        .collect();
+    for dir in &gradle_projects {
+        if !projects.contains(dir) {
+            projects.push(dir.clone());
+        }
+    }
     let mut outputs = Vec::new();
     for dir in projects {
         if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
@@ -83,6 +94,8 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
             .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
         {
             outputs.push(dir.join(gradle_output(&script)));
+        } else if gradle_projects.contains(&dir) {
+            outputs.push(dir.join("build"));
         }
         if let Some(out) = std::fs::read_to_string(dir.join("tsconfig.json"))
             .ok()
@@ -140,6 +153,46 @@ pub(crate) fn gradle_output(script: &str) -> String {
         .last()
         .map_or_else(|| "build".to_owned(), |c| c[1].to_owned())
 }
+
+/// Gradle 설정(`settings.gradle(.kts)`)이 `include`한 하위 프로젝트 폴더: `include(":a:b")`·`include 'a', 'b:c'`
+/// (괄호 안은 여러 줄이어도 된다)의 경로를 폴더로 바꾸고(`:a:b` → `a/b`), `project(":x").projectDir = file("…")`로
+/// 옮긴 폴더는 그 폴더로 한다. 설정은 글로만 읽는다(반복문·변수로 정한 것은 모른다).
+fn gradle_subprojects(dir: &Path) -> Vec<PathBuf> {
+    let Some(settings) = ["settings.gradle", "settings.gradle.kts"]
+        .iter()
+        .find_map(|f| std::fs::read(dir.join(f)).ok())
+    else {
+        return Vec::new();
+    };
+    let settings = String::from_utf8_lossy(&settings);
+    let settings = crate::test_report::GRADLE_COMMENT.replace_all(&settings, "");
+    let moved: Vec<(String, String)> = crate::test_report::GRADLE_PROJECT_DIR
+        .captures_iter(&settings)
+        .map(|c| (c[1].trim_start_matches(':').to_owned(), c[2].to_owned()))
+        .collect();
+    GRADLE_INCLUDE
+        .captures_iter(&settings)
+        .flat_map(|c| {
+            let args = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+            GRADLE_QUOTED
+                .captures_iter(args)
+                .map(|q| q[1].trim_start_matches(':').to_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|path| !path.is_empty())
+        .map(|path| match moved.iter().find(|(name, _)| *name == path) {
+            Some((_, folder)) => dir.join(folder),
+            None => dir.join(path.replace(':', "/")),
+        })
+        .collect()
+}
+
+/// `include(…)`(괄호 안, 여러 줄) 또는 `include '…', '…'`(줄 끝까지).
+static GRADLE_INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*include\b\s*(?:\(([^)]*)\)|([^\n(]*))").unwrap());
+/// 따옴표 안의 글(변수 `$`는 뺀다).
+static GRADLE_QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"["']([^"'$\n]+)["']"#).unwrap());
 
 /// TypeScript가 컴파일해 내는 폴더(프로젝트 기준): tsconfig.json(주석·끝 쉼표 허용)의 `compilerOptions.outDir`.
 /// 없거나 프로젝트 폴더 자체(`.`)면 None. `extends`로 물려받은 값은 모른다.
@@ -640,6 +693,61 @@ mod tests {
         assert_eq!(
             files,
             ["api/build.gradle.kts", "api/build/notes.md", "web/pom.xml"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_settings_gradle이_묶은_깊은_하위_프로젝트의_build도_뺀다() {
+        let root = temp("gradle-deep");
+        write(
+            &root,
+            "settings.gradle.kts",
+            br#"rootProject.name = "board"
+// include(":old")
+include(
+    ":services:board:api",
+    ":services:board:core",
+)
+include(":app")
+project(":app").projectDir = file("modules/application")
+includeBuild("plugins")
+"#,
+        );
+        // 출력 폴더를 바꾼 깊은 하위 프로젝트, 빌드 파일 없는 깊은 하위 프로젝트(루트가 정한다), 옮긴 프로젝트.
+        write(
+            &root,
+            "services/board/api/build.gradle.kts",
+            b"layout.buildDirectory = file(\"out\")\n",
+        );
+        write(&root, "services/board/api/out/classes/Api.class", b"");
+        write(&root, "services/board/core/src/main/java/Core.java", b"");
+        write(&root, "services/board/core/build/classes/Core.class", b"");
+        write(&root, "modules/application/build/libs/app.jar", b"");
+        // 주석으로 뺀 프로젝트와 품은 빌드(제 빌드 파일이 없다)의 `build`는 둔다.
+        write(&root, "old/build/notes.md", b"");
+        write(&root, "plugins/build/notes.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                "old/build/notes.md",
+                "plugins/build/notes.md",
+                "services/board/api/build.gradle.kts",
+                "services/board/core/src/main/java/Core.java",
+                "settings.gradle.kts",
+            ]
+        );
+        // Groovy 꼴: 괄호 없이 여러 개.
+        fs::remove_file(root.join("settings.gradle.kts")).unwrap();
+        write(
+            &root,
+            "settings.gradle",
+            b"include 'services:board:core', ':old'\n",
+        );
+        assert_eq!(
+            gradle_subprojects(&root),
+            [root.join("services/board/core"), root.join("old")]
         );
         fs::remove_dir_all(&root).unwrap();
     }
