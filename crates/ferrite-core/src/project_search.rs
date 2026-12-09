@@ -172,10 +172,31 @@ static GRADLE_BUILD_DIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*(?:project\.)?(?:buildDir|layout\.buildDirectory)\s*(?:=|\.set\s*\()[^\n"']*["']([^"'$\n]+)["']"#).unwrap()
 });
 
-/// Gradle의 출력 폴더(프로젝트 기준): 위 꼴의 한 줄, 없으면 `build`. 루트 프로젝트 기준의 값(`rootProject`·`rootDir`)은
-/// 모르니 `build`로 둔다.
-pub(crate) fn gradle_output(script: &str) -> String {
-    gradle_own_output(script).unwrap_or_else(|| "build".to_owned())
+/// Gradle 프로젝트 폴더의 출력 폴더(프로젝트 기준). 제 스크립트의 값(위 꼴의 한 줄), 없으면 그 프로젝트를
+/// `include`한 빌드 루트(위로 가까운 settings가 있는 폴더)의 `subprojects {}`·`allprojects {}`가 물려준 값, 없으면
+/// `build`. 빌드 파일도 물려받은 값도 없으면 `None`. 루트 프로젝트 기준의 값(`rootProject`·`rootDir`)은 모르니 `build`로 둔다.
+pub(crate) fn gradle_project_output(project: &Path) -> Option<String> {
+    let shared = || {
+        project
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                ["settings.gradle", "settings.gradle.kts"]
+                    .iter()
+                    .any(|f| dir.join(f).is_file())
+            })
+            .filter(|root| gradle_subprojects(root).iter().any(|p| p == project))
+            .and_then(gradle_script)
+            .and_then(|script| gradle_shared_output(&script))
+    };
+    match gradle_script(project) {
+        Some(script) => Some(
+            gradle_own_output(&script)
+                .or_else(shared)
+                .unwrap_or_else(|| "build".to_owned()),
+        ),
+        None => shared(),
+    }
 }
 
 /// 스크립트가 제 프로젝트에 정한 출력 폴더: 블록 밖의 줄, 없으면 `allprojects {}` 안의 줄.
@@ -829,7 +850,8 @@ mod tests {
                 "own",
             ),
         ] {
-            assert_eq!(gradle_output(script), output, "{script}");
+            let own = gradle_own_output(script).unwrap_or_else(|| "build".to_owned());
+            assert_eq!(own, output, "{script}");
         }
         for (script, output) in [
             (

@@ -2229,3 +2229,40 @@ fn 출력_폴더를_바꾼_프로젝트의_보고서를_찾고_작업과_모듈�
     assert_eq!(read_report(&maven).unwrap()[0].task.as_deref(), Some("web"));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn 루트의_subprojects가_바꾼_출력_폴더의_보고서를_찾고_작업을_읽는다() {
+    let root = std::env::temp_dir().join(format!("ferrite-shared-reports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let file = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    file("settings.gradle", "include 'app', 'lib'\n");
+    file(
+        "build.gradle",
+        "subprojects {\n    apply plugin: 'java'\n    buildDir = 'out'\n}\n",
+    );
+    // 빌드 파일이 없는 `app`, 출력 폴더를 정하지 않은 `lib`은 물려받는다. 루트 자신은 `build`라 `out`은 보고서가 아니다.
+    let app = file("app/out/test-results/test/TEST-a.xml", GRADLE);
+    file("lib/build.gradle", "dependencies {}\n");
+    let lib = file("lib/out/test-results/test/TEST-b.xml", GRADLE);
+    file("out/test-results/test/TEST-c.xml", GRADLE);
+    // `include`하지 않은 폴더는 물려받지 않는다.
+    file("docs/out/test-results/test/TEST-d.xml", GRADLE);
+    let before = SystemTime::now() - Duration::from_secs(60);
+    let mut gradle = report_files(Tool::Gradle, &root, Path::new("/없는/폴더"), before);
+    gradle.sort();
+    assert_eq!(gradle, [app.clone(), lib.clone()]);
+    assert_eq!(
+        read_report(&app).unwrap()[0].task.as_deref(),
+        Some(":app:test")
+    );
+    assert_eq!(
+        read_report(&lib).unwrap()[0].task.as_deref(),
+        Some(":lib:test")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
