@@ -850,17 +850,15 @@ fn display_names(path: &Path, gradle: bool, cases: &mut [Case]) {
 }
 
 /// 빌드 출력 폴더(Gradle `build`, Maven `target`, 또는 스크립트가 바꾼 폴더)를 가진 프로젝트 폴더. 바꾼 폴더는
-/// 위 세 단계 안에서 `build.gradle(.kts)`·pom.xml이 그 폴더를 출력으로 적은 프로젝트다(`project_search`와 같게 읽는다).
+/// 위 세 단계 안에서 `build.gradle(.kts)`(또는 루트의 `subprojects {}`가 물려준 값)·pom.xml이 그 폴더를 출력으로 적은
+/// 프로젝트다(`project_search`와 같게 읽는다).
 fn output_owner(output: &Path, gradle: bool) -> Option<&Path> {
     if output.file_name()? == if gradle { "build" } else { "target" } {
         return output.parent();
     }
     output.ancestors().skip(1).take(3).find(|project| {
         let custom = if gradle {
-            ["build.gradle", "build.gradle.kts"]
-                .iter()
-                .find_map(|f| std::fs::read_to_string(project.join(f)).ok())
-                .map(|script| crate::project_search::gradle_output(&script))
+            crate::project_search::gradle_project_output(project)
         } else {
             std::fs::read_to_string(project.join("pom.xml"))
                 .ok()
