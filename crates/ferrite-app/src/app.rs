@@ -5046,8 +5046,10 @@ mod tests {
             run_until(&mut harness, |app| built(app, "bin")),
             ".classpath를 다시 읽지 않음"
         );
-        // Cargo 설정이 빌드 폴더를 옮기면 그 폴더를 흐린다.
+        // 펼친 `.cargo`의 설정이 빌드 폴더를 옮기면 그 폴더를 흐린다(트리 감시는 펼친 폴더만 본다).
         assert!(!built(harness.state(), "out"));
+        harness.get_by_label(".cargo").click();
+        harness.run();
         fs::write(
             dir.join(".cargo/config.toml"),
             "[build]\ntarget-dir = \"out\"\n",

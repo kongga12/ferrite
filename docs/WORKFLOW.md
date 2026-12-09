@@ -3232,8 +3232,8 @@
 - [x] Cargo target-dir 읽기(2026-12-09) — 작음
   - 까닭: Cargo 프로젝트의 빌드 결과물은 늘 `target`으로 보았다. `.cargo/config.toml`의 `[build] target-dir`로 빌드 폴더를 옮기면(워크스페이스가 함께 쓰는 `out`, 위 폴더의 `built/앱` 등) 그 폴더의 `.d`·`.rlib`·실행 파일이 파일로 이동·파일에서 찾기에 섞이고 트리에서도 흐리지 않았다.
   - 고침(`project_search.rs`): `cargo_target`이 프로젝트 폴더와 그 위 폴더들에서 `.cargo/config.toml`을 가까운 것부터 읽어 처음 나온 `build.target-dir`을 그 `.cargo`를 둔 폴더 기준으로 푼다(Cargo와 같다. 워크스페이스 멤버도 루트의 설정을 따른다). `..`은 CMake 쪽의 `cmake::join`으로 글자로 푼다. 없으면 `target`. `OUTPUT_CONFIGS`에 `config.toml`을 더해 트리·감시가 설정이 바뀌면 다시 구한다.
-  - 검증: 단위 시험 `파일_목록은_cargo_config의_target_dir를_뺀다`(루트 설정을 따르는 멤버, 가까운 설정의 `../../dist/gen`, `target-dir` 없는 가까운 설정은 건너뜀). `cargo_target`을 빼거나 `..` 풀이를 빼면 깨진다. 앱 시험 `빌드_설정_파일이_바뀌면…`에 `.cargo/config.toml`을 밖에서 쓰면 `out`을 흐리는 단계를 더했다(`config.toml`을 목록에서 빼면 깨진다). 실제 도구: `target-dir = "../built/hello"`로 `cargo build`하면 `built/hello/debug`에 빌드된다(로컬 Windows). 실제 앱(Windows 11): 그 폴더에서 `built/hello`만 흐리고 파일로 이동에 빌드 결과물이 나오지 않았다.
-  - 한계: 편집기를 띄운 환경의 `CARGO_TARGET_DIR`, 확장자 없는 옛 `.cargo/config`, `$CARGO_HOME`의 설정(프로젝트 위 폴더가 아니면), `--config`·프로필별 값은 보지 않는다.
+  - 검증: 단위 시험 `파일_목록은_cargo_config의_target_dir를_뺀다`(루트 설정을 따르는 멤버, 가까운 설정의 `../../dist/gen`, `target-dir` 없는 가까운 설정은 건너뜀). `cargo_target`을 빼거나 `..` 풀이를 빼면 깨진다. 앱 시험 `빌드_설정_파일이_바뀌면…`에 펼친 `.cargo`의 `config.toml`을 밖에서 쓰면 `out`을 흐리는 단계를, 감시 시험 `프로젝트의_바뀐_파일을…`에 그 뒤 `rs/out`의 파일을 거르는 단계를 더했다(`config.toml`을 목록에서 빼면 감시 시험이 깨진다). 실제 도구: `target-dir = "../built/hello"`로 `cargo build`하면 `built/hello/debug`에 빌드된다(로컬 Windows). 실제 앱(Windows 11): 그 폴더에서 `built/hello`만 흐리고 파일로 이동에 빌드 결과물이 나오지 않았다.
+  - 한계: 편집기를 띄운 환경의 `CARGO_TARGET_DIR`, 확장자 없는 옛 `.cargo/config`, `$CARGO_HOME`의 설정(프로젝트 위 폴더가 아니면), `--config`·프로필별 값은 보지 않는다. 트리는 펼친 폴더만 감시하므로 Linux·macOS에서 펼치지 않은 `.cargo`의 설정을 밖에서 바꾸면 그 폴더를 펼치거나 다시 열 때 알아본다(처음 PR CI에서 앱 시험이 이것으로 깨져 시험을 펼친 뒤 쓰도록 고쳤다. 파일로 이동·찾기가 쓰는 프로젝트 감시는 재귀라 바로 안다).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
