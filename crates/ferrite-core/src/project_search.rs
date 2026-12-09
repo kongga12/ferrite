@@ -79,6 +79,16 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
             projects.push(dir.clone());
         }
     }
+    // pom.xml이 묶은 Maven 모듈: 모듈의 모듈까지 따라간다(`services/pom.xml` → `board` → `api`).
+    let mut next = 0;
+    while next < projects.len() {
+        for module in maven_modules(&projects[next]) {
+            if !projects.contains(&module) {
+                projects.push(module);
+            }
+        }
+        next += 1;
+    }
     let mut outputs = Vec::new();
     for dir in projects {
         if let Ok(text) = std::fs::read_to_string(dir.join(".classpath")) {
@@ -184,6 +194,25 @@ fn gradle_subprojects(dir: &Path) -> Vec<PathBuf> {
             Some((_, folder)) => dir.join(folder),
             None => dir.join(path.replace(':', "/")),
         })
+        .collect()
+}
+
+/// pom.xml의 `<modules>`(프로필 밖)가 묶은 모듈 폴더. pom.xml이 아닌 이름의 pom(`<module>web/pom-dev.xml</module>`)은
+/// 모른다.
+fn maven_modules(dir: &Path) -> Vec<PathBuf> {
+    let Ok(pom) = std::fs::read_to_string(dir.join("pom.xml")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&pom) else {
+        return Vec::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.has_tag_name("modules"))
+        .flat_map(|modules| modules.children().filter(|n| n.has_tag_name("module")))
+        .filter_map(|module| module.text().map(str::trim))
+        .filter(|module| !module.is_empty() && !module.contains("${"))
+        .map(|module| dir.join(module))
         .collect()
 }
 
@@ -749,6 +778,60 @@ includeBuild("plugins")
             gradle_subprojects(&root),
             [root.join("services/board/core"), root.join("old")]
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 빌드_결과물은_pom이_묶은_깊은_maven_모듈까지_본다() {
+        let root = temp("maven-deep");
+        let pom = |modules: &str, build: &str| {
+            format!("<project><modules>{modules}</modules><build>{build}</build></project>")
+        };
+        write(
+            &root,
+            "pom.xml",
+            pom("<module>services</module>", "").as_bytes(),
+        );
+        write(
+            &root,
+            "services/pom.xml",
+            pom("<module>board</module>", "").as_bytes(),
+        );
+        // 세 단계 깊은 모듈 둘: 출력 폴더를 바꾼 것과 그대로(`target`)인 것.
+        write(
+            &root,
+            "services/board/pom.xml",
+            pom("<module>api</module><module>batch</module>", "").as_bytes(),
+        );
+        write(
+            &root,
+            "services/board/api/pom.xml",
+            pom("", "<directory>out</directory>").as_bytes(),
+        );
+        write(&root, "services/board/api/out/classes/Api_SQL.xml", b"");
+        write(
+            &root,
+            "services/board/api/src/main/resources/Api_SQL.xml",
+            b"",
+        );
+        write(&root, "services/board/batch/pom.xml", b"<project/>");
+        let outputs = build_outputs(&root);
+        assert!(
+            outputs.contains(&root.join("services/board/api/out")),
+            "{outputs:?}"
+        );
+        assert!(
+            outputs.contains(&root.join("services/board/batch/target")),
+            "{outputs:?}"
+        );
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with("services/board/api/out")),
+            "{files:?}"
+        );
+        assert!(files.contains(&"services/board/api/src/main/resources/Api_SQL.xml".to_owned()));
         fs::remove_dir_all(&root).unwrap();
     }
 

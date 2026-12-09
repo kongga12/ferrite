@@ -3215,6 +3215,12 @@
   - 고침(`project_search.rs`): `gradle_subprojects`가 settings.gradle(.kts)의 `include(…)`(괄호 안 여러 줄)·`include '…', '…'`를 읽어 경로를 폴더로 바꾸고(`:a:b` → `a/b`), `project(":x").projectDir = file("…")`로 옮긴 프로젝트는 그 폴더로 한다(주석과 그 정규식은 `test_report`의 것을 함께 쓴다). 그 폴더도 프로젝트로 보고, 빌드 파일이 없으면 `build`를 결과물로 더한다.
   - 검증: 단위 시험 `파일_목록은_settings_gradle이_묶은_깊은_하위_프로젝트의_build도_뺀다`(출력 폴더를 바꾼 세 단계 깊은 프로젝트, 빌드 파일 없는 깊은 프로젝트, 옮긴 프로젝트는 빼고, 주석으로 뺀 `include`와 `includeBuild`의 `build`는 둔다. Groovy 꼴도. 고침을 빼면 깨진다). 실제 Gradle 9.2: 루트 `subprojects { apply(plugin = "java") }`로 `:services:board:core`와 `modules/application`으로 옮긴 `:app`을 컴파일하자 `services/board/core/build`·`modules/application/build`에 `.class`가 생겼다. 실제 앱(Windows 11): 그 폴더를 열어 펼치자 `services/board/core/build`만 흐렸다.
   - 한계: 설정은 글로만 읽는다(반복문·변수로 정한 `include`는 모른다). 깊은 하위 프로젝트의 설정 파일이 바뀌어도 트리는 그 폴더를 펼칠 때(위 "펼칠 때 빌드 결과물을 다시 구한다"의 깊이 안)만 다시 구한다. settings.gradle은 루트와 그 아래 두 단계에서만 찾는다.
+  - CI: 수동 `ci.yml`(48192374331) `full` 3개 OS 통과(새 시험 ok).
+- [x] 깊은 Maven 모듈(2026-12-09) — 작음
+  - 까닭: 위 Gradle 항목의 Maven 판이다. pom.xml의 `<modules>`로 묶인 세 단계 이상 깊은 모듈(`services/board/api`)은 프로젝트로 보지 않아 트리가 그 `target`을 흐리지 않았고, 출력 폴더를 바꾼(`<build><directory>`) 깊은 모듈은 파일로 이동·찾기·감시에서도 빠지지 않았다(이름으로 빼는 것은 `target`뿐이다).
+  - 고침(`project_search.rs`): `maven_modules`가 pom.xml의 `<modules>`(프로필 밖)를 읽고, `build_outputs`가 모듈의 모듈까지 따라가 프로젝트로 본다(이미 본 폴더는 건너뛴다).
+  - 검증: 단위 시험 `빌드_결과물은_pom이_묶은_깊은_maven_모듈까지_본다`(루트 → `services` → `board` → `api`·`batch`. `api/out`과 `batch/target`이 결과물이고 파일 목록에 `api/out`이 없다. 고침을 빼면 깨진다). 실제 Maven(오프라인, JDK 21): 같은 꼴의 집합 pom들로 `mvn -o compile`하자 `services/board/api/out/classes`에 `.class`가 생겼고, 실제 앱(Windows 11)이 그 `out`만 흐렸다.
+  - 한계: 프로필 안의 `<modules>`, pom.xml이 아닌 이름의 모듈 pom(`<module>web/pom-dev.xml</module>`), 부모 POM에서 물려받은 `<directory>`는 모른다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
