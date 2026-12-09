@@ -71,12 +71,17 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         projects.push(child);
     }
     // 설정이 묶은 Gradle 하위 프로젝트: 두 단계보다 깊어도(`include(":services:board:api")`) 보고, 빌드 파일이
-    // 없어도(루트의 `subprojects {}`가 정한다) `build`를 낸다.
-    let gradle_projects: Vec<PathBuf> = projects
+    // 없어도(루트의 `subprojects {}`가 정한다) 낸다. 루트의 `subprojects {}`·`allprojects {}`가 바꾼 출력 폴더를 함께 둔다.
+    let gradle_projects: Vec<(PathBuf, Option<String>)> = projects
         .iter()
-        .flat_map(|dir| gradle_subprojects(dir))
+        .flat_map(|dir| {
+            let shared = gradle_script(dir).and_then(|script| gradle_shared_output(&script));
+            gradle_subprojects(dir)
+                .into_iter()
+                .map(move |project| (project, shared.clone()))
+        })
         .collect();
-    for dir in &gradle_projects {
+    for (dir, _) in &gradle_projects {
         if !projects.contains(dir) {
             projects.push(dir.clone());
         }
@@ -101,13 +106,16 @@ pub fn build_outputs(root: &Path) -> Vec<PathBuf> {
         } else if dir.join("Cargo.toml").is_file() {
             outputs.push(cargo_target(&dir));
         }
-        if let Some(script) = ["build.gradle", "build.gradle.kts"]
-            .iter()
-            .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
-        {
-            outputs.push(dir.join(gradle_output(&script)));
-        } else if gradle_projects.contains(&dir) {
-            outputs.push(dir.join("build"));
+        // 하위 프로젝트 제 스크립트의 값이 루트가 물려준 값보다 앞선다(루트를 먼저 평가한다).
+        let script = gradle_script(&dir);
+        let included = gradle_projects.iter().find(|(project, _)| *project == dir);
+        if script.is_some() || included.is_some() {
+            let output = script
+                .as_deref()
+                .and_then(gradle_own_output)
+                .or_else(|| included.and_then(|(_, shared)| shared.clone()))
+                .unwrap_or_else(|| "build".to_owned());
+            outputs.push(dir.join(output));
         }
         if let Some(out) = ts_output(&dir.join("tsconfig.json")) {
             outputs.push(out);
@@ -167,6 +175,40 @@ static GRADLE_BUILD_DIR: LazyLock<Regex> = LazyLock::new(|| {
 /// Gradle의 출력 폴더(프로젝트 기준): 위 꼴의 한 줄, 없으면 `build`. 루트 프로젝트 기준의 값(`rootProject`·`rootDir`)은
 /// 모르니 `build`로 둔다.
 pub(crate) fn gradle_output(script: &str) -> String {
+    gradle_own_output(script).unwrap_or_else(|| "build".to_owned())
+}
+
+/// 스크립트가 제 프로젝트에 정한 출력 폴더: 블록 밖의 줄, 없으면 `allprojects {}` 안의 줄.
+/// `subprojects {}` 안의 줄은 하위 프로젝트의 것이라 보지 않는다.
+fn gradle_own_output(script: &str) -> Option<String> {
+    let blocks = gradle_shared_blocks(script);
+    let mut outside = String::new();
+    let mut at = 0;
+    for (_, body) in &blocks {
+        if body.start >= at {
+            outside.push_str(&script[at..body.start]);
+            at = body.end;
+        }
+    }
+    outside.push_str(&script[at..]);
+    gradle_build_dir(&outside).or_else(|| {
+        blocks
+            .iter()
+            .rev()
+            .filter(|(sub, _)| !sub)
+            .find_map(|(_, body)| gradle_build_dir(&script[body.clone()]))
+    })
+}
+
+/// 루트 스크립트가 하위 프로젝트에 물려주는 출력 폴더: `subprojects {}`·`allprojects {}` 안의 줄(뒤의 것이 이긴다).
+fn gradle_shared_output(script: &str) -> Option<String> {
+    gradle_shared_blocks(script)
+        .into_iter()
+        .rev()
+        .find_map(|(_, body)| gradle_build_dir(&script[body]))
+}
+
+fn gradle_build_dir(script: &str) -> Option<String> {
     GRADLE_BUILD_DIR
         .captures_iter(script)
         .filter(|c| {
@@ -174,7 +216,38 @@ pub(crate) fn gradle_output(script: &str) -> String {
             !line.contains("rootProject") && !line.contains("rootDir")
         })
         .last()
-        .map_or_else(|| "build".to_owned(), |c| c[1].to_owned())
+        .map(|c| c[1].to_owned())
+}
+
+/// 줄 첫머리의 `subprojects {`·`allprojects {`.
+static GRADLE_SHARED_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*(subprojects|allprojects)\s*\{").unwrap());
+
+/// 스크립트의 `subprojects`·`allprojects` 블록: (subprojects인지, 중괄호 안의 범위).
+// ponytail: 중괄호를 세기만 한다. 문자열·주석 안의 짝 없는 `{`·`}`는 블록 끝을 어긋나게 한다.
+fn gradle_shared_blocks(script: &str) -> Vec<(bool, std::ops::Range<usize>)> {
+    GRADLE_SHARED_BLOCK
+        .captures_iter(script)
+        .filter_map(|c| {
+            let start = c.get(0)?.end();
+            let mut depth = 1;
+            let end = script[start..].char_indices().find_map(|(i, ch)| {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(start + i)
+            })?;
+            Some((&c[1] == "subprojects", start..end))
+        })
+        .collect()
+}
+
+fn gradle_script(dir: &Path) -> Option<String> {
+    ["build.gradle", "build.gradle.kts"]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
 }
 
 /// Gradle 설정(`settings.gradle(.kts)`)이 `include`한 하위 프로젝트 폴더: `include(":a:b")`·`include 'a', 'b:c'`
@@ -748,8 +821,37 @@ mod tests {
                 "tasks.register<Copy>(\"dist\") { from(buildDir); into(\"dist\") }",
                 "build",
             ),
+            // `subprojects {}`는 하위 프로젝트의 것, `allprojects {}`는 블록 밖의 줄이 없을 때 제 것.
+            ("subprojects {\n    buildDir = 'out'\n}", "build"),
+            ("allprojects { buildDir = 'out' }", "out"),
+            (
+                "buildDir = 'own'\nallprojects {\n    buildDir = 'shared'\n}",
+                "own",
+            ),
         ] {
             assert_eq!(gradle_output(script), output, "{script}");
+        }
+        for (script, output) in [
+            (
+                "subprojects {\n    layout.buildDirectory = file(\"out\")\n}",
+                Some("out"),
+            ),
+            (
+                "allprojects { buildDir = 'a' }\nsubprojects { buildDir = 'b' }",
+                Some("b"),
+            ),
+            // 안쪽 블록의 중괄호를 넘어 블록 끝을 찾는다.
+            (
+                "subprojects {\n    repositories { mavenCentral() }\n    buildDir = 'out'\n}\nbuildDir = 'root'",
+                Some("out"),
+            ),
+            (
+                "subprojects { apply(plugin = \"java\") }\nbuildDir = 'root'",
+                None,
+            ),
+            ("subprojects { buildDir = \"$rootDir/out/$name\" }", None),
+        ] {
+            assert_eq!(gradle_shared_output(script).as_deref(), output, "{script}");
         }
     }
 
@@ -828,6 +930,48 @@ includeBuild("plugins")
         assert_eq!(
             gradle_subprojects(&root),
             [root.join("services/board/core"), root.join("old")]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn 파일_목록은_루트의_subprojects가_바꾼_하위_프로젝트의_출력_폴더를_뺀다() {
+        let root = temp("gradle-shared");
+        write(
+            &root,
+            "settings.gradle",
+            b"include ':app', ':lib', ':tool'\n",
+        );
+        write(
+            &root,
+            "build.gradle",
+            b"plugins { id 'base' }\nsubprojects {\n    apply plugin: 'java'\n    repositories { mavenCentral() }\n    buildDir = 'out'\n}\n",
+        );
+        // 루트 자신은 `build`에 빌드한다(`out`은 이름만 같은 폴더).
+        write(&root, "build/tmp/x.txt", b"");
+        write(&root, "out/notes.md", b"");
+        // 빌드 파일이 없거나 출력 폴더를 정하지 않은 하위 프로젝트는 물려받고, 제가 정한 것은 제 것을 쓴다.
+        write(&root, "app/src/App.java", b"");
+        write(&root, "app/out/classes/App.class", b"");
+        write(&root, "lib/build.gradle", b"dependencies {}\n");
+        write(&root, "lib/out/classes/Lib.class", b"");
+        write(&root, "lib/build/notes.md", b"");
+        write(&root, "tool/build.gradle", b"buildDir = 'gen'\n");
+        write(&root, "tool/gen/classes/Tool.class", b"");
+        write(&root, "tool/out/notes.md", b"");
+        let files = list_files(&root, &AtomicBool::new(false));
+        assert_eq!(
+            files,
+            [
+                "app/src/App.java",
+                "build.gradle",
+                "lib/build.gradle",
+                "lib/build/notes.md",
+                "out/notes.md",
+                "settings.gradle",
+                "tool/build.gradle",
+                "tool/out/notes.md",
+            ]
         );
         fs::remove_dir_all(&root).unwrap();
     }
