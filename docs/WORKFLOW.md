@@ -3221,6 +3221,7 @@
   - 고침(`project_search.rs`): `maven_modules`가 pom.xml의 `<modules>`(프로필 밖)를 읽고, `build_outputs`가 모듈의 모듈까지 따라가 프로젝트로 본다(이미 본 폴더는 건너뛴다).
   - 검증: 단위 시험 `빌드_결과물은_pom이_묶은_깊은_maven_모듈까지_본다`(루트 → `services` → `board` → `api`·`batch`. `api/out`과 `batch/target`이 결과물이고 파일 목록에 `api/out`이 없다. 고침을 빼면 깨진다). 실제 Maven(오프라인, JDK 21): 같은 꼴의 집합 pom들로 `mvn -o compile`하자 `services/board/api/out/classes`에 `.class`가 생겼고, 실제 앱(Windows 11)이 그 `out`만 흐렸다.
   - 한계: 프로필 안의 `<modules>`, pom.xml이 아닌 이름의 모듈 pom(`<module>web/pom-dev.xml</module>`), 부모 POM에서 물려받은 `<directory>`는 모른다.
+  - CI 고침: 수동 `ci.yml`(48198788320) `full` ubuntu에서 이 변경과 상관없는 `gradle_홈이_한글_경로면…`이 다시 Maven Central 429로 깨졌다. 위 Cargo 항목에서 그 홈에 둔 Gradle 받기 재시도 설정은 22초 만에 깨진 것으로 보아 429를 넘기지 못했다. 시험이 출력에 `status code 429`가 있으면 30초·90초 기다려 `gradle test`를 처음부터 다시 돌린다(보고서는 첫 실행 전 시각으로 거르므로 다시 돈 것도 읽는다). 로컬(Windows, Gradle 9.2)에서 통과한다. 다시 돌리기가 429를 넘기는지는 CI가 또 429를 받아야 확인된다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

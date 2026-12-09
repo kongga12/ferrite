@@ -2907,7 +2907,7 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
     assert_eq!(test_report::gradle_user_home(&env), Some(home.clone()));
     let since = SystemTime::now();
     // 테스트 창처럼 표준 출력과 오류를 함께 받는다(테스트 JVM이 뜨지 못한 까닭은 출력에만 나온다).
-    let output = {
+    let gradle_test = || {
         #[cfg(windows)]
         let mut command = {
             use std::os::windows::process::CommandExt;
@@ -2932,6 +2932,17 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
             String::from_utf8_lossy(&output.stderr)
         )
     };
+    // 빈 홈이라 JUnit을 Maven Central에서 새로 받는다. 429(Too Many Requests)는 Gradle의 받기 재시도 설정으로도
+    // 넘지 못했으니(CI에서 22초 만에 깨졌다) 기다렸다 처음부터 다시 돌린다.
+    let mut output = gradle_test();
+    for wait in [30, 90] {
+        if !output.contains("status code 429") {
+            break;
+        }
+        eprintln!("> gradle test: 429라 {wait}초 뒤 다시\n{output}");
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        output = gradle_test();
+    }
     // 보고서가 없으면 까닭이 여기에만 있다(빈 홈이라 JUnit을 새로 받는다).
     eprintln!("> gradle test\n{output}");
     let cases = junit(Tool::Gradle, &root, &root, since);
