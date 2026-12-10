@@ -685,6 +685,8 @@ pub struct FerriteApp {
     /// 그 밑의 위젯에 포커스를 주지 않아 한 번 물은 것이 사라진다.
     focus_retry: u8,
     settings: Settings,
+    /// 지난 프레임의 활성 문서 경로. 자동 저장이 탭을 떠난 것을 알아챈다.
+    auto_save_last: Option<PathBuf>,
     /// 설정 파일을 저장해 다음 프레임에 다시 적용해야 한다.
     settings_changed: bool,
     /// 자동 업데이트(새 판 확인, 받기, 닫을 때 설치).
@@ -794,6 +796,7 @@ impl FerriteApp {
             focus_editor: false,
             focus_retry: 0,
             settings,
+            auto_save_last: None,
             settings_changed: false,
             updater: Default::default(),
             plugins: crate::plugin_ui::Plugins::load(crate::plugin_ui::plugins_dir()),
@@ -1221,6 +1224,32 @@ impl FerriteApp {
                 self.git.request_refresh();
             }
             Err(e) => self.status = format!("열기 실패: {}: {e}", path.display()),
+        }
+    }
+
+    /// 설정 `auto_save`가 켜져 있으면 창이 포커스를 잃을 때 고친 파일을 모두, 다른 탭으로 옮길 때 떠난
+    /// 파일을 저장한다. 밖에서 바뀌어 충돌한 파일은 덮어쓰지 않고, 확인 대화 상자가 떠 있으면 기다린다.
+    fn auto_save(&mut self, ctx: &egui::Context) {
+        let now = self
+            .active
+            .and_then(|i| self.docs.get(i))
+            .map(|d| d.path.clone());
+        let left = std::mem::replace(&mut self.auto_save_last, now.clone())
+            .filter(|p| Some(p) != now.as_ref());
+        if !self.settings.auto_save || self.modal_open() {
+            return;
+        }
+        let blurred = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false)));
+        let targets: Vec<usize> = (0..self.docs.len())
+            .filter(|&i| {
+                let doc = &self.docs[i];
+                doc.is_dirty()
+                    && !doc.external_change
+                    && (blurred || left.as_ref() == Some(&doc.path))
+            })
+            .collect();
+        for i in targets {
+            self.save(i);
         }
     }
 
@@ -4820,6 +4849,7 @@ impl eframe::App for FerriteApp {
             apply_settings(ctx, &settings);
             self.settings = settings;
         }
+        self.auto_save(ctx);
         self.intercept_close(ctx);
         // 확인 대화상자가 떠 있는 동안에는 단축키로 탭 목록이 바뀌지 않게 한다.
         if !self.modal_open() {
@@ -6812,6 +6842,58 @@ mod tests {
         assert_eq!(doc.buffer.rope().to_string(), "<p>회원 목록</p>\n");
         // 바꾼 뒤 다시 찾아 남은 것(저장하지 않은 Java)만 보인다.
         wait_for_label(&mut harness, "파일 1개에서 1개 찾음");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 자동_저장은_떠난_탭과_포커스를_잃은_창의_파일을_저장하고_충돌한_파일은_건너뛴다() {
+        let dir = real_path(&search_project("auto-save"));
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|n| dir.join(n));
+        for path in [&a, &b, &c] {
+            fs::write(path, "처음\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        let edit = |harness: &mut Harness<'_, FerriteApp>, path: &Path| {
+            let app = harness.state_mut();
+            app.open_file(path.to_path_buf());
+            let i = app.active.unwrap();
+            app.docs[i].buffer.insert("고침 ", Instant::now());
+        };
+        let disk = |path: &Path| fs::read_to_string(path).unwrap();
+        // 꺼져 있으면(기본) 탭을 옮겨도 저장하지 않는다.
+        edit(&mut harness, &c);
+        harness.run();
+        edit(&mut harness, &a);
+        harness.run();
+        harness.state_mut().open_file(b.clone());
+        harness.run();
+        assert_eq!(disk(&a), "처음\n");
+        // 켜면 떠난 탭(a)만 저장하고, 고쳤지만 떠나지 않은 c는 그대로 둔다.
+        harness.state_mut().settings.auto_save = true;
+        harness.state_mut().open_file(a.clone());
+        harness.run();
+        harness.state_mut().open_file(b.clone());
+        harness.run();
+        assert_eq!(disk(&a), "고침 처음\n");
+        assert_eq!(disk(&c), "처음\n");
+        // b는 고친 뒤 밖에서도 바뀌어 충돌 중이다. 창이 포커스를 잃으면 c만 저장한다.
+        edit(&mut harness, &b);
+        harness.run();
+        fs::write(&b, "밖에서\n").unwrap();
+        let app = harness.state_mut();
+        let i = app.active.unwrap();
+        app.docs[i].on_disk_changed(Indent::Spaces(4));
+        assert!(app.docs[i].external_change);
+        harness.event(egui::Event::WindowFocused(false));
+        harness.run();
+        assert_eq!(disk(&c), "고침 처음\n");
+        assert_eq!(disk(&b), "밖에서\n");
+        let app = harness.state();
+        assert!(app.docs.iter().all(|d| d.is_dirty() == (d.path == b)));
         drop(harness);
         remove_project(&dir);
     }

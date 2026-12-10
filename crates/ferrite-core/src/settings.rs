@@ -22,6 +22,10 @@ tab_size = 4
 use_tabs = false
 indent_size = 4
 
+# 창이 포커스를 잃거나 다른 탭으로 옮길 때 고친 파일을 저장한다.
+# 디스크 파일이 밖에서 바뀌어 충돌한 파일은 건너뛴다.
+auto_save = false
+
 # 시작할 때 새 판이 있는지 확인한다. 망이 막혀 있으면 조용히 넘어간다.
 update_check = true
 
@@ -107,6 +111,8 @@ pub struct Settings {
     pub tab_size: usize,
     pub use_tabs: bool,
     pub indent_size: u8,
+    /// 창이 포커스를 잃거나 다른 탭으로 옮길 때 고친 파일을 저장한다.
+    pub auto_save: bool,
     pub update_check: bool,
     pub update_url: String,
     pub mcp_server: bool,
@@ -155,6 +161,7 @@ impl Default for Settings {
             tab_size: 4,
             use_tabs: false,
             indent_size: 4,
+            auto_save: false,
             update_check: true,
             update_url: String::new(),
             mcp_server: false,
