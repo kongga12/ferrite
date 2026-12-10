@@ -83,6 +83,11 @@ impl WatchThread {
     fn unwatch(&self, path: &Path) -> notify::Result<()> {
         self.send(WatchCommand::Unwatch(path.to_path_buf()))
     }
+
+    /// 감시 스레드가 답하지 않아 그 뒤의 걸기·풀기를 기다리지 않는 중인지.
+    fn stuck(&self) -> bool {
+        self.stuck.get()
+    }
 }
 
 pub struct FsWatcher {
@@ -120,6 +125,17 @@ impl FsWatcher {
                 self.watched.insert(dir);
             }
         }
+    }
+
+    /// 감시 스레드가 막혔는지(그 뒤로 새로 거는 감시는 걸리지 않을 수 있다).
+    pub fn stuck(&self) -> bool {
+        self.watcher.stuck()
+    }
+
+    /// 시험용: 감시 스레드가 막힌 것으로 둔다.
+    #[cfg(test)]
+    pub fn mark_stuck(&self) {
+        self.watcher.stuck.set(true);
     }
 
     /// 마지막 호출 이후 내용·이름이 바뀐 경로들. 읽기 접근 이벤트는 뺀다.
@@ -258,6 +274,11 @@ impl ProjectWatcher {
 
     fn built(&self, path: &Path) -> bool {
         self.outputs.iter().any(|output| path.starts_with(output))
+    }
+
+    /// 감시 스레드가 막혔는지(그 뒤로 새로 거는 감시는 걸리지 않을 수 있다).
+    pub fn stuck(&self) -> bool {
+        self.watcher.stuck()
     }
 
     fn ignored(&self, path: &Path) -> bool {

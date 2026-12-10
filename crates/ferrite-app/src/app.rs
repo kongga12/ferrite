@@ -194,6 +194,9 @@ fn connections_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ferrite").join("connections.toml"))
 }
 
+/// 파일 감시 스레드가 답하지 않을 때 상태 표시줄에 띄우는 글.
+const WATCH_STUCK: &str = "파일 감시가 응답하지 않습니다. 밖에서 바꾼 파일이 트리·문서에 보이지 않을 수 있으니 앱을 다시 열어 주세요";
+
 /// DB 비밀번호 저장소. 테스트는 사용자 키체인을 건드리지 않는다.
 fn secret_store() -> std::sync::Arc<dyn ferrite_db::secret::SecretStore> {
     if cfg!(test) {
@@ -720,6 +723,8 @@ pub struct FerriteApp {
     jsconfig_dismissed: std::collections::HashSet<PathBuf>,
     /// 감시를 시작하지 못한 환경(권한 등)에서는 없다. 그래도 편집은 된다.
     watcher: Option<FsWatcher>,
+    /// 감시 스레드가 막힌 것을 상태 표시줄에 알렸는지(한 번만 알린다).
+    watch_stuck_noted: bool,
 }
 
 impl FerriteApp {
@@ -811,6 +816,7 @@ impl FerriteApp {
             jsconfig: None,
             jsconfig_dismissed: Default::default(),
             watcher: FsWatcher::new(cc.egui_ctx.clone()).ok(),
+            watch_stuck_noted: false,
             name_prompt: None,
             confirm_delete: None,
             hub: LspHub::new(cc.egui_ctx.clone(), servers_root()),
@@ -1153,6 +1159,13 @@ impl FerriteApp {
 
     /// 감시 알림을 처리하고 감시 목록을 지금 열린 문서·펼친 폴더에 맞춘다.
     fn process_fs_events(&mut self) {
+        // 감시 스레드가 막히면 앱이 굳는 대신 바뀜을 놓칠 수 있다. 처음 알게 될 때 한 번 알린다.
+        if !self.watch_stuck_noted
+            && (self.watcher.as_ref().is_some_and(FsWatcher::stuck) || self.hub.disk_stuck())
+        {
+            self.watch_stuck_noted = true;
+            self.status = WATCH_STUCK.to_owned();
+        }
         let Some(watcher) = &mut self.watcher else {
             return;
         };
@@ -5109,6 +5122,33 @@ mod tests {
             "펼친 하위 프로젝트의 build.gradle을 읽지 않음"
         );
         // 감시가 폴더를 쥐고 있으면 Windows에서 지우지 못한다.
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 파일_감시가_막히면_상태_표시줄에_한_번_알린다() {
+        let dir = real_path(&std::env::temp_dir())
+            .join(format!("ferrite-watch-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("파일 감시가 응답하지")
+                .is_none()
+        );
+        harness.state().watcher.as_ref().unwrap().mark_stuck();
+        harness.run();
+        assert_eq!(harness.state().status, WATCH_STUCK);
+        harness.get_by_label_contains("파일 감시가 응답하지");
+        // 다른 알림으로 바뀐 뒤에는 다시 덮지 않는다.
+        harness.state_mut().status = "다른 일".into();
+        harness.run();
+        assert_eq!(harness.state().status, "다른 일");
         drop(harness);
         remove_project(&dir);
     }

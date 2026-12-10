@@ -572,6 +572,11 @@ impl LspHub {
         }
     }
 
+    /// 프로젝트 감시의 감시 스레드가 막혔는지.
+    pub fn disk_stuck(&self) -> bool {
+        self.disk.as_ref().is_some_and(ProjectWatcher::stuck)
+    }
+
     /// 디스크에서 바뀐 프로젝트 파일(에이전트·git·다른 도구가 쓴 것)을 떠 있는 서버에 알리고, 그 경로를 돌려준다
     /// (프로젝트 전체를 재귀로 본다).
     pub fn forward_disk_changes(&mut self) -> Vec<PathBuf> {
