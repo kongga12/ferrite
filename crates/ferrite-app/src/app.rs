@@ -5154,6 +5154,33 @@ mod tests {
     }
 
     #[test]
+    fn 프로젝트_감시가_막혀도_상태_표시줄에_알린다() {
+        let dir = real_path(&std::env::temp_dir())
+            .join(format!("ferrite-disk-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("파일 감시가 응답하지")
+                .is_none()
+        );
+        // 언어 서버에 알리는 프로젝트 전체 감시(트리 감시는 그대로).
+        assert!(
+            harness.state().hub.mark_disk_stuck(),
+            "프로젝트 감시가 없음"
+        );
+        harness.run();
+        assert_eq!(harness.state().status, WATCH_STUCK);
+        harness.get_by_label_contains("파일 감시가 응답하지");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 자기_저장은_외부_변경으로_취급하지_않는다() {
         let dir =
             std::env::temp_dir().join(format!("ferrite-selfsave-test-{}", std::process::id()));
