@@ -281,6 +281,12 @@ impl ProjectWatcher {
         self.watcher.stuck()
     }
 
+    /// 시험용: 감시 스레드가 막힌 것으로 둔다.
+    #[cfg(test)]
+    pub fn mark_stuck(&self) {
+        self.watcher.stuck.set(true);
+    }
+
     fn ignored(&self, path: &Path) -> bool {
         match path.strip_prefix(&self.root) {
             Ok(relative) => {
