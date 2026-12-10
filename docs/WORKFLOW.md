@@ -3243,7 +3243,7 @@
   - CI: 수동 `ci.yml`(48240182623) `full` 3개 OS 통과(새 시험·블록 꼴을 더한 단위 시험·실제 Gradle 보고서 시험 ok).
 - [x] 물려받은 출력 폴더의 테스트 보고서(2026-12-09) — 작음
   - 까닭: 위 항목의 한계. 보고서 자리를 정하는 `test_report::output_owner`는 제 빌드 스크립트에 적힌 출력 폴더만 보아, 루트 `subprojects {}`가 `out`으로 바꾼 하위 프로젝트의 `out/test-results`를 보고서로 찾지 못했다(실행 뒤 결과 트리가 비고 실패만 다시도 못 한다).
-  - 고침: `project_search::gradle_project_output`이 프로젝트 폴더의 출력 폴더를 build_outputs와 같게 정한다. 제 스크립트의 값, 없으면 그 프로젝트를 `include`한 빌드 루트(위로 가까운 settings가 있는 폴더)의 `subprojects {}`·`allprojects {}`가 물려준 값, 없으면 `build`다. 빌드 파일도 물려받은 값도 없으면 프로젝트로 보지 않는다. `output_owner`가 이것을 쓰고, 보고서 찾기·작업 경로(`:app:test`)·`@DisplayName` 자리 찾기가 모두 `output_owner`를 거친다(`@DisplayName` 쪽은 따로 시험하지 않았다). 쓰이지 않게 된 `gradle_output`은 지웠다.
+  - 고침: `project_search::gradle_project_output`이 프로젝트 폴더의 출력 폴더를 build_outputs와 같게 정한다. 제 스크립트의 값, 없으면 그 프로젝트를 `include`한 빌드 루트(위로 가까운 settings가 있는 폴더)의 `subprojects {}`·`allprojects {}`가 물려준 값, 없으면 `build`다. 빌드 파일도 물려받은 값도 없으면 프로젝트로 보지 않는다. `output_owner`가 이것을 쓰고, 보고서 찾기·작업 경로(`:app:test`)·`@DisplayName` 자리 찾기가 모두 `output_owner`를 거친다(`@DisplayName` 쪽은 뒤에 "물려받은 출력 폴더의 @DisplayName 시험"(2026-12-10)에서 시험했다). 쓰이지 않게 된 `gradle_output`은 지웠다.
   - 검증: 단위 시험 `루트의_subprojects가_바꾼_출력_폴더의_보고서를_찾고_작업을_읽는다`(빌드 파일 없는 `app`·정하지 않은 `lib`의 `out` 보고서를 찾고 작업을 읽음, 루트의 `out`과 `include`하지 않은 `docs/out`은 보고서가 아님). 두 쪽 물려받기 중 하나를 빼거나 `include` 확인을 빼면 깨진다. 실제 도구(`test_tools`): `gradle_루트가_물려준_출력_폴더의_보고서를_읽는다`는 빌드 파일 없는 하위 프로젝트를 루트 `subprojects {}`(java·JUnit 5·`out`)로 Gradle 9.2가 돌려 `app/out/test-results`의 결과·작업(`:app:test`)·실패 줄을 읽는다(로컬 Windows). 빌드 파일 없는 쪽 물려받기를 빼면 깨진다. 기존 `gradle_출력_폴더를_바꾼…`도 그대로 통과.
   - 한계: 위 항목의 블록 읽기 한계를 그대로 물려받는다. 실제 앱 창의 결과 트리로는 확인하지 않았다(실제 도구 시험이 같은 보고서 읽기를 거친다).
   - CI: 수동 `ci.yml`(48246100503) `full` 3개 OS 통과(새 단위 시험·새 실제 Gradle 시험 ok).
@@ -3278,6 +3278,11 @@
   - 고침(`project_search.rs`): 블록을 찾는 `GRADLE_SHARED_BLOCK`이 `configure(subprojects) {`·`configure(allprojects) {`도 잡는다. `configure(subprojects.filter { … })`처럼 일부만 고른 것은 잡지 않는다. `subprojects.forEach {}`는 넣지 않았다(그 안의 `file()`은 루트 기준이라 쓰임이 다르다).
   - 검증: 단위 시험 `바꾼_출력_폴더를_읽는다`에 `configure` 꼴(루트 것이 아님, 물려줌, `allprojects`, 일부만 고른 것은 모름)을 더했다. 정규식에서 `configure` 꼴을 빼면 깨진다. 실제 도구: Gradle 9.2(Kotlin DSL, 오프라인)로 `configure(subprojects) { layout.buildDirectory = file("out") }`를 `compileJava`하면 `app/out`·`lib/out`에 빌드된다(로컬 Windows). 실제 앱 창은 확인하지 않았다(같은 물려받기 길을 위 항목에서 확인했다).
   - 한계: 일부만 고른 `configure(…)`, `subprojects.forEach`, `project(':x') {}`는 모른다.
+  - CI: 수동 `ci.yml`(48437927504) `full` 3개 OS 통과(바뀐 단위 시험 ok, Windows 33분).
+- [x] 물려받은 출력 폴더의 @DisplayName 시험(2026-12-10) — 작음(시험만)
+  - 까닭: "물려받은 출력 폴더의 테스트 보고서"에서 `@DisplayName` 자리 찾기도 `output_owner`를 거치게 됐지만 따로 시험하지 않았다.
+  - 고침: 코드는 그대로다. 단위 시험 `물려받은_출력_폴더의_보고서도_표시_이름을_되돌린다`를 더했다. 루트 `subprojects {}`가 `out`을 물려준 Gradle 하위 프로젝트와 부모 POM이 `out`을 물려준 Maven 모듈에 각각 보고서를 둔다. 그 보고서에서 표시 이름(`두 수를 더한다`)을 소스의 진짜 이름(`adds()`·`adds`)으로 되돌리고 작업·모듈(`:app:test`·`web`)을 읽는지 본다.
+  - 검증: Gradle 물려받기나 Maven 부모 따라가기를 빼면 이 시험이 깨진다(표시 이름이 남거나 이름을 붙이지 못함).
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
