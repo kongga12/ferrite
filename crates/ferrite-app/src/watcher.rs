@@ -2,18 +2,91 @@
 //! (저장소 전체를 재귀로 감시하면 Linux inotify 감시 개수 한도에 걸릴 수 있다).
 //! 언어 서버에 알릴 프로젝트 전체 감시는 `ProjectWatcher`가 따로 한다.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use eframe::egui;
 use ferrite_lsp::watch::FileChange;
 use notify::event::ModifyKind;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
+
+/// 감시를 걸고 푸는 일을 맡는 스레드. notify의 Windows 구현은 `watch()`가 감시 스레드의 답을 시간 제한 없이
+/// 기다리고, 감시 스레드는 감시를 풀 때 완료를 끝없이 기다릴 수 있다. 화면 스레드에서 바로 부르면 앱이 굳을 수
+/// 있어(Windows CI의 앱 시험이 2시간 넘게 멈춘 적이 있다) 여기서 부르고 답은 `WATCH_WAIT`까지만 기다린다.
+/// 그 안에 답이 없으면 막힌 것으로 보고 그 뒤로는 기다리지 않는다(감시는 그대로 맡긴다).
+struct WatchThread {
+    commands: Sender<(WatchCommand, Sender<notify::Result<()>>)>,
+    wait: Duration,
+    stuck: Cell<bool>,
+}
+
+enum WatchCommand {
+    Watch(PathBuf, RecursiveMode),
+    Unwatch(PathBuf),
+}
+
+/// 평소 감시 걸기는 수 ms다. 넘으면 막힌 것으로 본다.
+const WATCH_WAIT: Duration = Duration::from_secs(2);
+
+impl WatchThread {
+    fn new(handler: impl notify::EventHandler) -> notify::Result<Self> {
+        let mut watcher = notify::recommended_watcher(handler)?;
+        Self::spawn(WATCH_WAIT, move |command| match command {
+            WatchCommand::Watch(path, mode) => watcher.watch(&path, mode),
+            WatchCommand::Unwatch(path) => watcher.unwatch(&path),
+        })
+    }
+
+    /// `apply`를 스레드에서 차례로 부른다. 보내는 쪽이 사라지면 `apply`(감시자)를 버리고 끝난다.
+    fn spawn(
+        wait: Duration,
+        mut apply: impl FnMut(WatchCommand) -> notify::Result<()> + Send + 'static,
+    ) -> notify::Result<Self> {
+        let (commands, received) = channel::<(WatchCommand, Sender<notify::Result<()>>)>();
+        std::thread::Builder::new()
+            .name("ferrite-watch".into())
+            .spawn(move || {
+                for (command, answer) in received {
+                    let _ = answer.send(apply(command));
+                }
+            })
+            .map_err(notify::Error::io)?;
+        Ok(Self {
+            commands,
+            wait,
+            stuck: Cell::new(false),
+        })
+    }
+
+    fn send(&self, command: WatchCommand) -> notify::Result<()> {
+        let (answer, result) = channel();
+        if self.commands.send((command, answer)).is_err() {
+            return Err(notify::Error::generic("감시 스레드가 끝났습니다"));
+        }
+        if self.stuck.get() {
+            return Ok(());
+        }
+        result.recv_timeout(self.wait).unwrap_or_else(|_| {
+            self.stuck.set(true);
+            Err(notify::Error::generic("감시 스레드가 답하지 않습니다"))
+        })
+    }
+
+    fn watch(&self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        self.send(WatchCommand::Watch(path.to_path_buf(), mode))
+    }
+
+    fn unwatch(&self, path: &Path) -> notify::Result<()> {
+        self.send(WatchCommand::Unwatch(path.to_path_buf()))
+    }
+}
 
 pub struct FsWatcher {
-    watcher: RecommendedWatcher,
+    watcher: WatchThread,
     events: Receiver<notify::Result<notify::Event>>,
     watched: HashSet<PathBuf>,
 }
@@ -22,7 +95,7 @@ impl FsWatcher {
     /// 변경이 생기면 화면을 다시 그리도록 `ctx`를 깨운다.
     pub fn new(ctx: egui::Context) -> notify::Result<Self> {
         let (tx, events) = channel();
-        let watcher = notify::recommended_watcher(move |event| {
+        let watcher = WatchThread::new(move |event| {
             // 받는 쪽이 이미 없으면(앱 종료 중) 버린다.
             let _ = tx.send(event);
             ctx.request_repaint();
@@ -99,7 +172,7 @@ fn outside_depth(dir: &Path) -> usize {
 /// 폴더마다 감시한다(새로 생긴 폴더도 더한다).
 /// 서버가 감시를 등록한 프로젝트 밖 폴더(TS 서버의 타입 캐시 등)도 재귀로 본다(`watch_outside`).
 pub struct ProjectWatcher {
-    watcher: RecommendedWatcher,
+    watcher: WatchThread,
     events: Receiver<notify::Result<notify::Event>>,
     root: PathBuf,
     outside: BTreeSet<PathBuf>,
@@ -110,7 +183,7 @@ pub struct ProjectWatcher {
 impl ProjectWatcher {
     pub fn new(root: &Path, ctx: egui::Context) -> notify::Result<Self> {
         let (tx, events) = channel();
-        let watcher = notify::recommended_watcher(move |event| {
+        let watcher = WatchThread::new(move |event| {
             let _ = tx.send(event);
             ctx.request_repaint();
         })?;
@@ -257,6 +330,40 @@ impl ProjectWatcher {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn 감시_스레드가_막혀도_화면_스레드는_잠깐만_기다린다() {
+        // 평소에는 답(실패 포함)을 그대로 돌려준다.
+        let normal = WatchThread::spawn(Duration::from_secs(5), |command| match command {
+            WatchCommand::Watch(..) => Ok(()),
+            WatchCommand::Unwatch(_) => Err(notify::Error::generic("없음")),
+        })
+        .unwrap();
+        assert!(
+            normal
+                .watch(Path::new("a"), RecursiveMode::NonRecursive)
+                .is_ok()
+        );
+        assert!(normal.unwatch(Path::new("a")).is_err());
+
+        // 감시를 풀다 영영 멈추는 감시 스레드(notify Windows의 `stop_watch`).
+        let stuck = WatchThread::spawn(Duration::from_millis(200), |_| {
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+        let started = Instant::now();
+        assert!(stuck.unwatch(Path::new("a")).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "기다림 제한을 넘김"
+        );
+        // 막힌 것을 안 뒤로는 기다리지 않는다.
+        let started = Instant::now();
+        let _ = stuck.watch(Path::new("b"), RecursiveMode::NonRecursive);
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
 
     /// `want`가 나올 때까지 모은다.
     fn wait_for(
