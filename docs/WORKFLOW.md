@@ -3266,6 +3266,12 @@
   - 고침(`.github/workflows/ci.yml`): `linux` 45분, `full` 90분, `coverage` 30분. 최근 성공 실행 30번(2026-12-09 기준)에서 잰 시간은 `ubuntu-latest` 평균 5분·최대 15분, `full` Windows 평균 29분·최대 32분, ubuntu·macOS 평균 19~21분·최대 24분이다. 캐시가 비어 처음부터 빌드하는 경우(주 1회 `schedule` 등)를 생각해 넉넉히 두었다.
   - 검증: 이 PR의 CI와 수동 `full` 실행이 바뀐 파일로 정상 도는 것으로 문법을 확인한다(로컬에 actionlint·PyYAML이 없다). 시간 제한이 실제로 걸려 작업을 끊는 것은 확인하지 않았다.
   - 한계: 멈춘 원인(스키마 브라우저 시험의 Windows 멈춤)은 고치지 않았다. 이제는 90분에 실패로 끝나니 그 작업만 다시 돌린다.
+  - CI: 수동 `ci.yml`(48257944526) 다섯 작업 모두 제한 안에서 통과(`full` Windows 32분·macOS 26분·ubuntu 23분, `ubuntu-latest` 5분, `coverage` 22초).
+- [x] 펼치지 않은 폴더의 빌드 설정 변경(2026-12-09) — 작음
+  - 까닭: 트리에 변경을 넘기는 감시(`FsWatcher`)는 펼친 폴더와 열린 문서의 폴더만 본다. 그래서 펼치지 않은 하위 폴더의 빌드 설정(`rs/.cargo/config.toml`, `lib/build.gradle` 등)을 다른 도구가 바꾸면, 그 폴더를 펼치거나 다시 열 때까지 결과물을 다시 구하지 않았다(위 "Cargo target-dir 읽기"의 한계. Linux·macOS에서는 루트의 `.cargo`도 그랬다).
+  - 고침: 언어 서버에 알리려고 프로젝트 전체를 재귀로 보는 `ProjectWatcher`(`lsp_hub`)가 이미 돈다. `forward_disk_changes`가 바뀐 경로를 돌려주고, 앱이 그것을 트리의 `changed`에도 넘긴다. 설정 파일 이름이면 트리가 결과물을 다시 구한다.
+  - 검증: 앱 시험 `빌드_설정_파일이_바뀌면…`에서 루트 `.cargo`를 펼치지 않고 쓰게 되돌렸다(#238에서 Linux·macOS가 깨졌던 꼴). 펼치지 않은 하위 프로젝트 `rs/.cargo/config.toml`을 밖에서 쓰면 `rs/out`을 흐리는 단계도 더했다. 넘기기를 빼면 이 단계가 깨진다(Windows). 실제 앱 창은 확인하지 않았다. Windows에서는 하위 폴더를 펼칠 때 목록을 다시 읽으며 어차피 다시 구하므로 창에서는 차이가 보이지 않는다.
+  - 한계: 프로젝트 감시가 거르는 폴더(`.git`·`.gradle`·`node_modules`·`target`, 빌드 결과물) 안의 설정 변경은 오지 않는다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

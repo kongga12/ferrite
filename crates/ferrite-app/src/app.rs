@@ -3623,7 +3623,12 @@ impl FerriteApp {
     /// 열린 문서를 언어 서버와 맞추고, 서버에서 온 진단·메시지를 반영한다.
     fn sync_language_servers(&mut self) {
         self.hub.set_root(self.tree.as_ref().map(FileTree::root));
-        self.hub.forward_disk_changes();
+        // 트리의 감시(`FsWatcher`)는 펼친 폴더만 본다. 펼치지 않은 하위 폴더의 빌드 설정(`rs/.cargo/config.toml` 등)이
+        // 바뀐 것은 프로젝트 전체를 보는 이 감시로 알린다.
+        let disk = self.hub.forward_disk_changes();
+        if let Some(tree) = &mut self.tree {
+            tree.changed(&disk);
+        }
         self.hub.set_json_schemas(&self.settings.json_schemas);
         for doc in &mut self.docs {
             if let Some(lang) = doc.lang {
@@ -5029,6 +5034,9 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         fs::create_dir_all(dir.join(".cargo")).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
+        fs::create_dir_all(dir.join("rs/.cargo")).unwrap();
+        fs::create_dir_all(dir.join("rs/out")).unwrap();
+        fs::write(dir.join("rs/Cargo.toml"), "[package]\nname = \"rs\"\n").unwrap();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
@@ -5046,10 +5054,9 @@ mod tests {
             run_until(&mut harness, |app| built(app, "bin")),
             ".classpath를 다시 읽지 않음"
         );
-        // 펼친 `.cargo`의 설정이 빌드 폴더를 옮기면 그 폴더를 흐린다(트리 감시는 펼친 폴더만 본다).
+        // 펼치지 않은 `.cargo`의 설정이 빌드 폴더를 옮겨도 그 폴더를 흐린다(트리 감시는 펼친 폴더만 보고, 프로젝트
+        // 전체를 보는 감시가 알린다).
         assert!(!built(harness.state(), "out"));
-        harness.get_by_label(".cargo").click();
-        harness.run();
         fs::write(
             dir.join(".cargo/config.toml"),
             "[build]\ntarget-dir = \"out\"\n",
@@ -5058,6 +5065,17 @@ mod tests {
         assert!(
             run_until(&mut harness, |app| built(app, "out")),
             ".cargo/config.toml을 다시 읽지 않음"
+        );
+        // 펼치지 않은 하위 프로젝트 안쪽(`rs/.cargo`)의 변경은 어느 OS에서도 트리 감시에 안 잡힌다.
+        assert!(!built(harness.state(), "rs/out"));
+        fs::write(
+            dir.join("rs/.cargo/config.toml"),
+            "[build]\ntarget-dir = \"out\"\n",
+        )
+        .unwrap();
+        assert!(
+            run_until(&mut harness, |app| built(app, "rs/out")),
+            "펼치지 않은 rs/.cargo/config.toml을 다시 읽지 않음"
         );
         // 펼친 하위 폴더의 CMake 프리셋도 같다.
         harness.get_by_label("native").click();

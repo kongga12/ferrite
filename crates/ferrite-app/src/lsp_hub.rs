@@ -572,10 +572,11 @@ impl LspHub {
         }
     }
 
-    /// 디스크에서 바뀐 프로젝트 파일(에이전트·git·다른 도구가 쓴 것)을 떠 있는 서버에 알린다.
-    pub fn forward_disk_changes(&mut self) {
+    /// 디스크에서 바뀐 프로젝트 파일(에이전트·git·다른 도구가 쓴 것)을 떠 있는 서버에 알리고, 그 경로를 돌려준다
+    /// (프로젝트 전체를 재귀로 본다).
+    pub fn forward_disk_changes(&mut self) -> Vec<PathBuf> {
         let Some(disk) = &mut self.disk else {
-            return;
+            return Vec::new();
         };
         // 서버가 감시를 등록한 프로젝트 밖 폴더(TS 서버의 타입 캐시 등)도 본다.
         disk.watch_outside(
@@ -586,7 +587,7 @@ impl LspHub {
         );
         let changes = disk.changes();
         if changes.is_empty() {
-            return;
+            return Vec::new();
         }
         if changes.iter().any(|(path, _)| is_java(path)) {
             self.java_changes += 1;
@@ -594,6 +595,7 @@ impl LspHub {
         for lsp in self.servers.values().filter_map(|s| s.lsp.as_ref()) {
             lsp.did_change_watched_files(&changes);
         }
+        changes.into_iter().map(|(path, _)| path).collect()
     }
 
     /// 상태바 표시용 (주 서버, 상태). 이 문서를 맡는 서버가 없거나 아직 띄우지 않았으면 None.
