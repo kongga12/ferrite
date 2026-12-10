@@ -1,5 +1,6 @@
 //! 파일에서 찾기(Ctrl+Shift+F). 아래 패널에서 프로젝트 전체를 찾는다. 찾기는 별도 스레드에서
 //! 돌고 찾은 파일부터 보여 준다. 결과는 보이는 줄만 그린다(일치가 수만 개여도 느려지지 않게).
+//! 찾은 파일들의 일치를 한꺼번에 바꿀 수도 있다(확인을 한 번 더 받고, 실제로 쓰는 일은 앱이 한다).
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -29,6 +30,13 @@ enum Row {
     Line(usize, usize),
 }
 
+/// [모두 바꾸기]로 확인한 요청: 찾은 파일들, 찾은 조건, 바꿀 내용.
+pub struct ReplaceRequest {
+    pub paths: Vec<PathBuf>,
+    pub query: TextQuery,
+    pub replacement: String,
+}
+
 /// 고른 결과: 파일, 0부터 센 줄, 줄 안 바이트 위치.
 pub struct Jump {
     pub path: PathBuf,
@@ -48,6 +56,12 @@ pub struct FindInFiles {
     stats: Option<TextStats>,
     job: Option<Job>,
     error: Option<String>,
+    /// 결과를 낸 찾기 조건. 칸을 고친 뒤에는 결과가 그 조건과 맞지 않아 바꾸지 않는다.
+    searched: Option<TextQuery>,
+    replacement: String,
+    /// [모두 바꾸기]를 눌러 확인을 묻는 중.
+    confirming: bool,
+    request: Option<ReplaceRequest>,
 }
 
 impl FindInFiles {
@@ -70,12 +84,24 @@ impl FindInFiles {
         self.start(root, ctx);
     }
 
+    /// 같은 조건으로 다시 찾는다(바꾼 뒤 결과를 새로 고친다).
+    pub fn refresh(&mut self, root: &Path, ctx: &egui::Context) {
+        self.start(root, ctx);
+    }
+
+    /// 확인한 바꾸기 요청이 있으면 넘긴다.
+    pub fn take_replace(&mut self) -> Option<ReplaceRequest> {
+        self.request.take()
+    }
+
     fn start(&mut self, root: &Path, ctx: &egui::Context) {
         self.stop();
         self.results.clear();
         self.collapsed.clear();
         self.stats = None;
         self.error = None;
+        self.confirming = false;
+        self.searched = Some(self.query.clone());
         self.root = root.to_path_buf();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -173,9 +199,78 @@ impl FindInFiles {
                 self.start(root, &ctx);
             }
         });
+        self.replace_ui(ui);
         self.status_ui(ui, root.is_none());
         self.results_ui(ui, &mut jump);
         jump
+    }
+
+    /// 바꿀 내용과 [모두 바꾸기]. 디스크의 파일을 바로 고쳐 되돌릴 수 없으므로 한 번 더 묻는다.
+    fn replace_ui(&mut self, ui: &mut egui::Ui) {
+        let found: usize = self.results.iter().map(FileHits::count).sum();
+        let blocked = if self.job.is_some() {
+            Some("찾기가 끝난 뒤 바꿀 수 있습니다")
+        } else if self.results.is_empty() {
+            Some("먼저 찾으세요")
+        } else if self.searched.as_ref() != Some(&self.query) {
+            Some("찾을 조건을 바꿨습니다. 다시 찾은 뒤 바꾸세요")
+        } else if self.stats.is_some_and(|s| s.truncated) {
+            Some("결과가 상한에서 잘려 일부만 바뀝니다. 검색어나 파일 패턴을 좁히세요")
+        } else {
+            None
+        };
+        ui.horizontal(|ui| {
+            let label = ui.label("바꿀 내용");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.replacement)
+                    .hint_text(if self.query.regex {
+                        "$1로 묶음을 넣는다"
+                    } else {
+                        ""
+                    })
+                    .desired_width(280.0),
+            )
+            .labelled_by(label.id);
+            let button = ui.add_enabled(blocked.is_none(), egui::Button::new("모두 바꾸기"));
+            let button = match blocked {
+                Some(why) => button.on_disabled_hover_text(why),
+                None => button,
+            };
+            if button.clicked() {
+                self.confirming = true;
+            }
+        });
+        if blocked.is_some() {
+            self.confirming = false;
+        }
+        if self.confirming {
+            // 바꿀 내용을 비워 두면 일치를 지우게 되므로 무엇으로 바꾸는지 함께 보인다.
+            let what = if self.replacement.is_empty() {
+                "지웁니다(바꿀 내용이 비었습니다)".to_owned()
+            } else {
+                format!("\"{}\"(으)로 바꿉니다", self.replacement)
+            };
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "파일 {}개의 {found}곳을 {what}. 디스크의 파일을 바로 고치며 되돌릴 수 없습니다",
+                        self.results.len()
+                    ),
+                );
+                if ui.button("바꾸기").clicked() {
+                    self.confirming = false;
+                    self.request = Some(ReplaceRequest {
+                        paths: self.results.iter().map(|h| h.path.clone()).collect(),
+                        query: self.query.clone(),
+                        replacement: self.replacement.clone(),
+                    });
+                }
+                if ui.button("취소").clicked() {
+                    self.confirming = false;
+                }
+            });
+        }
     }
 
     fn status_ui(&self, ui: &mut egui::Ui, no_project: bool) {

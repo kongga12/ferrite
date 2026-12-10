@@ -703,6 +703,59 @@ pub fn search_text(
     })
 }
 
+/// 찾기(`compile`)와 같은 규칙으로 `text`의 일치를 `replacement`로 바꾼다. 찾기처럼 빈 일치는 건너뛴다.
+/// 정규식이면 `$1`·`${이름}`을 묶음으로 풀고(`$$`는 `$`), 아니면 글자 그대로 넣는다. (바꾼 글, 바꾼 개수).
+pub fn replace_text(re: &Regex, regex: bool, text: &str, replacement: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut count) = (0, 0);
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).expect("0번 묶음은 늘 있다");
+        if m.is_empty() {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        if regex {
+            caps.expand(replacement, &mut out);
+        } else {
+            out.push_str(replacement);
+        }
+        last = m.end();
+        count += 1;
+    }
+    out.push_str(&text[last..]);
+    (out, count)
+}
+
+/// 파일 하나를 바꾼 결과: (경로, 바꾼 개수나 오류).
+pub type Replaced = (PathBuf, Result<usize, String>);
+
+/// `paths`의 일치를 바꿔 쓴다. 파일마다 (경로, 바꾼 개수나 오류). 파일은 찾기처럼 UTF-8·CP949로 읽고, 쓸 때는
+/// 그 파일의 인코딩·BOM·줄 끝을 그대로 쓴다(편집기 저장과 같다). 일치가 없는 파일은 쓰지 않는다.
+pub fn replace_in_files(
+    paths: &[PathBuf],
+    query: &TextQuery,
+    replacement: &str,
+) -> Result<Vec<Replaced>, String> {
+    let re = query.compile()?;
+    Ok(paths
+        .iter()
+        .map(|path| {
+            let replaced = (|| {
+                let bytes = text_file::read(path).map_err(|e| e.to_string())?;
+                let mut content = text_file::decode(&bytes).map_err(|e| e.to_string())?;
+                let (text, count) = replace_text(&re, query.regex, &content.text, replacement);
+                if count > 0 {
+                    content.text = text;
+                    let bytes = text_file::encode(&content).map_err(|e| e.to_string())?;
+                    text_file::write_atomic(path, &bytes).map_err(|e| e.to_string())?;
+                }
+                Ok(count)
+            })();
+            (path.clone(), replaced)
+        })
+        .collect())
+}
+
 /// 일치를 줄마다 모은다. 여러 줄에 걸친 일치는 첫 줄까지만 칠한다.
 fn match_lines(re: &Regex, text: &str) -> Vec<LineMatch> {
     let mut lines: Vec<(usize, usize, Vec<Range<usize>>)> = Vec::new();
@@ -1425,6 +1478,111 @@ includeBuild("plugins")
 
         assert_eq!(fuzzy_files(&files, "", 3).len(), 3);
         assert!(fuzzy_files(&files, "zzz", 3).is_empty());
+    }
+
+    #[test]
+    fn 바꾸기는_찾기와_같은_규칙을_따른다() {
+        let replace = |query: TextQuery, text: &str, with: &str| {
+            let re = query.compile().unwrap();
+            replace_text(&re, query.regex, text, with)
+        };
+        let q = |pattern: &str| TextQuery {
+            pattern: pattern.to_owned(),
+            ..Default::default()
+        };
+        // 글자 그대로: `$`도 그대로 넣고, 대소문자는 가리지 않는다(찾기의 기본).
+        assert_eq!(
+            replace(q("price"), "Price price", "$1cost"),
+            ("$1cost $1cost".to_owned(), 2)
+        );
+        // 정규식: 묶음을 푼다.
+        let regex = TextQuery {
+            regex: true,
+            case_sensitive: true,
+            ..q(r"(\w+)Mapper\b")
+        };
+        assert_eq!(
+            replace(regex, "BoardMapper boardMapper Mappers", "${1}Dao"),
+            ("BoardDao boardDao Mappers".to_owned(), 2)
+        );
+        // 단어 단위, 대소문자 구분.
+        let word = TextQuery {
+            whole_word: true,
+            case_sensitive: true,
+            ..q("id")
+        };
+        assert_eq!(
+            replace(word, "id ID userId id_x (id)", "seq"),
+            ("seq ID userId id_x (seq)".to_owned(), 2)
+        );
+        // 빈 일치는 건너뛴다(찾기와 같다).
+        let empty = TextQuery {
+            regex: true,
+            ..q("x*")
+        };
+        assert_eq!(replace(empty, "ab", "-"), ("ab".to_owned(), 0));
+    }
+
+    #[test]
+    fn 파일에서_바꾸기는_인코딩과_줄_끝을_지키고_일치가_없으면_쓰지_않는다() {
+        let root = temp("replace-in-files");
+        let cp949 = root.join("Board.java");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("// 게시판\r\nBoardMapper m;\r\n");
+        fs::write(&cp949, &bytes).unwrap();
+        let bom = root.join("board.xml");
+        fs::write(&bom, "\u{feff}<mapper namespace=\"BoardMapper\"/>\n").unwrap();
+        let other = root.join("other.txt");
+        fs::write(&other, "관계없음\r\n").unwrap();
+        // 쓰지 않았는지는 고친 시각으로 본다(같은 내용을 다시 써도 내용은 같다).
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let missing = root.join("없음.txt");
+        let query = TextQuery {
+            pattern: "BoardMapper".to_owned(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let results = replace_in_files(
+            &[cp949.clone(), bom.clone(), other.clone(), missing.clone()],
+            &query,
+            "게시판Dao",
+        )
+        .unwrap();
+        let counts: Vec<Result<usize, ()>> = results
+            .iter()
+            .map(|(_, r)| r.clone().map_err(|_| ()))
+            .collect();
+        assert_eq!(counts, [Ok(1), Ok(1), Ok(0), Err(())]);
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("// 게시판\r\n게시판Dao m;\r\n");
+        assert_eq!(
+            fs::read(&cp949).unwrap(),
+            bytes.into_owned(),
+            "CP949·CRLF 그대로"
+        );
+        assert_eq!(
+            fs::read_to_string(&bom).unwrap(),
+            "\u{feff}<mapper namespace=\"게시판Dao\"/>\n",
+            "BOM 그대로"
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "관계없음\r\n");
+        assert_eq!(
+            fs::metadata(&other).unwrap().modified().unwrap(),
+            old,
+            "다시 썼음"
+        );
+        // 정규식이 틀리면 아무것도 쓰지 않고 알린다.
+        let broken = TextQuery {
+            pattern: "(".to_owned(),
+            regex: true,
+            ..Default::default()
+        };
+        assert!(replace_in_files(std::slice::from_ref(&cp949), &broken, "x").is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

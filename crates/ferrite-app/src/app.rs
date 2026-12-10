@@ -2981,6 +2981,68 @@ impl FerriteApp {
                 PositionEncoding::Utf8,
             );
         }
+        if let Some(request) = self.find_in_files.take_replace()
+            && let Some(root) = root
+        {
+            self.replace_in_files(request);
+            self.find_in_files.refresh(&root, ui.ctx());
+        }
+    }
+
+    /// 파일에서 찾은 일치를 바꾼다. 저장하지 않은 변경이 있는 열린 문서는 덮지 않게 건너뛰고, 바꾼 열린 문서는
+    /// 곧바로 다시 불러온다.
+    // ponytail: 화면 스레드에서 차례로 읽고 쓴다. 찾기 상한(일치 2만 개) 안이라 짧다. 느리면 작업 스레드로.
+    fn replace_in_files(&mut self, request: crate::find_in_files::ReplaceRequest) {
+        let dirty: HashSet<&Path> = self
+            .docs
+            .iter()
+            .filter(|d| d.is_dirty())
+            .map(|d| d.path.as_path())
+            .collect();
+        let (skipped, paths): (Vec<PathBuf>, Vec<PathBuf>) = request
+            .paths
+            .into_iter()
+            .partition(|p| dirty.contains(p.as_path()));
+        let results = match ferrite_core::project_search::replace_in_files(
+            &paths,
+            &request.query,
+            &request.replacement,
+        ) {
+            Ok(results) => results,
+            Err(e) => {
+                self.status = format!("바꾸지 못했습니다: {e}");
+                return;
+            }
+        };
+        let (mut files, mut count) = (0, 0);
+        let mut failed = Vec::new();
+        let mut changed = HashSet::new();
+        for (path, result) in results {
+            match result {
+                Ok(0) => {}
+                Ok(n) => {
+                    files += 1;
+                    count += n;
+                    changed.insert(path);
+                }
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        let default_indent = self.settings.default_indent();
+        for doc in self.docs.iter_mut().filter(|d| changed.contains(&d.path)) {
+            doc.on_disk_changed(default_indent);
+        }
+        let mut status = format!("파일 {files}개에서 {count}곳을 바꿨습니다");
+        if !skipped.is_empty() {
+            status += &format!(
+                ". 저장하지 않은 열린 파일 {}개는 건너뛰었습니다",
+                skipped.len()
+            );
+        }
+        if let Some(first) = failed.first() {
+            status += &format!(". {}개는 바꾸지 못했습니다({first})", failed.len());
+        }
+        self.status = status;
     }
 
     fn open_find(&mut self, replace: bool) {
@@ -6663,6 +6725,92 @@ mod tests {
             .type_text("*.jsp");
         harness.run();
         harness.get_by_label("찾기").click();
+        wait_for_label(&mut harness, "파일 1개에서 1개 찾음");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 파일에서_바꾸기는_확인한_뒤_바꾸고_저장하지_않은_문서는_건너뛴다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("replace-in-files"));
+        let java = dir.join("src/main/java/egov/web/SampleController.java");
+        let jsp = dir.join("src/main/webapp/list.jsp");
+        fs::write(dir.join("src/main/webapp/form.jsp"), "<p>사용자 등록</p>\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        // 저장하지 않은 변경이 있는 열린 Java, 깨끗하게 열린 JSP.
+        harness.state_mut().open_file(java.clone());
+        let i = harness.state().active.unwrap();
+        harness.state_mut().docs[i]
+            .buffer
+            .insert("// 고치는 중\n", Instant::now());
+        harness.state_mut().open_file(jsp.clone());
+        harness.run();
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, "파일에서 찾기")
+            .type_text("사용자");
+        harness.run();
+        harness.key_press(Key::Enter);
+        wait_for_label(&mut harness, "파일 3개에서 3개 찾음");
+        // 바꿀 내용이 비었으면 지운다고 알린다.
+        harness.get_by_label("모두 바꾸기").click();
+        harness.run();
+        harness.get_by_label_contains("파일 3개의 3곳을 지웁니다");
+        harness.get_by_label("취소").click();
+        harness.run();
+        type_into(&mut harness, "바꿀 내용", "회원");
+        // 찾을 조건을 고치면(대소문자 구분을 켬) 다시 찾기 전에는 바꾸지 않는다. 되돌리면 다시 된다.
+        harness.get_by_label("Aa").click();
+        harness.run();
+        harness.get_by_label("모두 바꾸기").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("파일 3개의 3곳을")
+                .is_none()
+        );
+        harness.get_by_label("Aa").click();
+        harness.run();
+        // 한 번 더 묻고, 취소하면 바꾸지 않는다.
+        harness.get_by_label("모두 바꾸기").click();
+        harness.run();
+        harness.get_by_label_contains("파일 3개의 3곳을 \"회원\"(으)로 바꿉니다");
+        harness.get_by_label("취소").click();
+        harness.run();
+        assert!(
+            fs::read_to_string(dir.join("src/main/webapp/form.jsp"))
+                .unwrap()
+                .contains("사용자")
+        );
+        harness.get_by_label("모두 바꾸기").click();
+        harness.run();
+        harness.get_by_label("바꾸기").click();
+        harness.run();
+        assert_eq!(
+            harness.state().status,
+            "파일 2개에서 2곳을 바꿨습니다. 저장하지 않은 열린 파일 1개는 건너뛰었습니다"
+        );
+        // 저장하지 않은 Java는 그대로, CP949·CRLF JSP는 인코딩을 지켜 바꾸고 열린 문서도 다시 불러온다.
+        assert!(
+            fs::read_to_string(&java)
+                .unwrap()
+                .contains("// 사용자 조회")
+        );
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("<p>회원 목록</p>\r\n");
+        assert_eq!(fs::read(&jsp).unwrap(), bytes.into_owned());
+        assert_eq!(
+            fs::read_to_string(dir.join("src/main/webapp/form.jsp")).unwrap(),
+            "<p>회원 등록</p>\n"
+        );
+        let app = harness.state();
+        let doc = app.docs.iter().find(|d| d.path == jsp).unwrap();
+        assert_eq!(doc.buffer.rope().to_string(), "<p>회원 목록</p>\n");
+        // 바꾼 뒤 다시 찾아 남은 것(저장하지 않은 Java)만 보인다.
         wait_for_label(&mut harness, "파일 1개에서 1개 찾음");
         drop(harness);
         remove_project(&dir);
