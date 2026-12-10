@@ -294,9 +294,14 @@ fn gradle_build_dir(script: &str) -> Option<String> {
         .map(|c| c[1].to_owned())
 }
 
-/// 줄 첫머리의 `subprojects {`·`allprojects {`.
-static GRADLE_SHARED_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*(subprojects|allprojects)\s*\{").unwrap());
+/// 줄 첫머리의 `subprojects {`·`allprojects {`, 또는 `configure(subprojects) {`·`configure(allprojects) {`(블록 안의
+/// 대상은 그 프로젝트들이다). `configure(subprojects.filter { … })`처럼 일부만 고른 것은 맞지 않는다.
+static GRADLE_SHARED_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^\s*(?:configure\s*\(\s*(subprojects|allprojects)\s*\)|(subprojects|allprojects))\s*\{",
+    )
+    .unwrap()
+});
 
 /// 스크립트의 `subprojects`·`allprojects` 블록: (subprojects인지, 중괄호 안의 범위).
 // ponytail: 중괄호를 세기만 한다. 문자열·주석 안의 짝 없는 `{`·`}`는 블록 끝을 어긋나게 한다.
@@ -314,7 +319,8 @@ fn gradle_shared_blocks(script: &str) -> Vec<(bool, std::ops::Range<usize>)> {
                 }
                 (depth == 0).then_some(start + i)
             })?;
-            Some((&c[1] == "subprojects", start..end))
+            let target = c.get(1).or_else(|| c.get(2))?.as_str();
+            Some((target == "subprojects", start..end))
         })
         .collect()
 }
@@ -902,6 +908,8 @@ mod tests {
             // `subprojects {}`는 하위 프로젝트의 것, `allprojects {}`는 블록 밖의 줄이 없을 때 제 것.
             ("subprojects {\n    buildDir = 'out'\n}", "build"),
             ("allprojects { buildDir = 'out' }", "out"),
+            ("configure(subprojects) {\n    buildDir = 'out'\n}", "build"),
+            ("configure(allprojects) { buildDir = 'out' }", "out"),
             (
                 "buildDir = 'own'\nallprojects {\n    buildDir = 'shared'\n}",
                 "own",
@@ -929,6 +937,16 @@ mod tests {
                 None,
             ),
             ("subprojects { buildDir = \"$rootDir/out/$name\" }", None),
+            // `configure(…)` 꼴도 같다. 일부만 고른 것은 모른다.
+            (
+                "configure(subprojects) {\n    layout.buildDirectory = file(\"out\")\n}",
+                Some("out"),
+            ),
+            ("configure( allprojects ) { buildDir = 'all' }", Some("all")),
+            (
+                "configure(subprojects.filter { it.name != \"docs\" }) { buildDir = 'out' }",
+                None,
+            ),
         ] {
             assert_eq!(gradle_shared_output(script).as_deref(), output, "{script}");
         }

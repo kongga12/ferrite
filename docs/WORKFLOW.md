@@ -3239,7 +3239,7 @@
   - 까닭: 루트 `build.gradle(.kts)`의 `subprojects { buildDir = 'out' }`(또는 `layout.buildDirectory = file("out")`)로 하위 프로젝트의 출력 폴더를 한꺼번에 바꾸면, 줄 첫머리만 보던 `gradle_output`이 블록 안의 줄을 루트 것으로 읽어 루트를 `out`으로, 하위 프로젝트는 `build`로 보았다(둘 다 틀림). 하위 프로젝트의 `.class`가 파일로 이동·찾기에 섞였다.
   - 고침(`project_search.rs`): `gradle_shared_blocks`가 줄 첫머리의 `subprojects {`·`allprojects {`를 찾아 짝 맞는 `}`까지 중괄호를 세어 블록을 자른다. 프로젝트 제 출력 폴더(`gradle_own_output`)는 블록 밖의 줄, 없으면 `allprojects` 안의 줄이다. 루트가 물려주는 값(`gradle_shared_output`)은 두 블록 안의 줄(뒤의 것이 이긴다)이다. settings가 묶은 하위 프로젝트는 제 스크립트의 값, 없으면 물려받은 값, 없으면 `build`다.
   - 검증: 단위 시험 `바꾼_출력_폴더를_읽는다`에 블록 꼴(`subprojects` 안은 루트 것이 아님, 한 줄 `allprojects`, 블록 밖이 이김, 안쪽 블록을 넘는 짝 찾기, 변수는 모름)을 더했다. 새 시험 `파일_목록은_루트의_subprojects가_바꾼_하위_프로젝트의_출력_폴더를_뺀다`(빌드 파일 없는 `app`·정하지 않은 `lib`은 물려받고, `tool`은 제 `gen`, 루트는 `build`). 물려받기를 빼거나, 루트가 블록 안까지 읽거나, 중괄호 깊이를 세지 않으면 깨진다. 실제 도구: Gradle 9.2(Kotlin DSL, 오프라인)로 `compileJava`하면 `app/out`·`lib/out`·`tool/gen`에 빌드된다(로컬 Windows). 실제 앱(Windows 11): 그 폴더에서 셋만 흐리고 파일로 이동에 `.class`가 나오지 않았다.
-  - 한계: 중괄호를 세기만 하므로 문자열·주석 안의 짝 없는 `{`·`}`는 블록 끝을 어긋나게 한다. `configure(subprojects) {}`·`subprojects.forEach`·`project(':x') {}`, 변수가 든 값(`"$rootDir/out/$name"`)은 모른다. 테스트 보고서 자리(`test_report::output_owner`)는 물려받은 출력 폴더를 아직 모른다(`build`가 아니면 보고서를 못 찾는다).
+  - 한계: 중괄호를 세기만 하므로 문자열·주석 안의 짝 없는 `{`·`}`는 블록 끝을 어긋나게 한다. `subprojects.forEach`·`project(':x') {}`(`configure(subprojects) {}`는 뒤에 백로그 "Gradle configure(subprojects) {}"(2026-12-10)에서 더했다), 변수가 든 값(`"$rootDir/out/$name"`)은 모른다. 테스트 보고서 자리(`test_report::output_owner`)는 물려받은 출력 폴더를 아직 모른다(`build`가 아니면 보고서를 못 찾는다).
   - CI: 수동 `ci.yml`(48240182623) `full` 3개 OS 통과(새 시험·블록 꼴을 더한 단위 시험·실제 Gradle 보고서 시험 ok).
 - [x] 물려받은 출력 폴더의 테스트 보고서(2026-12-09) — 작음
   - 까닭: 위 항목의 한계. 보고서 자리를 정하는 `test_report::output_owner`는 제 빌드 스크립트에 적힌 출력 폴더만 보아, 루트 `subprojects {}`가 `out`으로 바꾼 하위 프로젝트의 `out/test-results`를 보고서로 찾지 못했다(실행 뒤 결과 트리가 비고 실패만 다시도 못 한다).
@@ -3272,6 +3272,12 @@
   - 고침: 언어 서버에 알리려고 프로젝트 전체를 재귀로 보는 `ProjectWatcher`(`lsp_hub`)가 이미 돈다. `forward_disk_changes`가 바뀐 경로를 돌려주고, 앱이 그것을 트리의 `changed`에도 넘긴다. 설정 파일 이름이면 트리가 결과물을 다시 구한다.
   - 검증: 앱 시험 `빌드_설정_파일이_바뀌면…`에서 루트 `.cargo`를 펼치지 않고 쓰게 되돌렸다(#238에서 Linux·macOS가 깨졌던 꼴). 펼치지 않은 하위 프로젝트 `rs/.cargo/config.toml`을 밖에서 쓰면 `rs/out`을 흐리는 단계도 더했다. 넘기기를 빼면 이 단계가 깨진다(Windows). 실제 앱 창은 확인하지 않았다. Windows에서는 하위 폴더를 펼칠 때 목록을 다시 읽으며 어차피 다시 구하므로 창에서는 차이가 보이지 않는다.
   - 한계: 프로젝트 감시가 거르는 폴더(`.git`·`.gradle`·`node_modules`·`target`, 빌드 결과물) 안의 설정 변경은 오지 않는다.
+  - CI: 수동 `ci.yml`(48264429925) `full` 3개 OS 통과(바꾼 앱 시험이 Linux·macOS에서도 ok).
+- [x] Gradle configure(subprojects) {}(2026-12-10) — 작음
+  - 까닭: 위 "Gradle 루트의 subprojects {} 출력 폴더"의 한계. 루트가 `subprojects {}` 대신 `configure(subprojects) {}`(Kotlin DSL에서 흔하다)로 하위 프로젝트의 출력 폴더를 바꾸면 블록으로 알아보지 못해, 루트가 그 값을 받고 하위 프로젝트는 `build`로 보았다.
+  - 고침(`project_search.rs`): 블록을 찾는 `GRADLE_SHARED_BLOCK`이 `configure(subprojects) {`·`configure(allprojects) {`도 잡는다. `configure(subprojects.filter { … })`처럼 일부만 고른 것은 잡지 않는다. `subprojects.forEach {}`는 넣지 않았다(그 안의 `file()`은 루트 기준이라 쓰임이 다르다).
+  - 검증: 단위 시험 `바꾼_출력_폴더를_읽는다`에 `configure` 꼴(루트 것이 아님, 물려줌, `allprojects`, 일부만 고른 것은 모름)을 더했다. 정규식에서 `configure` 꼴을 빼면 깨진다. 실제 도구: Gradle 9.2(Kotlin DSL, 오프라인)로 `configure(subprojects) { layout.buildDirectory = file("out") }`를 `compileJava`하면 `app/out`·`lib/out`에 빌드된다(로컬 Windows). 실제 앱 창은 확인하지 않았다(같은 물려받기 길을 위 항목에서 확인했다).
+  - 한계: 일부만 고른 `configure(…)`, `subprojects.forEach`, `project(':x') {}`는 모른다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)
