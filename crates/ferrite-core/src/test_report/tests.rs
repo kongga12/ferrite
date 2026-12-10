@@ -2259,6 +2259,57 @@ fn 부모_pom이_물려준_출력_폴더의_보고서에서_모듈을_읽는다(
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// 출력 폴더를 물려받은 프로젝트(루트 `subprojects {}`, 부모 POM)의 보고서도 그 프로젝트의 소스에서 표시 이름을
+/// 진짜 이름으로 되돌린다(보고서 꼴은 `표시_이름은_소스에서_진짜_이름으로_되돌려_다시_돌린다`와 같다).
+#[test]
+fn 물려받은_출력_폴더의_보고서도_표시_이름을_되돌린다() {
+    let root = std::env::temp_dir().join(format!("ferrite-shared-display-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let file = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let source = "package demo;\n\nclass CalcTest {\n    @Test\n    @DisplayName(\"두 수를 더한다\")\n    void adds() {}\n}\n";
+    file("gradle/settings.gradle", "include 'app'\n");
+    file(
+        "gradle/build.gradle",
+        "subprojects {\n    buildDir = 'out'\n}\n",
+    );
+    file("gradle/app/src/test/java/demo/CalcTest.java", source);
+    let gradle = file(
+        "gradle/app/out/test-results/test/TEST-demo.CalcTest.xml",
+        r#"<testsuite name="demo.CalcTest" tests="1"><testcase name="두 수를 더한다" classname="demo.CalcTest"/></testsuite>"#,
+    );
+    file(
+        "maven/pom.xml",
+        "<project><artifactId>calc-parent</artifactId><build><directory>out</directory></build></project>",
+    );
+    file(
+        "maven/web/pom.xml",
+        "<project><parent><artifactId>calc-parent</artifactId></parent><artifactId>web</artifactId></project>",
+    );
+    file("maven/web/src/test/java/demo/CalcTest.java", source);
+    let maven = file(
+        "maven/web/out/surefire-reports/TEST-demo.CalcTest.xml",
+        r#"<testsuite name="demo.CalcTest" tests="1"><testcase name="adds" classname="demo.CalcTest"/></testsuite>"#,
+    );
+    let gradle = read_report(&gradle).unwrap();
+    assert_eq!(
+        (gradle[0].name.as_str(), gradle[0].label.as_deref()),
+        ("adds()", Some("두 수를 더한다"))
+    );
+    assert_eq!(gradle[0].task.as_deref(), Some(":app:test"));
+    let maven = read_report(&maven).unwrap();
+    assert_eq!(
+        (maven[0].name.as_str(), maven[0].label.as_deref()),
+        ("adds", Some("두 수를 더한다"))
+    );
+    assert_eq!(maven[0].task.as_deref(), Some("web"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn 루트의_subprojects가_바꾼_출력_폴더의_보고서를_찾고_작업을_읽는다() {
     let root = std::env::temp_dir().join(format!("ferrite-shared-reports-{}", std::process::id()));
