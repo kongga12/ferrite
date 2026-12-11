@@ -1491,18 +1491,26 @@ impl FerriteApp {
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
                 self.bookmark_command(command);
             }
-            Command::Fold | Command::Unfold => {
+            Command::Fold | Command::Unfold | Command::FoldAll | Command::UnfoldAll => {
                 let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
                     return;
                 };
                 let tab = doc.editorconfig.tab_width.unwrap_or(self.settings.tab_size);
-                let fold = command == Command::Fold;
-                if !editor_view::fold_at_cursor(&mut doc.buffer, &mut doc.view, tab, fold) {
-                    self.status = if fold {
-                        "커서 자리에 접을 블록이 없습니다".into()
-                    } else {
-                        "커서 줄에 접힌 블록이 없습니다".into()
-                    };
+                let (buffer, view) = (&mut doc.buffer, &mut doc.view);
+                let done = match command {
+                    Command::Fold => editor_view::fold_at_cursor(buffer, view, tab, true),
+                    Command::Unfold => editor_view::fold_at_cursor(buffer, view, tab, false),
+                    Command::FoldAll => editor_view::fold_all(buffer, view, tab, true),
+                    _ => editor_view::fold_all(buffer, view, tab, false),
+                };
+                if !done {
+                    self.status = match command {
+                        Command::Fold => "커서 자리에 접을 블록이 없습니다",
+                        Command::Unfold => "커서 줄에 접힌 블록이 없습니다",
+                        Command::FoldAll => "접을 블록이 없습니다",
+                        _ => "접힌 블록이 없습니다",
+                    }
+                    .into();
                 }
             }
             Command::DeleteLine | Command::DuplicateDown | Command::DuplicateUp => {
@@ -3402,6 +3410,8 @@ impl FerriteApp {
                         Command::PrevBookmark,
                         Command::Fold,
                         Command::Unfold,
+                        Command::FoldAll,
+                        Command::UnfoldAll,
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
@@ -7636,6 +7646,60 @@ mod tests {
         caret(&mut harness, 5);
         fold(&mut harness, false);
         assert_eq!((folds(&harness), line(&harness)), (vec![1, 7], 1));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 모두_접으면_안쪽까지_접고_커서를_바깥_블록으로_옮기며_모두_펴면_다_편다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("fold-all"));
+        let file = dir.join("A.java");
+        fs::write(
+            &file,
+            "class A {\n    void f() {\n        one();\n    }\n\n    void g() {\n        two();\n    }\n}\n",
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file.clone());
+        harness.run_ok();
+        let folds = |h: &Harness<'_, FerriteApp>| h.state().docs[0].buffer.folded_lines();
+        let line = |h: &Harness<'_, FerriteApp>| {
+            let buffer = &h.state().docs[0].buffer;
+            buffer.pos_to_line_col(buffer.selection().head).0
+        };
+        let press = |h: &mut Harness<'_, FerriteApp>, modifiers: Modifiers, key: Key| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_ok();
+        };
+        let ctrl_alt = Modifiers::COMMAND.plus(Modifiers::ALT);
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(buffer.line_start(6), false);
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_ok();
+        // g 안에서 모두 접으면 class·f·g를 접고 커서를 class 줄로 옮긴다(그대로 접혀 있다).
+        press(&mut harness, ctrl_alt, Key::OpenBracket);
+        assert_eq!((folds(&harness), line(&harness)), (vec![0, 1, 5], 0));
+        press(&mut harness, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(line(&harness), 8, "class를 건너 닫는 줄로");
+        // class만 펴면 f·g는 접힌 채다.
+        press(&mut harness, Modifiers::NONE, Key::ArrowUp);
+        press(
+            &mut harness,
+            Modifiers::COMMAND.plus(Modifiers::SHIFT),
+            Key::CloseBracket,
+        );
+        assert_eq!(folds(&harness), [1, 5]);
+        press(&mut harness, Modifiers::NONE, Key::ArrowDown);
+        press(&mut harness, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(line(&harness), 3, "접힌 f를 건너");
+        // 모두 펴기. 접힌 것이 없으면 알린다.
+        press(&mut harness, ctrl_alt, Key::CloseBracket);
+        assert!(folds(&harness).is_empty());
+        press(&mut harness, ctrl_alt, Key::CloseBracket);
+        assert_eq!(harness.state().status, "접힌 블록이 없습니다");
         drop(harness);
         remove_project(&dir);
     }

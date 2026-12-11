@@ -24,6 +24,8 @@ pub enum Command {
     PrevBookmark,
     Fold,
     Unfold,
+    FoldAll,
+    UnfoldAll,
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
@@ -172,6 +174,20 @@ const TABLE: &[Row] = &[
         "펴기",
         &["Ctrl+Shift+]"],
         &["Ctrl+Shift+]"],
+    ),
+    (
+        Command::FoldAll,
+        "edit.foldAll",
+        "모두 접기",
+        &["Ctrl+Alt+["],
+        &["Ctrl+Alt+["],
+    ),
+    (
+        Command::UnfoldAll,
+        "edit.unfoldAll",
+        "모두 펴기",
+        &["Ctrl+Alt+]"],
+        &["Ctrl+Alt+]"],
     ),
     (
         Command::DeleteLine,
@@ -413,6 +429,8 @@ impl Command {
                 | Command::PrevBookmark
                 | Command::Fold
                 | Command::Unfold
+                | Command::FoldAll
+                | Command::UnfoldAll
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp
