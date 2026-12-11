@@ -19,6 +19,9 @@ pub enum Command {
     FindNext,
     FindPrevious,
     GotoLine,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
@@ -132,6 +135,27 @@ const TABLE: &[Row] = &[
         "줄로 가기",
         &["Ctrl+G"],
         &["Ctrl+L"],
+    ),
+    (
+        Command::ToggleBookmark,
+        "edit.toggleBookmark",
+        "북마크 켜고 끄기",
+        &["Ctrl+Alt+K"],
+        &["Ctrl+Alt+K"],
+    ),
+    (
+        Command::NextBookmark,
+        "edit.nextBookmark",
+        "다음 북마크",
+        &["Ctrl+Alt+L"],
+        &["Ctrl+Alt+L"],
+    ),
+    (
+        Command::PrevBookmark,
+        "edit.prevBookmark",
+        "이전 북마크",
+        &["Ctrl+Alt+J"],
+        &["Ctrl+Alt+J"],
     ),
     (
         Command::DeleteLine,
@@ -368,6 +392,9 @@ impl Command {
         matches!(
             self,
             Command::GotoLine
+                | Command::ToggleBookmark
+                | Command::NextBookmark
+                | Command::PrevBookmark
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp

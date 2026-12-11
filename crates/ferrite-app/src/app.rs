@@ -1,6 +1,6 @@
 //! 메인 창: 메뉴바, 도킹 창(프로젝트 트리·탭 에디터·도구 창), 상태바, 미저장 변경 확인.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -263,6 +263,14 @@ fn maven_repository() -> Option<PathBuf> {
 }
 
 /// 창 배치 파일. 테스트는 사용자 배치를 읽거나 덮어쓰지 않는다.
+/// 북마크를 두는 파일(문서 경로 → 줄). 시험은 따로 정한다.
+fn bookmarks_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::config_dir()?.join("ferrite").join("bookmarks.json"))
+}
+
 fn layout_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -434,6 +442,8 @@ impl Document {
         let head = self.buffer.selection().head;
         let mut buffer = Buffer::new(&content.text);
         buffer.move_to(head.min(buffer.len_chars()), false);
+        // 디스크에서 다시 읽어도 북마크한 줄은 남긴다(줄이 줄었으면 넘친 것은 버린다).
+        buffer.set_marked_lines(&self.buffer.marked_lines());
         // EditorConfig가 감지한 것보다 앞선다. 줄바꿈이 파일과 다르면 저장할 때 바꾼다.
         self.editorconfig = editorconfig::properties(&self.path);
         self.indent = self
@@ -665,6 +675,9 @@ pub struct FerriteApp {
     actions: Option<ActionMenu>,
     hover: Option<HoverState>,
     references: Option<ReferenceList>,
+    /// 문서마다 북마크한 줄(0부터). 열린 문서는 버퍼가 편집을 따라 옮기고, 닫거나 고칠 때 여기 적어 파일에 둔다.
+    bookmarks: BTreeMap<PathBuf, Vec<usize>>,
+    bookmarks_file: Option<PathBuf>,
     /// 호출 계층 창의 트리.
     calls: Option<CallTree>,
     /// 사용자가 종료를 확정했으면 true. 이후의 창 닫기 요청은 막지 않는다.
@@ -860,6 +873,11 @@ impl FerriteApp {
             actions: None,
             hover: None,
             references: None,
+            bookmarks: bookmarks_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            bookmarks_file: bookmarks_path(),
             calls: None,
         };
         let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -1239,6 +1257,9 @@ impl FerriteApp {
                 doc.set_extension(self.plugins.languages());
                 // 디버거가 담아 둔 클래스 소스는 프로젝트의 것이 아니라 jdt.ls가 오류만 잔뜩 알린다.
                 doc.lsp.detached = doc.lang == Some(Lang::Java) && self.debugger.is_stored(&path);
+                if let Some(lines) = self.bookmarks.get(&path) {
+                    doc.buffer.set_marked_lines(lines);
+                }
                 self.docs.push(doc);
                 self.active = Some(self.docs.len() - 1);
                 // 거터 변경 표시의 기준(인덱스 내용)을 바로 읽는다.
@@ -1319,7 +1340,70 @@ impl FerriteApp {
         }
     }
 
+    /// 북마크 켜고 끄기, 다음·이전 북마크로 가기(지금 문서 안, 끝에 닿으면 반대쪽 끝부터).
+    fn bookmark_command(&mut self, command: Command) {
+        let Some(i) = self.active else {
+            return;
+        };
+        let doc = &mut self.docs[i];
+        let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
+        if command == Command::ToggleBookmark {
+            let on = doc.buffer.toggle_mark(line);
+            self.status = format!(
+                "{}번째 줄 북마크를 {}",
+                line + 1,
+                if on {
+                    "달았습니다"
+                } else {
+                    "뗐습니다"
+                }
+            );
+            self.save_bookmarks(Some(i));
+            return;
+        }
+        match doc.buffer.next_mark(line, command == Command::NextBookmark) {
+            Some(target) => {
+                let pos = doc.buffer.line_start(target);
+                doc.buffer.move_to(pos, false);
+                doc.view.reveal_cursor();
+                self.focus_editor = true;
+            }
+            None => self.status = "이 파일에 북마크가 없습니다".into(),
+        }
+    }
+
+    /// 열린 문서(하나, 또는 None이면 모두)의 북마크를 적고 파일에 쓴다.
+    fn save_bookmarks(&mut self, doc: Option<usize>) {
+        let docs: Vec<&Document> = match doc {
+            Some(i) => self.docs.get(i).into_iter().collect(),
+            None => self.docs.iter().collect(),
+        };
+        for doc in docs {
+            let lines = doc.buffer.marked_lines();
+            if lines.is_empty() {
+                self.bookmarks.remove(&doc.path);
+            } else {
+                self.bookmarks.insert(doc.path.clone(), lines);
+            }
+        }
+        let Some(path) = &self.bookmarks_file else {
+            return;
+        };
+        let written = serde_json::to_vec_pretty(&self.bookmarks)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| text_file::write_atomic(path, &json))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            self.status = format!("북마크를 저장하지 못했습니다({}): {e}", path.display());
+        }
+    }
+
     fn close_tab(&mut self, index: usize) {
+        self.save_bookmarks(Some(index));
         let doc = self.docs.remove(index);
         self.history.closed(&doc.path);
         if let Some(lang) = doc.lang {
@@ -1403,6 +1487,9 @@ impl FerriteApp {
             Command::FindNext => self.run_find_action(FindAction::Next),
             Command::FindPrevious => self.run_find_action(FindAction::Prev),
             Command::GotoLine => self.open_goto_line(),
+            Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
+                self.bookmark_command(command);
+            }
             Command::DeleteLine | Command::DuplicateDown | Command::DuplicateUp => {
                 let Some(i) = self.active else {
                     return;
@@ -3295,6 +3382,9 @@ impl FerriteApp {
                     ui.separator();
                     for command in [
                         Command::GotoLine,
+                        Command::ToggleBookmark,
+                        Command::NextBookmark,
+                        Command::PrevBookmark,
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
@@ -4533,6 +4623,7 @@ impl FerriteApp {
                 });
                 doc.git_key = Some(key);
             }
+            let bookmarks = doc.buffer.marked_lines();
             let blame = if doc.notebook.is_none() {
                 let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
                 let note = self.git.blame_note(ui.ctx(), &doc.path, line, doc.buffer.version(), || {
@@ -4639,6 +4730,7 @@ impl FerriteApp {
                     .map_or(&[], |(_, lines)| lines.as_slice()),
                 read_only: self.debugger.is_stored(&doc.path),
                 inlay_hints: doc.inlay_hints.as_ref(),
+                bookmarks: &bookmarks,
                 line_note: blame.as_ref().map(|(line, note)| (*line, note.as_str())),
             };
             let id = ui.make_persistent_id(&doc.path);
@@ -4952,6 +5044,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
 impl eframe::App for FerriteApp {
     fn on_exit(&mut self) {
         self.updater.on_exit();
+        self.save_bookmarks(None);
         // 디버그 중이면 대상을 끝낸다(어댑터가 띄운 브라우저 등). 그 뒤 어댑터에서 받아 담아 둔 화면
         // 스크립트와 어댑터 임시 폴더를 지운다. 브라우저가 늦게 끝나 폴더를 쥐고 있으면 잠깐 기다린다.
         self.debugger.shutdown();
@@ -7144,6 +7237,80 @@ mod tests {
         assert_eq!(doc.buffer.rope().to_string(), "<p>회원 목록</p>\n");
         // 바꾼 뒤 다시 찾아 남은 것(저장하지 않은 Java)만 보인다.
         wait_for_label(&mut harness, "파일 1개에서 1개 찾음");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 북마크를_단축키로_달고_오가며_닫았다_열어도_편집한_줄을_따라간다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("bookmarks"));
+        let file = dir.join("a.txt");
+        fs::write(&file, "0\n1\n2\n3\n4\n").unwrap();
+        let store = dir.join("bookmarks.json");
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().bookmarks_file = Some(store.clone());
+        harness.state_mut().open_file(file.clone());
+        harness.run();
+        let caret = |harness: &mut Harness<'_, FerriteApp>, line: usize| {
+            let doc = &mut harness.state_mut().docs[0];
+            let pos = doc.buffer.line_start(line);
+            doc.buffer.move_to(pos, false);
+            harness.get_by_role(Role::MultilineTextInput).focus();
+            harness.run();
+        };
+        let line = |harness: &Harness<'_, FerriteApp>| {
+            let doc = &harness.state().docs[0];
+            doc.buffer.pos_to_line_col(doc.buffer.selection().head).0
+        };
+        let key = |harness: &mut Harness<'_, FerriteApp>, key: Key| {
+            harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::ALT), key);
+            harness.run();
+        };
+        let saved = || -> BTreeMap<PathBuf, Vec<usize>> {
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap()
+        };
+        caret(&mut harness, 1);
+        key(&mut harness, Key::K);
+        assert_eq!(harness.state().status, "2번째 줄 북마크를 달았습니다");
+        caret(&mut harness, 3);
+        key(&mut harness, Key::K);
+        assert_eq!(saved()[&file], [1, 3]);
+        // 다음(Ctrl+Alt+L)은 아래로, 끝에서는 처음으로. 이전(Ctrl+Alt+J)은 처음에서 끝으로.
+        caret(&mut harness, 0);
+        key(&mut harness, Key::L);
+        assert_eq!(line(&harness), 1);
+        key(&mut harness, Key::L);
+        assert_eq!(line(&harness), 3);
+        key(&mut harness, Key::L);
+        assert_eq!(line(&harness), 1);
+        key(&mut harness, Key::J);
+        assert_eq!(line(&harness), 3);
+        // 위에 줄을 더하고 닫으면 밀린 줄로 적고, 다시 열면 그 줄에 있다.
+        let doc = &mut harness.state_mut().docs[0];
+        doc.buffer.move_to(0, false);
+        doc.buffer.insert("새 줄\n", Instant::now());
+        harness.state_mut().close_tab(0);
+        assert_eq!(saved()[&file], [2, 4]);
+        harness.state_mut().open_file(file.clone());
+        harness.run();
+        assert_eq!(harness.state().docs[0].buffer.marked_lines(), [2, 4]);
+        // 밖에서 바뀌어 다시 읽어도 남는다.
+        fs::write(&file, "새 줄\n0\n1\n2!\n3\n4\n").unwrap();
+        harness.state_mut().docs[0].on_disk_changed(Indent::Spaces(4));
+        assert_eq!(
+            harness.state().docs[0].buffer.text(),
+            "새 줄\n0\n1\n2!\n3\n4\n"
+        );
+        assert_eq!(harness.state().docs[0].buffer.marked_lines(), [2, 4]);
+        // 둘 다 떼면 파일에서도 빠진다.
+        for at in [2, 4] {
+            caret(&mut harness, at);
+            key(&mut harness, Key::K);
+        }
+        assert!(!saved().contains_key(&file));
         drop(harness);
         remove_project(&dir);
     }

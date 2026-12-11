@@ -123,6 +123,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 정의로 이동 / 참조 찾기 | `F12`, `Ctrl+클릭` / `Shift+F12` |
 | 구현으로 이동 | `Ctrl+F12` |
 | 호출 계층 | `Shift+Alt+H` (Eclipse 배치는 `Ctrl+Alt+H`) |
+| 북마크 켜고 끄기 / 다음 / 이전 | `Ctrl+Alt+K` / `Ctrl+Alt+L` / `Ctrl+Alt+J` (지금 파일 안, 편집을 따라가고 다음 실행에도 남는다) |
 | 뒤로 / 앞으로 이동 | `Alt+←` / `Alt+→`, 마우스 옆 단추 (macOS는 `Cmd+[` / `Cmd+]`) |
 | 문서 포맷 / 기호 이름 바꾸기 | `Shift+Alt+F` / `F2` |
 | 코드 액션 | `Ctrl+.` 또는 `Alt+Enter` |
