@@ -97,7 +97,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
   - 프로젝트 DB에 돌릴 테이블 생성·기초 자료 스크립트를 순서대로 알린다.
 - 구문 강조(tree-sitter): Rust, Python, Go, C/C++, PHP, Java, SQL, TOML, JSON, YAML, XML, HTML, JSP(HTML + 스크립틀릿 Java + EL), JavaScript, TypeScript·TSX, CSS, Properties
 - UTF-8(BOM 포함)·CP949 인코딩과 CRLF 감지·보존, 들여쓰기 방식 감지
-- 원자적 저장, 미저장 변경 확인(탭 닫기, 창 종료), 외부 변경 시 다시 불러오기·충돌 안내
+- 원자적 저장, 미저장 변경 확인(탭 닫기, 창 종료), 외부 변경 시 다시 불러오기·충돌 안내. 자동 저장(settings.toml `auto_save = true`): 창이 포커스를 잃거나 다른 탭으로 옮길 때 저장(충돌한 파일은 건너뜀)
 - 명령줄: `ferrite <폴더>` 또는 `ferrite <파일>`
 
 ### 단축키 (macOS는 Ctrl 대신 Cmd)
