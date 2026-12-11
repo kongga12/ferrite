@@ -80,6 +80,17 @@ pub enum LineChange {
     DeletedAbove,
 }
 
+/// 한 줄을 마지막으로 바꾼 커밋(`git blame`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    /// 커밋 해시 앞 8자. 아직 커밋하지 않은 줄이면 None.
+    pub commit: Option<String>,
+    pub author: String,
+    /// 작성 시각(유닉스 초).
+    pub time: i64,
+    pub summary: String,
+}
+
 impl Repo {
     /// `path`(파일이나 폴더)를 담은 저장소. git이 없거나 저장소가 아니면 None.
     pub fn discover(path: &Path) -> Option<Repo> {
@@ -128,6 +139,36 @@ impl Repo {
     pub fn indexed(&self, path: &Path) -> Option<Vec<u8>> {
         let relative = self.relative(path)?;
         self.git(&["show", &format!(":{relative}")]).ok()
+    }
+
+    /// `contents`(지금 버퍼를 파일 인코딩·줄 끝으로 쓴 것, 저장 전 편집 포함) 기준 `line`(0부터) 줄을
+    /// 마지막으로 바꾼 커밋. git이 모르는 파일이면 오류.
+    pub fn blame_line(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        line: usize,
+    ) -> Result<BlameLine, String> {
+        let relative = self
+            .relative(path)
+            .ok_or_else(|| "저장소 밖의 파일입니다".to_owned())?;
+        let range = format!("{},{}", line + 1, line + 1);
+        let output = run(
+            &self.root,
+            &[
+                "blame",
+                "--porcelain",
+                "-L",
+                &range,
+                "--contents",
+                "-",
+                "--",
+                &relative,
+            ],
+            Some(contents),
+        )?;
+        parse_blame(&String::from_utf8_lossy(&output))
+            .ok_or_else(|| "blame 결과를 읽지 못했습니다".to_owned())
     }
 
     /// 파일 하나의 통합 diff. `staged`면 스테이지된 변경, 아니면 작업 폴더의 변경. 새 파일은 전체를 추가로 보인다.
@@ -211,6 +252,48 @@ fn dunce(path: &Path) -> PathBuf {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
         _ => path.to_path_buf(),
+    }
+}
+
+/// `git blame --porcelain` 한 줄 결과를 읽는다. 첫 줄은 `<해시> <원래 줄> <지금 줄> <수>`, 그 뒤 머리글.
+fn parse_blame(output: &str) -> Option<BlameLine> {
+    let mut lines = output.lines();
+    let hash = lines.next()?.split(' ').next()?;
+    if hash.len() < 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut blame = BlameLine {
+        commit: (!hash.bytes().all(|b| b == b'0')).then(|| hash[..8].to_owned()),
+        author: String::new(),
+        time: 0,
+        summary: String::new(),
+    };
+    // 줄 내용은 탭으로 시작한다. 그 앞까지가 머리글이다.
+    for line in lines.take_while(|l| !l.starts_with('\t')) {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "author" => blame.author = value.to_owned(),
+            "author-time" => blame.time = value.parse().unwrap_or(0),
+            "summary" => blame.summary = value.to_owned(),
+            _ => {}
+        }
+    }
+    Some(blame)
+}
+
+/// `then`(유닉스 초)이 `now`보다 얼마 전인지 사람이 읽는 말로.
+pub fn ago(then: i64, now: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let secs = (now - then).max(0);
+    match secs {
+        s if s < MINUTE => "방금".to_owned(),
+        s if s < HOUR => format!("{}분 전", s / MINUTE),
+        s if s < DAY => format!("{}시간 전", s / HOUR),
+        s if s < 30 * DAY => format!("{}일 전", s / DAY),
+        s if s < 365 * DAY => format!("{}달 전", s / (30 * DAY)),
+        s => format!("{}년 전", s / (365 * DAY)),
     }
 }
 
@@ -535,6 +618,61 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
 
     fn git(dir: &Path, args: &[&str]) {
         run(dir, args, None).unwrap();
+    }
+
+    #[test]
+    fn blame_결과와_지난_시간을_읽는다() {
+        let committed = "1234567890abcdef1234567890abcdef12345678 3 5 1\nauthor 홍길동\nauthor-mail <a@b>\nauthor-time 1700000000\nsummary 회원 목록 추가\nfilename a.txt\n\tauthor 줄 내용\n";
+        assert_eq!(
+            parse_blame(committed),
+            Some(BlameLine {
+                commit: Some("12345678".into()),
+                author: "홍길동".into(),
+                time: 1_700_000_000,
+                summary: "회원 목록 추가".into(),
+            })
+        );
+        let uncommitted = "0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\nauthor-time 1\nsummary Version of a.txt from -\n\tx\n";
+        assert_eq!(parse_blame(uncommitted).unwrap().commit, None);
+        assert_eq!(parse_blame("fatal: no such path"), None);
+        let now = 1_700_000_000;
+        assert_eq!(ago(now - 5, now), "방금");
+        assert_eq!(ago(now - 125, now), "2분 전");
+        assert_eq!(ago(now - 3 * 3600, now), "3시간 전");
+        assert_eq!(ago(now - 2 * 86400, now), "2일 전");
+        assert_eq!(ago(now - 65 * 86400, now), "2달 전");
+        assert_eq!(ago(now - 800 * 86400, now), "2년 전");
+        assert_eq!(ago(now + 10, now), "방금", "시계가 어긋난 미래 시각");
+    }
+
+    #[test]
+    fn 실제_저장소에서_저장하지_않은_내용으로_한_줄을_blame한다() {
+        let dir = std::env::temp_dir().join(format!("ferrite-git-blame-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "작성자"]);
+        git(&dir, &["config", "user.email", "test@example.invalid"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(dir.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        fs::write(dir.join("new.txt"), "x\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(&dir, &["commit", "-q", "-m", "첫 커밋"]);
+        let repo = Repo::discover(&dir).unwrap();
+        let a = dir.join("a.txt");
+        // 위에 줄을 더하고 둘째 줄을 고친 버퍼(아직 저장하지 않음).
+        let contents = b"new\r\none\r\nTWO\r\n";
+        let blame = repo.blame_line(&a, contents, 1).unwrap();
+        assert_eq!(blame.author, "작성자");
+        assert_eq!(blame.summary, "첫 커밋");
+        assert_eq!(blame.commit.as_ref().map(String::len), Some(8));
+        assert_eq!(repo.blame_line(&a, contents, 0).unwrap().commit, None);
+        assert_eq!(repo.blame_line(&a, contents, 2).unwrap().commit, None);
+        assert!(
+            repo.blame_line(&dir.join("new.txt"), b"x\n", 0).is_err(),
+            "git이 모르는 파일"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

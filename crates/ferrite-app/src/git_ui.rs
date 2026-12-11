@@ -9,11 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, text::LayoutJob};
-use ferrite_core::git::{Change, Entry, Repo, Status};
+use ferrite_core::git::{BlameLine, Change, Entry, Repo, Status, ago};
 use ferrite_core::text_file;
 
 /// 상태를 다시 읽는 간격(밖에서 git을 쓴 것도 따라잡게).
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
+/// 커서가 멈춘 뒤 blame을 묻기까지 기다리는 시간.
+const BLAME_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// blame을 물을 (문서, 줄, 버퍼 판, 기준 세대). 세대가 바뀌면(커밋 등) 같은 자리도 다시 묻는다.
+type BlameKey = (PathBuf, usize, u64, u64);
+
 /// diff에서 보여 줄 최대 줄 수.
 const MAX_DIFF_LINES: usize = 3000;
 
@@ -43,6 +49,10 @@ pub struct GitPanel {
     pushing: Option<Receiver<Result<String, String>>>,
     /// (오류인지, 내용)
     notice: Option<(bool, String)>,
+    /// 커서 줄 blame: 받은 것, 묻는 중인 것, 마지막으로 본 자리와 그때.
+    blame: Option<(BlameKey, Option<String>)>,
+    blame_job: Option<(BlameKey, Receiver<Option<String>>)>,
+    blame_seen: Option<(BlameKey, Instant)>,
 }
 
 impl GitPanel {
@@ -108,6 +118,67 @@ impl GitPanel {
         }
         // 아무 입력이 없어도 다음 갱신 때 깨어나게 한다.
         ctx.request_repaint_after(REFRESH_EVERY);
+    }
+
+    /// 커서 줄을 마지막으로 바꾼 커밋("작성자, 3일 전 · 제목"). 커서가 잠깐 멈추면 별도 스레드에서 묻고,
+    /// 답이 오기 전에는 같은 자리의 이전 답을 보인다. `contents`는 지금 버퍼를 파일 인코딩으로 쓴 것(물을
+    /// 때만 만든다). 저장소 밖이거나 git이 모르는 파일이면 None.
+    pub fn blame_note(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        line: usize,
+        version: u64,
+        contents: impl FnOnce() -> Vec<u8>,
+    ) -> Option<String> {
+        if let Some((key, rx)) = &self.blame_job
+            && let Ok(note) = rx.try_recv()
+        {
+            self.blame = Some((key.clone(), note));
+            self.blame_job = None;
+        }
+        let repo = self.repo.clone().filter(|r| r.relative(path).is_some())?;
+        let key = (path.to_path_buf(), line, version, self.generation);
+        let asked = self.blame.as_ref().is_some_and(|(k, _)| *k == key)
+            || self.blame_job.as_ref().is_some_and(|(k, _)| *k == key);
+        if !asked {
+            let waited = match &self.blame_seen {
+                Some((seen, at)) if *seen == key => at.elapsed(),
+                _ => {
+                    self.blame_seen = Some((key.clone(), Instant::now()));
+                    Duration::ZERO
+                }
+            };
+            if waited < BLAME_DEBOUNCE {
+                ctx.request_repaint_after(BLAME_DEBOUNCE - waited);
+            } else {
+                let contents = contents();
+                let (tx, rx) = channel();
+                let ctx = ctx.clone();
+                let path = path.to_path_buf();
+                thread::spawn(move || {
+                    let note = repo
+                        .blame_line(&path, &contents, line)
+                        .ok()
+                        .map(|b| note(&b));
+                    let _ = tx.send(note);
+                    ctx.request_repaint();
+                });
+                self.blame_job = Some((key.clone(), rx));
+            }
+        }
+        self.blame
+            .as_ref()
+            .filter(|((p, l, v, _), _)| *p == key.0 && *l == line && *v == version)
+            .and_then(|(_, note)| note.clone())
+    }
+
+    /// 마지막으로 받은 blame의 (줄, 글).
+    #[cfg(test)]
+    pub fn shown_blame(&self) -> Option<(usize, Option<String>)> {
+        self.blame
+            .as_ref()
+            .map(|((_, line, _, _), note)| (*line, note.clone()))
     }
 
     /// 상태바 항목. 누르면 소스 제어 창을 연다.
@@ -403,6 +474,22 @@ impl GitPanel {
             self.done(result.map(|summary| format!("커밋했습니다: {summary}")));
         }
     }
+}
+
+/// 줄 끝에 보일 blame 한 줄.
+fn note(blame: &BlameLine) -> String {
+    if blame.commit.is_none() {
+        return "커밋하지 않음".to_owned();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format!(
+        "{}, {} · {}",
+        blame.author,
+        ago(blame.time, now),
+        blame.summary
+    )
 }
 
 /// 상태와 열린 문서의 인덱스 내용을 읽는다(별도 스레드).

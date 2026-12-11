@@ -91,6 +91,8 @@ pub struct EditorOptions<'a> {
     pub read_only: bool,
     /// 언어 서버의 인레이 힌트(타입·매개변수 이름). 글자 사이에 흐리게 보인다.
     pub inlay_hints: Option<&'a InlayHints>,
+    /// 줄(0부터) 끝에 흐리게 덧붙일 글(커서 줄의 git blame).
+    pub line_note: Option<(usize, &'a str)>,
 }
 
 /// 한 줄의 (열, 이름) 열 순.
@@ -859,6 +861,15 @@ fn paint(
         text_painter.galley(Pos2::new(geom.text_x(), y), galley, visuals.text_color());
         for (at, hint) in hint_spots {
             text_painter.galley(at, hint, visuals.weak_text_color());
+        }
+        if let Some((_, note)) = opts.line_note.filter(|(at, _)| *at == line) {
+            text_painter.text(
+                Pos2::new(geom.text_x() + tail + geom.char_width * 3.0, y),
+                Align2::LEFT_TOP,
+                note,
+                geom.font_id.clone(),
+                visuals.weak_text_color(),
+            );
         }
         for (x0, x1, color) in squiggles {
             squiggle(

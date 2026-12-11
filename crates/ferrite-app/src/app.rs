@@ -4457,6 +4457,20 @@ impl FerriteApp {
                 });
                 doc.git_key = Some(key);
             }
+            let blame = if doc.notebook.is_none() {
+                let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
+                let note = self.git.blame_note(ui.ctx(), &doc.path, line, doc.buffer.version(), || {
+                    text_file::encode(&TextContent {
+                        text: doc.buffer.text(),
+                        encoding: doc.encoding,
+                        line_ending: doc.line_ending,
+                    })
+                    .unwrap_or_default()
+                });
+                note.map(|note| (line, note))
+            } else {
+                None
+            };
             let analysis_key = (
                 self.sarif.generation(),
                 self.vuln.generation(),
@@ -4549,6 +4563,7 @@ impl FerriteApp {
                     .map_or(&[], |(_, lines)| lines.as_slice()),
                 read_only: self.debugger.is_stored(&doc.path),
                 inlay_hints: doc.inlay_hints.as_ref(),
+                line_note: blame.as_ref().map(|(line, note)| (*line, note.as_str())),
             };
             let id = ui.make_persistent_id(&doc.path);
             // 에디터가 Enter를 받기 전에 가로챈다.
@@ -9182,6 +9197,59 @@ third"
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn 커서_줄의_git_blame을_파일_인코딩과_저장하지_않은_편집으로_묻는다() {
+        let dir = real_path(&search_project("git-blame"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "작성자"]);
+        git(&dir, &["config", "user.email", "test@example.invalid"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        // CP949·CRLF 파일. 버퍼(UTF-8)를 그대로 넘기면 모든 줄이 커밋하지 않은 것으로 나온다.
+        let file = dir.join("list.jsp");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("<p>회원 목록</p>\r\n<p>회원 등록</p>\r\n");
+        fs::write(&file, &bytes).unwrap();
+        git(&dir, &["add", "list.jsp"]);
+        git(&dir, &["commit", "-q", "-m", "회원 화면"]);
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(file.clone());
+        let wait = |harness: &mut Harness<'_, FerriteApp>, line: usize, want: &str| {
+            for _ in 0..400 {
+                harness.run_ok();
+                if let Some((at, Some(note))) = harness.state().git.shown_blame()
+                    && at == line
+                    && note.contains(want)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("blame이 오지 않음: {:?}", harness.state().git.shown_blame());
+        };
+        let caret = |harness: &mut Harness<'_, FerriteApp>, line: usize| {
+            let doc = &mut harness.state_mut().docs[0];
+            let pos = doc.buffer.line_start(line);
+            doc.buffer.move_to(pos, false);
+        };
+        caret(&mut harness, 1);
+        wait(&mut harness, 1, "작성자, 방금 · 회원 화면");
+        // 저장하지 않고 위에 줄을 더하면, 밀린 줄은 그 커밋을, 새 줄은 커밋하지 않음을 보인다.
+        harness.state_mut().docs[0].buffer.move_to(0, false);
+        harness.state_mut().docs[0]
+            .buffer
+            .insert("<%-- 새 줄 --%>\n", Instant::now());
+        caret(&mut harness, 0);
+        wait(&mut harness, 0, "커밋하지 않음");
+        caret(&mut harness, 2);
+        wait(&mut harness, 2, "작성자, 방금 · 회원 화면");
+        drop(harness);
+        remove_project(&dir);
     }
 
     #[test]
