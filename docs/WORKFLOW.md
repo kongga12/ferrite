@@ -3362,7 +3362,13 @@
     - 앱 시험 `rust_analyzer로_호출_계층을_펼치고_이동하고_방향을_바꾼다`(실제 rust-analyzer): `leaf`에서 단축키로 열면 `middle`이 보이고, ▶로 펼치면 `main`을 묻고, `main`을 누르면 그 안의 `middle()` 호출 줄로 간다. [부르는 함수]는 "부르는 함수가 없습니다", 다시 [부르는 곳]이면 처음 트리다.
     - 호출 자리로 가기·서버 지원 확인·방향별 요청(`incomingCalls`/`outgoingCalls`) 중 하나를 빼면 깨진다.
     - 실제 앱 창은 확인하지 않았다(여는 단축키·메뉴를 백그라운드 조작으로 보낼 수 없다). 앱 시험이 단축키·▶·이름·방향 단추를 실제로 누른다.
-  - 한계: 라이브러리·JDK 안의 함수(jdt.ls의 `jdt:` 주소)는 트리에서 뺀다. 같은 함수 안의 여러 호출 자리는 첫 곳으로만 간다. jdt.ls는 실제로 돌려 보지 않았다(rust-analyzer만).
+  - 한계: 라이브러리·JDK 안의 함수(jdt.ls의 `jdt:` 주소)는 트리에서 뺀다. 같은 함수 안의 여러 호출 자리는 첫 곳으로만 간다. jdt.ls는 뒤에 백로그 "jdt.ls에서 호출 계층·인레이 힌트"(2026-12-11)에서 확인했다.
+  - CI: 수동 `ci.yml`(48712630481) `full` 3개 OS 통과(새 시험 2개 ok).
+- [x] jdt.ls에서 호출 계층·인레이 힌트(2026-12-11) — 시험만
+  - 까닭: 호출 계층(#253)과 인레이 힌트(#251)는 rust-analyzer로만 확인했다. egov 작업은 Java(jdt.ls)에서 쓴다.
+  - 고침: 코드는 그대로다. `--ignored` 앱 시험 `jdtls로_controller_service_dao의_호출_계층과_매개변수_힌트를_본다`를 더하고, `adapters.yml`의 앱 시험 목록에 넣어 3개 OS에서 돌게 했다(이 워크플로를 바꾼 PR과 매주 실행).
+  - 검증(로컬 Windows, jdt.ls 1.61, Temurin 21, 23초): Eclipse 형식 프로젝트의 `MemberService`에서 `dao.count("member")`의 문자열 인자 앞에 `table:` 힌트가 붙는다(jdt.ls 기본값은 상수 인자에만 매개변수 이름). `MemberDao.count`에서 호출 계층을 열면 `total`이 보이고, ▶로 펼치면 `list`가 나오며, 누르면 `MemberController`의 `service.total()` 줄로 간다. 고칠 곳은 없었다.
+  - 한계: 타입 힌트(`var`)와 Maven·Gradle 프로젝트, Spring 주입(@Autowired 필드)을 거친 호출은 보지 않았다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

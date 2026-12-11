@@ -7937,6 +7937,129 @@ third"
     /// 빌드 도구 없이 `.project`·`.classpath`만 둔 프로젝트(egov에 흔하다)를 앱 그대로 디버그한다: 띄워서 멈추고, JDK
     /// 안으로 들어가 소스를 보고, 나와서 끝까지 돌린 뒤, 따로 띄운 JVM의 5005 포트에 붙는다.
     #[test]
+    #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
+    fn jdtls로_controller_service_dao의_호출_계층과_매개변수_힌트를_본다() {
+        let jdtls = ferrite_lsp::catalog::all()
+            .find(|server| server.name == JDTLS)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ferrite-java-calls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut servers = servers_root();
+        if ferrite_lsp::install::installed(&servers, jdtls).is_none() {
+            servers = dir.join("servers");
+            ferrite_lsp::install::install(&servers, jdtls, &mut |_, _| {})
+                .unwrap_or_else(|e| panic!("jdt.ls 설치 실패: {e}"));
+        }
+        // jdt.ls의 작업 자료가 이 이름으로 설치 폴더에 남는다. 끝나면 지운다.
+        let name = format!("ferrite-java-calls-{}", std::process::id());
+        let project = dir.join(&name);
+        let src = project.join("src/demo");
+        fs::create_dir_all(&src).unwrap();
+        for (path, text) in [
+            (
+                project.join(".project"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription><name>calls</name><comment></comment><projects></projects>\
+                 <buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name><arguments></arguments></buildCommand></buildSpec>\
+                 <natures><nature>org.eclipse.jdt.core.javanature</nature></natures></projectDescription>\n",
+            ),
+            (
+                project.join(".classpath"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
+                 <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
+                 <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+            ),
+            (
+                src.join("MemberDao.java"),
+                "package demo;\n\npublic class MemberDao {\n    int count(String table) {\n        return 1;\n    }\n}\n",
+            ),
+            (
+                src.join("MemberService.java"),
+                "package demo;\n\npublic class MemberService {\n    private final MemberDao dao = new MemberDao();\n\n    int total() {\n        return dao.count(\"member\");\n    }\n}\n",
+            ),
+            (
+                src.join("MemberController.java"),
+                "package demo;\n\npublic class MemberController {\n    private final MemberService service = new MemberService();\n\n    int list() {\n        int n = service.total();\n        return n;\n    }\n}\n",
+            ),
+        ] {
+            fs::write(path, text).unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 1000.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(project.clone())));
+        isolate_servers(&mut harness, &servers);
+        harness
+            .state_mut()
+            .open_file(src.join("MemberService.java"));
+        let class = project.join("bin/demo/MemberController.class");
+        assert!(
+            run_until_slow(&mut harness, |app| app.hub.is_ready(JDTLS)
+                && class.is_file()),
+            "jdt.ls 준비 시간 초과: {}",
+            harness.state().status
+        );
+        // 문자열 상수 인자에 매개변수 이름(jdt.ls 기본값: 상수 인자만).
+        let hints = |app: &FerriteApp| -> Vec<(usize, String)> {
+            let doc = &app.docs[app.active.unwrap()];
+            doc.inlay_hints
+                .as_ref()
+                .map_or(Vec::new(), |h| h.at_line(&doc.buffer, 6).to_vec())
+        };
+        assert!(
+            run_until_slow(&mut harness, |app| hints(app)
+                .iter()
+                .any(|(col, label)| *col == 25 && label.trim() == "table:")),
+            "매개변수 힌트가 오지 않음: {:?}",
+            hints(harness.state())
+        );
+        // DAO의 count에서 호출 계층을 열면 Service.total, 펼치면 Controller.list가 나온다.
+        harness.state_mut().open_file(src.join("MemberDao.java"));
+        let app = harness.state_mut();
+        let doc = &mut app.docs[app.active.unwrap()];
+        let at = doc.buffer.line_start(3) + 8;
+        doc.buffer.move_to(at, false);
+        app.request_at_cursor(LspRequest::CallHierarchy);
+        let rows = |app: &FerriteApp| app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+        assert!(
+            run_until_slow(&mut harness, |app| rows(app).len() == 2),
+            "{:?} / {}",
+            rows(harness.state()),
+            harness.state().status
+        );
+        let found = rows(harness.state());
+        assert!(
+            found[0].1.starts_with("count") && found[1].1.starts_with("total"),
+            "{found:?}"
+        );
+        harness.get_by_label("▶").click();
+        assert!(
+            run_until_slow(&mut harness, |app| rows(app).len() == 3),
+            "{:?}",
+            rows(harness.state())
+        );
+        let found = rows(harness.state());
+        assert_eq!(
+            (found[2].0, found[2].1.split('(').next()),
+            (2, Some("list")),
+            "{found:?}"
+        );
+        // 부르는 곳을 누르면 Controller의 `service.total()` 줄로 간다.
+        harness.get_by_label(&found[2].1).click();
+        assert!(run_until_slow(&mut harness, |app| {
+            let doc = &app.docs[app.active.unwrap()];
+            doc.path.ends_with("MemberController.java")
+                && doc.buffer.pos_to_line_col(doc.buffer.selection().head).0 == 6
+        }));
+        drop(harness);
+        remove_project(&dir);
+        let workspaces = fs::read_dir(servers.join(".workspaces/jdtls"));
+        for entry in workspaces.into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&name) {
+                remove_project(&entry.path());
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "jdt.ls(약 53MB)와 java-debug(약 3MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하고 5005 포트를 쓴다"]
     fn java를_f5로_멈춰_jdk_소스를_보고_5005_포트에도_붙는다() {
         let (java, _) = ferrite_lsp::java::find_java().unwrap();

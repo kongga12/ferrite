@@ -151,7 +151,8 @@ jobs:
             | jq -r 'select(.profile.test == true and .executable != null) | .executable' | tr -d '\r' | tail -n 1)
           test -n "$bin"
           cd crates/ferrite-app
-          for name in codelldb로 java를_f5로; do
+          # jdtls로_controller는 jdt.ls의 호출 계층과 인레이 힌트(디버그 어댑터는 쓰지 않는다).
+          for name in codelldb로 java를_f5로 jdtls로_controller; do
             env -u CARGO_PROFILE_DEV_DEBUG "$bin" "$name" --ignored --nocapture | tee app.log
             # 이름이 바뀌어 아무것도 돌지 않으면 실패로 본다.
             grep -q "1 passed" app.log
