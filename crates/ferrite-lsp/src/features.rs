@@ -362,6 +362,60 @@ pub fn symbol_kind_label(kind: SymbolKind) -> &'static str {
     }
 }
 
+/// 문서 전체의 인레이 힌트를 묻는 매개변수(`textDocument/inlayHint`).
+pub fn inlay_hint_params(path: &Path, rope: &Rope, encoding: PositionEncoding) -> Option<Value> {
+    let uri = path_to_uri(path).ok()?;
+    let range = json!({ "start": to_lsp(rope, 0, encoding), "end": to_lsp(rope, rope.len_chars(), encoding) });
+    Some(json!({ "textDocument": { "uri": uri }, "range": range }))
+}
+
+/// 글자 사이에 흐리게 보이는 서버 힌트(타입·매개변수 이름).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHint {
+    /// 이 문자 앞에 보인다.
+    pub pos: usize,
+    /// 서버가 앞뒤 여백을 달라고 했으면 빈칸을 붙인 글.
+    pub label: String,
+}
+
+/// 인레이 힌트 응답을 위치 순으로 바꾼다. 조각으로 된 이름은 이어 붙이고, 빈 이름은 버린다.
+pub fn parse_inlay_hints(
+    result: &Value,
+    rope: &Rope,
+    encoding: PositionEncoding,
+) -> Vec<InlayHint> {
+    let hints = serde_json::from_value::<Option<Vec<lsp_types::InlayHint>>>(result.clone())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut hints: Vec<InlayHint> = hints
+        .into_iter()
+        .filter_map(|h| {
+            let mut label = match h.label {
+                lsp_types::InlayHintLabel::String(s) => s,
+                lsp_types::InlayHintLabel::LabelParts(parts) => {
+                    parts.into_iter().map(|p| p.value).collect()
+                }
+            };
+            if label.trim().is_empty() {
+                return None;
+            }
+            if h.padding_left == Some(true) {
+                label.insert(0, ' ');
+            }
+            if h.padding_right == Some(true) {
+                label.push(' ');
+            }
+            Some(InlayHint {
+                pos: from_lsp(rope, h.position, encoding),
+                label,
+            })
+        })
+        .collect();
+    hints.sort_by_key(|h| h.pos);
+    hints
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -491,5 +545,37 @@ mod tests {
             "선택 범위(이름 위치)로 이동"
         );
         assert!(parse_locations(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn 인레이_힌트는_위치_순으로_이름을_잇고_여백을_붙인다() {
+        // UTF-16: "let 값 = f(1);"에서 `값` 뒤(4+1)와 `1` 앞(10).
+        let rope = Rope::from_str("x\nlet 값 = f(1);\n");
+        let result = json!([
+            { "position": { "line": 1, "character": 10 }, "label": "n:", "paddingRight": true },
+            { "position": { "line": 1, "character": 5 },
+              "label": [{ "value": ": " }, { "value": "i32", "location": { "uri": "file:///a.rs", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } } } }] },
+            { "position": { "line": 0, "character": 1 }, "label": " ", "paddingLeft": true },
+        ]);
+        let hints = parse_inlay_hints(&result, &rope, PositionEncoding::Utf16);
+        assert_eq!(
+            hints,
+            [
+                InlayHint {
+                    pos: 7,
+                    label: ": i32".into()
+                },
+                InlayHint {
+                    pos: 12,
+                    label: "n: ".into()
+                },
+            ]
+        );
+        assert_eq!(rope.char(7), ' ', "`값` 바로 뒤");
+        assert_eq!(rope.char(12), '1');
+        assert!(parse_inlay_hints(&Value::Null, &rope, PositionEncoding::Utf16).is_empty());
+        let params =
+            inlay_hint_params(Path::new("/tmp/a.rs"), &rope, PositionEncoding::Utf16).unwrap();
+        assert_eq!(params["range"]["end"], json!({ "line": 2, "character": 0 }));
     }
 }

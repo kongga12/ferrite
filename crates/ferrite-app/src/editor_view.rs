@@ -1,5 +1,6 @@
 //! 가상화 코드 에디터 위젯. 화면에 보이는 줄만 레이아웃하므로 파일 크기와 관계없이 그리는 비용이 일정하다.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -10,6 +11,7 @@ use eframe::egui::{
 };
 use ferrite_core::buffer::{Buffer, Indent};
 use ferrite_core::git::LineChange;
+use ferrite_lsp::features::InlayHint;
 use ferrite_lsp::problem::{Problem, Severity};
 use std::sync::Arc;
 
@@ -87,6 +89,83 @@ pub struct EditorOptions<'a> {
     pub run_lines: &'a [usize],
     /// 읽기 전용(디버그 어댑터에서 받은 스크립트). 고치는 입력은 버리고 이동·고르기·복사만 받는다.
     pub read_only: bool,
+    /// 언어 서버의 인레이 힌트(타입·매개변수 이름). 글자 사이에 흐리게 보인다.
+    pub inlay_hints: Option<&'a InlayHints>,
+}
+
+/// 한 줄의 (열, 이름) 열 순.
+type LineHints = Vec<(usize, String)>;
+
+/// 언어 서버의 인레이 힌트를 줄 내용에 묶어 둔 것. 편집으로 줄이 밀려도 내용이 같은 줄에는 그대로 보이고,
+/// 고친 줄의 힌트만 다음 답이 올 때까지 사라진다(글자가 좌우로 튀지 않게).
+#[derive(Default)]
+pub struct InlayHints {
+    /// 줄 내용 → (받을 때의 줄, 그 줄의 (열, 이름) 열 순).
+    lines: HashMap<String, Vec<(usize, LineHints)>>,
+}
+
+impl InlayHints {
+    /// `hints`는 `buffer`의 지금 내용 기준 위치여야 한다.
+    pub fn new(buffer: &Buffer, hints: Vec<InlayHint>) -> Self {
+        let mut by_line: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+        for hint in hints.into_iter().filter(|h| h.pos <= buffer.len_chars()) {
+            let (line, col) = buffer.pos_to_line_col(hint.pos);
+            if col <= MAX_RENDERED_CHARS {
+                by_line.entry(line).or_default().push((col, hint.label));
+            }
+        }
+        let mut lines: HashMap<String, Vec<_>> = HashMap::new();
+        for (line, mut hints) in by_line {
+            hints.sort_by_key(|(col, _)| *col);
+            lines
+                .entry(rendered_text(buffer, line))
+                .or_default()
+                .push((line, hints));
+        }
+        Self { lines }
+    }
+
+    /// 지금 버퍼의 이 줄에 보일 힌트.
+    #[cfg(test)]
+    pub fn at_line(&self, buffer: &Buffer, line: usize) -> &[(usize, String)] {
+        self.on_line(line, &rendered_text(buffer, line))
+    }
+
+    /// 이 줄에 보일 힌트. 같은 내용의 줄이 여럿이면 받을 때 가장 가까웠던 줄의 것.
+    fn on_line(&self, line: usize, text: &str) -> &[(usize, String)] {
+        self.lines
+            .get(text)
+            .and_then(|found| found.iter().min_by_key(|(at, _)| at.abs_diff(line)))
+            .map_or(&[], |(_, hints)| hints.as_slice())
+    }
+}
+
+/// 줄의 인레이 힌트를 그릴 글로 만든다: (열, 글).
+fn line_hints(
+    ui: &egui::Ui,
+    hints: Option<&InlayHints>,
+    line: usize,
+    text: &str,
+    geom: &Geometry,
+) -> Vec<(usize, Arc<Galley>)> {
+    let Some(hints) = hints else {
+        return Vec::new();
+    };
+    let color = ui.visuals().weak_text_color();
+    hints
+        .on_line(line, text)
+        .iter()
+        .map(|(col, label)| {
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), geom.font_id.clone(), color));
+            (*col, galley)
+        })
+        .collect()
+}
+
+/// 힌트마다 비워 둘 (열, 폭).
+fn gaps(hints: &[(usize, Arc<Galley>)]) -> Vec<(usize, f32)> {
+    hints.iter().map(|(col, g)| (*col, g.size().x)).collect()
 }
 
 /// 앱이 언어 서버 기능을 붙이는 데 쓰는 정보.
@@ -171,7 +250,7 @@ pub fn show(
                 font_id: font_id.clone(),
                 tab_size: opts.tab_size,
             };
-            handle_pointer(ui, &response, buffer, state, &geom);
+            handle_pointer(ui, &response, buffer, state, &geom, opts.inlay_hints);
             if response.has_focus() {
                 let page = (viewport.height() / row_height) as isize - 1;
                 if handle_keys(ui, id, buffer, state, opts, page.max(1)) {
@@ -199,7 +278,7 @@ pub fn show(
             let ctrl_click = (response.clicked() && click_modifiers(ui).command)
                 .then(|| response.interact_pointer_pos())
                 .flatten()
-                .map(|p| hit_test(ui, buffer, &geom, p));
+                .map(|p| hit_test(ui, buffer, &geom, opts.inlay_hints, p));
             let gutter_click = (response.clicked() || response.secondary_clicked())
                 .then(|| response.interact_pointer_pos())
                 .flatten()
@@ -209,7 +288,7 @@ pub fn show(
             if response.hovered()
                 && let Some(pointer) = response.hover_pos()
             {
-                let pos = hit_test(ui, buffer, &geom, pointer);
+                let pos = hit_test(ui, buffer, &geom, opts.inlay_hints, pointer);
                 hover_pos = Some(pos);
                 let mut messages: Vec<String> = opts
                     .problems
@@ -236,7 +315,7 @@ pub fn show(
 
             if state.scroll_to_cursor {
                 state.scroll_to_cursor = false;
-                let cursor = cursor_rect(ui, buffer, state, &geom);
+                let cursor = cursor_rect(ui, buffer, state, &geom, opts.inlay_hints);
                 let hidden = !screen_view.y_range().contains(cursor.center().y);
                 // 위아래로 반 화면을 붙인 자리가 보이게 하면 커서가 가운데 온다(가로는 그대로 둔다).
                 let margin = match std::mem::take(&mut state.center) && hidden {
@@ -245,7 +324,7 @@ pub fn show(
                 };
                 ui.scroll_to_rect(cursor.expand2(Vec2::new(char_width * 4.0, margin)), None);
             }
-            let cursor = cursor_rect(ui, buffer, state, &geom);
+            let cursor = cursor_rect(ui, buffer, state, &geom, opts.inlay_hints);
             if response.has_focus() {
                 let to_global = ui
                     .ctx()
@@ -289,12 +368,14 @@ fn gutter_width(line_count: usize, char_width: f32) -> f32 {
 }
 
 /// 줄 하나를 레이아웃한다. 탭은 다음 탭 위치까지의 폭을 "다음 구간의 앞 여백"으로 만들어,
-/// 문자 인덱스와 화면 글자 인덱스가 1:1로 유지되게 한다.
+/// 문자 인덱스와 화면 글자 인덱스가 1:1로 유지되게 한다. 인레이 힌트(`gaps`의 (열, 폭))도 같은 방법으로
+/// 그 열의 글자 앞에 빈자리만 둔다(줄 끝의 힌트는 자리가 필요 없다).
 fn layout_line(
     ui: &egui::Ui,
     text: &str,
     spans: &[(Range<usize>, Color32)],
     preedit: Option<(usize, &str)>,
+    gaps: &[(usize, f32)],
     geom: &Geometry,
 ) -> Arc<Galley> {
     let default = ui.visuals().text_color();
@@ -308,8 +389,14 @@ fn layout_line(
     let mut run_color = default;
     let mut display_col = 0;
     let mut spans = spans.iter().peekable();
+    let mut gaps = gaps.iter().peekable();
     let mut chars = 0;
     for (col, (byte, ch)) in text.char_indices().enumerate() {
+        while let Some((_, width)) = gaps.next_if(|(at, _)| *at <= col) {
+            job.push(&run, format(run_color));
+            run.clear();
+            job.pending_space += width;
+        }
         if let Some((at, pre)) = preedit
             && at == col
         {
@@ -384,6 +471,7 @@ fn handle_pointer(
     buffer: &mut Buffer,
     state: &mut EditorState,
     geom: &Geometry,
+    hints: Option<&InlayHints>,
 ) {
     if response.clicked() || response.drag_started() {
         response.request_focus();
@@ -398,7 +486,7 @@ fn handle_pointer(
     if pressed_in_gutter || (response.clicked() && pointer.x < geom.text_x()) {
         return;
     }
-    let pos = hit_test(ui, buffer, geom, pointer);
+    let pos = hit_test(ui, buffer, geom, hints, pointer);
     if response.double_clicked() {
         buffer.select_word_at(pos);
         return;
@@ -424,9 +512,17 @@ fn click_modifiers(ui: &egui::Ui) -> egui::Modifiers {
     })
 }
 
-fn hit_test(ui: &egui::Ui, buffer: &Buffer, geom: &Geometry, pointer: Pos2) -> usize {
+fn hit_test(
+    ui: &egui::Ui,
+    buffer: &Buffer,
+    geom: &Geometry,
+    hints: Option<&InlayHints>,
+    pointer: Pos2,
+) -> usize {
     let line = geom.line_at(pointer, buffer);
-    let galley = layout_line(ui, &rendered_text(buffer, line), &[], None, geom);
+    let text = rendered_text(buffer, line);
+    let gaps = gaps(&line_hints(ui, hints, line, &text, geom));
+    let galley = layout_line(ui, &text, &[], None, &gaps, geom);
     let x = (pointer.x - geom.text_x()).max(0.0);
     let col = galley
         .cursor_from_pos(Vec2::new(x, geom.row_height / 2.0))
@@ -585,10 +681,18 @@ fn handle_key(
 }
 
 /// 커서의 화면 좌표 사각형(얇은 세로 막대).
-fn cursor_rect(ui: &egui::Ui, buffer: &Buffer, state: &EditorState, geom: &Geometry) -> Rect {
+fn cursor_rect(
+    ui: &egui::Ui,
+    buffer: &Buffer,
+    state: &EditorState,
+    geom: &Geometry,
+    hints: Option<&InlayHints>,
+) -> Rect {
     let (line, col) = buffer.pos_to_line_col(buffer.selection().head);
     let preedit = state.preedit.as_deref().map(|p| (col, p));
-    let galley = layout_line(ui, &rendered_text(buffer, line), &[], preedit, geom);
+    let text = rendered_text(buffer, line);
+    let gaps = gaps(&line_hints(ui, hints, line, &text, geom));
+    let galley = layout_line(ui, &text, &[], preedit, &gaps, geom);
     let preedit_len = state.preedit.as_ref().map_or(0, |p| p.chars().count());
     let x = galley
         .pos_from_cursor(CCursor::new(col + preedit_len))
@@ -685,8 +789,24 @@ fn paint(
             .then_some(state.preedit.as_deref())
             .flatten()
             .map(|p| (cursor_col, p));
-        let galley = layout_line(ui, &text, spans, preedit, geom);
-        state.max_width = state.max_width.max(galley.size().x);
+        let hints = line_hints(ui, opts.inlay_hints, line, &text, geom);
+        let galley = layout_line(ui, &text, spans, preedit, &gaps(&hints), geom);
+        let line_chars = text.chars().count();
+        // 비워 둔 자리 바로 뒤가 그 글자이므로 힌트는 글자 자리에서 제 폭만큼 앞에 그린다. 줄 끝의 힌트는 이어서 그린다.
+        let mut tail = galley.size().x;
+        let hint_spots: Vec<(Pos2, Arc<Galley>)> = hints
+            .into_iter()
+            .map(|(col, hint)| {
+                let x = if col < line_chars {
+                    galley.pos_from_cursor(CCursor::new(col)).min.x - hint.size().x
+                } else {
+                    tail += hint.size().x;
+                    tail - hint.size().x
+                };
+                (Pos2::new(geom.text_x() + x, y), hint)
+            })
+            .collect();
+        state.max_width = state.max_width.max(tail);
 
         let start = buffer.line_start(line);
         let end = start + buffer.line_len(line);
@@ -737,6 +857,9 @@ fn paint(
             })
             .collect();
         text_painter.galley(Pos2::new(geom.text_x(), y), galley, visuals.text_color());
+        for (at, hint) in hint_spots {
+            text_painter.galley(at, hint, visuals.weak_text_color());
+        }
         for (x0, x1, color) in squiggles {
             squiggle(
                 &text_painter,
@@ -858,7 +981,74 @@ fn paint(
     }
 
     if focused {
-        let cursor = cursor_rect(ui, buffer, state, geom);
+        let cursor = cursor_rect(ui, buffer, state, geom, opts.inlay_hints);
         text_painter.rect_filled(cursor, 0.0, visuals.text_cursor.stroke.color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint(pos: usize, label: &str) -> InlayHint {
+        InlayHint {
+            pos,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn 인레이_힌트는_줄_내용을_따라가고_고친_줄에서는_사라진다() {
+        let buffer = Buffer::new("a\nb\na\n");
+        let hints = InlayHints::new(
+            &buffer,
+            vec![hint(5, ": 셋"), hint(1, ": 하나"), hint(99, "x")],
+        );
+        let labels = |found: &[(usize, String)]| {
+            found
+                .iter()
+                .map(|(c, l)| (*c, l.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(hints.on_line(0, "a")), [(1, ": 하나".to_owned())]);
+        assert_eq!(labels(hints.on_line(2, "a")), [(1, ": 셋".to_owned())]);
+        // 위에 줄이 하나 생겨 밀려도 가장 가까웠던 줄의 것을 보인다.
+        assert_eq!(labels(hints.on_line(3, "a")), [(1, ": 셋".to_owned())]);
+        assert!(hints.on_line(1, "b").is_empty());
+        assert!(hints.on_line(0, "ab").is_empty(), "고친 줄");
+    }
+
+    #[test]
+    fn 인레이_힌트는_글자_앞에_자리만_비워_글자_번호를_지킨다() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let char_width = ui.fonts_mut(|f| f.glyph_width(&font_id, ' '));
+            let geom = Geometry {
+                origin: Pos2::ZERO,
+                gutter: 0.0,
+                mark: 0.0,
+                row_height: 16.0,
+                char_width,
+                font_id,
+                tab_size: 4,
+            };
+            let x = |g: &Galley, col: usize| g.pos_from_cursor(CCursor::new(col)).min.x;
+            let text = "\tab = 1;";
+            let plain = layout_line(ui, text, &[], None, &[], &geom);
+            let gaps = [(1, 30.0), (6, 12.0)];
+            let spaced = layout_line(ui, text, &[], None, &gaps, &geom);
+            assert_eq!(spaced.text(), plain.text(), "글자는 그대로");
+            // 탭 뒤 열(1)부터 비운 폭만큼 밀린다.
+            assert_eq!(x(&spaced, 1), x(&plain, 1) + 30.0);
+            assert_eq!(x(&spaced, 5), x(&plain, 5) + 30.0);
+            assert_eq!(x(&spaced, 6), x(&plain, 6) + 42.0);
+            // 밀린 자리를 누르면 같은 글자를 고른다.
+            let at = |g: &Galley, x: f32| g.cursor_from_pos(Vec2::new(x, 8.0)).index.0;
+            assert_eq!(at(&spaced, x(&spaced, 6) + 1.0), 6);
+            assert_eq!(at(&spaced, x(&spaced, 3) + 1.0), 3);
+        });
+        // 글꼴 그림을 올리지 않고 버린다.
+        output.textures_delta.clear();
     }
 }
