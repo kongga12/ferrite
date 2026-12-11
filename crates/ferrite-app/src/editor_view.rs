@@ -128,6 +128,28 @@ pub fn toggle_fold(
     true
 }
 
+/// 접을 수 있는 블록을 안쪽까지 모두 접거나(`fold`) 모두 편다. 접으면 커서를 그것을 품은 가장 바깥 블록의
+/// 첫 줄로 옮긴다(숨은 줄에 남으면 그 블록이 다시 펴진다). 바뀐 것이 없으면 false.
+pub fn fold_all(buffer: &mut Buffer, state: &mut EditorState, tab_size: usize, fold: bool) -> bool {
+    let before = buffer.folded_lines();
+    if !fold {
+        buffer.set_folded_lines(&[]);
+        return !before.is_empty();
+    }
+    let ends = ends(state, buffer, tab_size);
+    let starts: Vec<usize> = (0..ends.len()).filter(|&l| ends[l].is_some()).collect();
+    let line = buffer.pos_to_line_col(buffer.selection().head).0;
+    let outer = starts
+        .iter()
+        .copied()
+        .find(|&start| start < line && ends[start].is_some_and(|end| line <= end));
+    buffer.set_folded_lines(&starts);
+    if let Some(start) = outer {
+        buffer.move_to(buffer.line_start(start), false);
+    }
+    starts != before
+}
+
 /// 커서를 품은 가장 안쪽 블록을 접고 커서를 그 첫 줄로 옮긴다(`fold`), 또는 커서 줄의 접힌 블록을 편다.
 /// 한 것이 없으면 false.
 pub fn fold_at_cursor(
