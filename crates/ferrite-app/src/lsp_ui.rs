@@ -1,4 +1,4 @@
-//! 언어 서버 기능의 화면 요소: 자동완성 팝업, 코드 액션 메뉴, 참조 목록.
+//! 언어 서버 기능의 화면 요소: 자동완성 팝업, 코드 액션 메뉴, 참조 목록, 호출 계층.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ferrite_core::buffer::Buffer;
+use ferrite_core::syntax::Lang;
 use ferrite_lsp::edits::CodeActionItem;
-use ferrite_lsp::features::{Completion, Target};
+use ferrite_lsp::features::{CallItem, Completion, Target};
 use ferrite_lsp::position::PositionEncoding;
 
 /// 팝업에 한 번에 보여 주는 최대 항목 수.
@@ -34,6 +35,8 @@ pub enum Pending {
     References {
         name: String,
     },
+    /// 커서의 함수(`textDocument/prepareCallHierarchy`).
+    CallHierarchy,
     Format {
         path: PathBuf,
     },
@@ -367,6 +370,183 @@ impl ReferenceList {
             items,
             encoding,
         }
+    }
+}
+
+/// 호출 계층 창에서 고른 일.
+pub enum CallAction {
+    /// 이 노드를 펼쳤다. 아직 모르는 자식이면 서버에 묻는다.
+    Expand(usize),
+    Jump(Target),
+    /// 부르는 곳 ↔ 부르는 함수.
+    Flip,
+}
+
+struct CallNode {
+    item: CallItem,
+    /// 누르면 갈 곳(부르는 곳이면 호출 자리, 부르는 함수면 정의).
+    jump: Target,
+    depth: usize,
+    /// 아직 묻지 않았으면 None.
+    children: Option<Vec<usize>>,
+    open: bool,
+}
+
+/// 호출 계층 창의 트리. 노드는 펼칠 때 서버에 물어 채운다(재귀 호출도 펼친 만큼만 간다).
+pub struct CallTree {
+    /// 부르는 곳(들어오는 호출)을 보는가, 이 함수가 부르는 함수(나가는 호출)를 보는가.
+    pub incoming: bool,
+    /// 처음 물은 서버. 펼칠 때 같은 서버에 묻는다(항목은 그 서버만 안다).
+    pub server: &'static str,
+    pub lang: Lang,
+    pub encoding: PositionEncoding,
+    nodes: Vec<CallNode>,
+    /// 기다리는 요청 ID → 채울 노드.
+    pub waiting: HashMap<i64, usize>,
+}
+
+impl CallTree {
+    pub fn new(
+        root: CallItem,
+        server: &'static str,
+        lang: Lang,
+        encoding: PositionEncoding,
+    ) -> Self {
+        let jump = root.target.clone();
+        Self {
+            incoming: true,
+            server,
+            lang,
+            encoding,
+            nodes: vec![CallNode {
+                item: root,
+                jump,
+                depth: 0,
+                children: None,
+                open: true,
+            }],
+            waiting: HashMap::new(),
+        }
+    }
+
+    /// 서버에 그대로 보낼 노드의 항목.
+    pub fn raw(&self, node: usize) -> &serde_json::Value {
+        &self.nodes[node].item.raw
+    }
+
+    /// 자식을 아직 모르고 묻는 중도 아닌가.
+    pub fn unknown(&self, node: usize) -> bool {
+        self.nodes[node].children.is_none() && !self.waiting.values().any(|n| *n == node)
+    }
+
+    pub fn set_children(&mut self, node: usize, calls: Vec<(CallItem, Target)>) {
+        let depth = self.nodes[node].depth + 1;
+        let start = self.nodes.len();
+        self.nodes
+            .extend(calls.into_iter().map(|(item, jump)| CallNode {
+                item,
+                jump,
+                depth,
+                children: None,
+                open: false,
+            }));
+        self.nodes[node].children = Some((start..self.nodes.len()).collect());
+    }
+
+    /// 방향을 바꾸고 뿌리만 남긴다.
+    pub fn flip(&mut self) {
+        self.incoming = !self.incoming;
+        self.nodes.truncate(1);
+        self.nodes[0].children = None;
+        self.nodes[0].open = true;
+        self.waiting.clear();
+    }
+
+    /// 펼쳐 보이는 (깊이, 이름) 차례.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<(usize, String)> {
+        self.order()
+            .into_iter()
+            .map(|n| (self.nodes[n].depth, self.nodes[n].item.name.clone()))
+            .collect()
+    }
+
+    /// 펼쳐 보이는 노드의 차례(뿌리부터 깊이 우선).
+    fn order(&self) -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut stack = vec![0];
+        while let Some(node) = stack.pop() {
+            order.push(node);
+            let n = &self.nodes[node];
+            if n.open {
+                stack.extend(n.children.iter().flatten().rev());
+            }
+        }
+        order
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, root: Option<&Path>) -> Option<CallAction> {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.strong(&self.nodes[0].item.name);
+            if ui.selectable_label(self.incoming, "부르는 곳").clicked() && !self.incoming {
+                action = Some(CallAction::Flip);
+            }
+            if ui.selectable_label(!self.incoming, "부르는 함수").clicked() && self.incoming {
+                action = Some(CallAction::Flip);
+            }
+        });
+        let order = self.order();
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                for node in order {
+                    let n = &mut self.nodes[node];
+                    ui.horizontal(|ui| {
+                        ui.add_space(n.depth as f32 * 16.0);
+                        let leaf = n.children.as_ref().is_some_and(Vec::is_empty);
+                        if leaf {
+                            ui.add_space(ui.spacing().interact_size.y);
+                        } else if ui.small_button(if n.open { "▼" } else { "▶" }).clicked() {
+                            n.open = !n.open;
+                            if n.open {
+                                action = Some(CallAction::Expand(node));
+                            }
+                        }
+                        let shown = root
+                            .and_then(|r| n.jump.path.strip_prefix(r).ok())
+                            .unwrap_or(&n.jump.path);
+                        let place = format!("{}:{}", shown.display(), n.jump.range.start.line + 1);
+                        if ui
+                            .selectable_label(false, &n.item.name)
+                            .on_hover_text(&place)
+                            .clicked()
+                        {
+                            action = Some(CallAction::Jump(n.jump.clone()));
+                        }
+                        ui.weak(&n.item.detail);
+                        ui.weak(place);
+                    });
+                    if n.open {
+                        let note = match &n.children {
+                            None => Some("찾는 중…"),
+                            Some(c) if c.is_empty() && node == 0 => Some(if self.incoming {
+                                "부르는 곳이 없습니다"
+                            } else {
+                                "부르는 함수가 없습니다"
+                            }),
+                            _ => None,
+                        };
+                        if let Some(note) = note {
+                            ui.horizontal(|ui| {
+                                ui.add_space((n.depth + 1) as f32 * 16.0);
+                                ui.weak(note);
+                            });
+                        }
+                    }
+                }
+            });
+        action
     }
 }
 

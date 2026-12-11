@@ -442,6 +442,7 @@ fn initialize_params(root: &Path, init_options: &Value) -> Result<Value, String>
                 "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                 // 힌트를 누르거나(명령) 나중에 채우는(resolve) 것은 하지 않고 이름만 그린다.
                 "inlayHint": {},
+                "callHierarchy": {},
                 "references": {},
                 "formatting": {},
                 "rename": { "prepareSupport": false },
