@@ -362,6 +362,65 @@ pub fn symbol_kind_label(kind: SymbolKind) -> &'static str {
     }
 }
 
+/// 호출 계층의 함수 하나(`CallHierarchyItem`). `raw`는 들어오거나 나가는 호출을 물을 때 그대로 보낸다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallItem {
+    pub name: String,
+    /// 서버가 붙인 설명(클래스·시그니처 등).
+    pub detail: String,
+    /// 함수 이름의 자리.
+    pub target: Target,
+    pub raw: Value,
+}
+
+fn call_item(raw: &Value) -> Option<CallItem> {
+    let item: lsp_types::CallHierarchyItem = serde_json::from_value(raw.clone()).ok()?;
+    Some(CallItem {
+        name: item.name,
+        detail: item.detail.unwrap_or_default(),
+        target: Target {
+            path: uri_to_path(&item.uri)?,
+            range: item.selection_range,
+        },
+        raw: raw.clone(),
+    })
+}
+
+/// `textDocument/prepareCallHierarchy` 응답: 커서 자리의 함수들(보통 하나). 파일이 아닌 곳(라이브러리)은 뺀다.
+pub fn parse_call_items(result: &Value) -> Vec<CallItem> {
+    result.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(call_item).collect()
+    })
+}
+
+/// 들어오는 호출(`callHierarchy/incomingCalls`, 부르는 함수 `from`)이나 나가는 호출(`outgoingCalls`,
+/// 불리는 함수 `to`)과 누르면 갈 곳. 부르는 함수는 그 안에서 부르는 첫 자리(`fromRanges`), 불리는 함수는
+/// 그 정의로 간다.
+pub fn parse_calls(result: &Value, incoming: bool) -> Vec<(CallItem, Target)> {
+    let key = if incoming { "from" } else { "to" };
+    let Some(calls) = result.as_array() else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .filter_map(|call| {
+            let item = call_item(call.get(key)?)?;
+            let first = call
+                .get("fromRanges")
+                .and_then(|r| serde_json::from_value::<Vec<LspRange>>(r.clone()).ok())
+                .and_then(|r| r.into_iter().next());
+            let jump = match first {
+                Some(range) if incoming => Target {
+                    path: item.target.path.clone(),
+                    range,
+                },
+                _ => item.target.clone(),
+            };
+            Some((item, jump))
+        })
+        .collect()
+}
+
 /// 문서 전체의 인레이 힌트를 묻는 매개변수(`textDocument/inlayHint`).
 pub fn inlay_hint_params(path: &Path, rope: &Rope, encoding: PositionEncoding) -> Option<Value> {
     let uri = path_to_uri(path).ok()?;
@@ -545,6 +604,47 @@ mod tests {
             "선택 범위(이름 위치)로 이동"
         );
         assert!(parse_locations(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn 호출_계층은_부르는_곳은_호출_자리로_불리는_곳은_정의로_간다() {
+        let uri = json!(path_to_uri(Path::new("/tmp/Svc.java")).unwrap());
+        let other = json!(path_to_uri(Path::new("/tmp/Ctl.java")).unwrap());
+        let range = |l: u32| json!({ "start": { "line": l, "character": 4 }, "end": { "line": l, "character": 9 } });
+        let item = |name: &str, uri: &Value, line: u32| {
+            json!({
+                "name": name, "kind": 6, "detail": "egov.Svc", "uri": uri,
+                "range": range(line), "selectionRange": range(line),
+            })
+        };
+        let prepared = parse_call_items(&json!([
+            item("list", &uri, 3),
+            item("jdk", &json!("jdt://contents/rt.jar"), 0)
+        ]));
+        assert_eq!(prepared.len(), 1, "라이브러리는 뺀다");
+        assert_eq!(
+            (prepared[0].name.as_str(), prepared[0].detail.as_str()),
+            ("list", "egov.Svc")
+        );
+        assert_eq!(prepared[0].raw["uri"], uri);
+        let incoming =
+            json!([{ "from": item("select", &other, 10), "fromRanges": [range(12), range(14)] }]);
+        let (caller, jump) = &parse_calls(&incoming, true)[0];
+        assert_eq!(caller.name, "select");
+        assert_eq!(
+            (jump.path.clone(), jump.range.start.line),
+            (caller.target.path.clone(), 12),
+            "부르는 자리"
+        );
+        let outgoing = json!([{ "to": item("count", &other, 20), "fromRanges": [range(5)] }]);
+        let (callee, jump) = &parse_calls(&outgoing, false)[0];
+        assert_eq!(
+            (callee.name.as_str(), jump.range.start.line),
+            ("count", 20),
+            "불리는 함수의 정의"
+        );
+        assert!(parse_calls(&Value::Null, true).is_empty());
+        assert!(parse_call_items(&Value::Null).is_empty());
     }
 
     #[test]

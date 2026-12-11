@@ -83,6 +83,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
   - 자동완성 팝업, 호버 정보
   - 인레이 힌트: 서버가 주는 타입·매개변수 이름을 글자 사이에 흐리게 보인다(고치기를 멈추면 다시 묻는다. 고친 줄의 힌트만 그때까지 사라진다)
   - 정의로 이동, 구현으로 이동, 참조 목록(Java는 라이브러리와 JDK의 소스로도 간다. 소스가 없으면 디컴파일한 것을 보인다)
+  - 호출 계층: 커서의 함수를 부르는 곳(또는 그 함수가 부르는 함수)을 트리로 보이고, 펼칠 때마다 더 묻는다. 부르는 곳을 누르면 그 호출 자리로, 부르는 함수를 누르면 그 정의로 간다
   - 문서 포맷, 기호 이름 바꾸기(여러 파일), 코드 액션(빠른 수정·리팩터링)
 - egov CRUD 코드 생성(`도구 > egov CRUD 코드 생성`): DDL을 붙여 넣으면 VO·Mapper(인터페이스·XML)·Service·ServiceImpl·Controller·JSP·테스트를 만든다.
   - egov 3.x·4.x, Oracle·Tibero·PostgreSQL·MariaDB·CUBRID SQL. 매퍼 위치·이름, JSP 폴더, 인코딩(UTF-8·MS949)은 프로젝트에서 찾는다.
@@ -121,6 +122,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 자동완성 열기 | `Ctrl+Space` (macOS도 Ctrl) |
 | 정의로 이동 / 참조 찾기 | `F12`, `Ctrl+클릭` / `Shift+F12` |
 | 구현으로 이동 | `Ctrl+F12` |
+| 호출 계층 | `Shift+Alt+H` (Eclipse 배치는 `Ctrl+Alt+H`) |
 | 뒤로 / 앞으로 이동 | `Alt+←` / `Alt+→`, 마우스 옆 단추 (macOS는 `Cmd+[` / `Cmd+]`) |
 | 문서 포맷 / 기호 이름 바꾸기 | `Shift+Alt+F` / `F2` |
 | 코드 액션 | `Ctrl+.` 또는 `Alt+Enter` |

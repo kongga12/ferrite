@@ -19,7 +19,8 @@ use crate::find_bar::{FindAction, FindBar};
 use crate::keymap::{Command, Keymap};
 use crate::lsp_hub::{DocSync, HubUpdate, LspHub, ServerState};
 use crate::lsp_ui::{
-    ActionMenu, CompletionPopup, Pending, ReferenceList, find_name, shorten, word_at, word_start,
+    ActionMenu, CallAction, CallTree, CompletionPopup, Pending, ReferenceList, find_name, shorten,
+    word_at, word_start,
 };
 use crate::servers::{ServerAction, ServerManager, install_hint};
 use crate::watcher::FsWatcher;
@@ -29,8 +30,9 @@ use ferrite_lsp::edits::{
     parse_text_edits, parse_workspace_edit, rename_params,
 };
 use ferrite_lsp::features::{
-    char_range, completion_params, parse_completion, parse_hover, parse_library_location,
-    parse_library_locations, parse_locations, position_params, references_params,
+    char_range, completion_params, parse_call_items, parse_calls, parse_completion, parse_hover,
+    parse_library_location, parse_library_locations, parse_locations, position_params,
+    references_params,
 };
 use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::Severity;
@@ -48,6 +50,8 @@ enum LspRequest {
     /// 인터페이스·추상 메서드의 구현(`textDocument/implementation`).
     Implementation,
     References,
+    /// 커서 함수의 호출 계층(`textDocument/prepareCallHierarchy`).
+    CallHierarchy,
     Format,
     Rename(String),
     CodeActions,
@@ -661,6 +665,8 @@ pub struct FerriteApp {
     actions: Option<ActionMenu>,
     hover: Option<HoverState>,
     references: Option<ReferenceList>,
+    /// 호출 계층 창의 트리.
+    calls: Option<CallTree>,
     /// 사용자가 종료를 확정했으면 true. 이후의 창 닫기 요청은 막지 않는다.
     allow_close: bool,
     status: String,
@@ -854,6 +860,7 @@ impl FerriteApp {
             actions: None,
             hover: None,
             references: None,
+            calls: None,
         };
         let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
         app.git.set_root(root.as_deref());
@@ -1432,6 +1439,7 @@ impl FerriteApp {
             Command::Back => self.navigate_history(true),
             Command::Forward => self.navigate_history(false),
             Command::References => self.request_at_cursor(LspRequest::References),
+            Command::CallHierarchy => self.request_at_cursor(LspRequest::CallHierarchy),
             Command::Format => self.request_at_cursor(LspRequest::Format),
             Command::Rename => self.open_symbol_rename(),
             Command::CodeAction => self.request_at_cursor(LspRequest::CodeActions),
@@ -2041,6 +2049,9 @@ impl FerriteApp {
                     name: word_at(&doc.buffer, pos),
                 },
             ),
+            LspRequest::CallHierarchy => {
+                ("textDocument/prepareCallHierarchy", Pending::CallHierarchy)
+            }
             LspRequest::Format => (
                 "textDocument/formatting",
                 Pending::Format { path: path.clone() },
@@ -2069,9 +2080,10 @@ impl FerriteApp {
                 completion_params(&path, &rope, pos, encoding, *trigger)
             }
             LspRequest::References => references_params(&path, &rope, pos, encoding),
-            LspRequest::Hover | LspRequest::Definition | LspRequest::Implementation => {
-                position_params(&path, &rope, pos, encoding)
-            }
+            LspRequest::Hover
+            | LspRequest::Definition
+            | LspRequest::Implementation
+            | LspRequest::CallHierarchy => position_params(&path, &rope, pos, encoding),
             LspRequest::Format => formatting_params(&path, tab_size, insert_spaces),
             LspRequest::Rename(name) => rename_params(&path, &rope, pos, encoding, name),
             LspRequest::CodeActions => {
@@ -2169,6 +2181,15 @@ impl FerriteApp {
             })
         {
             self.continue_library_jump(jump, result.ok(), encoding);
+            return;
+        }
+        if let Some(tree) = self.calls.as_mut().filter(|t| t.server == server)
+            && let Some(node) = tree.waiting.remove(&id)
+        {
+            match result {
+                Ok(result) => tree.set_children(node, parse_calls(&result, tree.incoming)),
+                Err(e) => self.status = format!("호출 계층을 받지 못했습니다: {e}"),
+            }
             return;
         }
         let Some((pending, retry)) = self.pending.remove(&(lang, id)) else {
@@ -2287,6 +2308,14 @@ impl FerriteApp {
                     }
                 }
             }
+            Pending::CallHierarchy => match parse_call_items(&result).into_iter().next() {
+                Some(root) => {
+                    self.calls = Some(CallTree::new(root, server, lang, encoding));
+                    self.expand_call(0);
+                    dock::show(&mut self.layout, Pane::Calls);
+                }
+                None => self.status = "커서 자리에 호출 계층을 볼 함수가 없습니다".into(),
+            },
             Pending::References { name } => {
                 let targets = parse_locations(&result);
                 if targets.is_empty() {
@@ -2999,6 +3028,48 @@ impl FerriteApp {
         self.focus_editor = true;
     }
 
+    /// 호출 계층 노드의 자식(부르는 곳이나 부르는 함수)을 아직 모르면 처음 물은 서버에 묻는다.
+    fn expand_call(&mut self, node: usize) {
+        let Some(tree) = self.calls.as_mut().filter(|t| t.unknown(node)) else {
+            return;
+        };
+        let method = if tree.incoming {
+            "callHierarchy/incomingCalls"
+        } else {
+            "callHierarchy/outgoingCalls"
+        };
+        let item = tree.raw(node).clone();
+        match self.hub.request_to(tree.server, tree.lang, method, |_| {
+            Some(serde_json::json!({ "item": item }))
+        }) {
+            Some(id) => {
+                tree.waiting.insert(id, node);
+            }
+            None => self.status = "언어 서버가 준비되지 않았습니다".into(),
+        }
+    }
+
+    /// "호출 계층" 창. 노드를 펼치면 묻고, 이름을 누르면 그 자리로 간다.
+    fn calls_panel(&mut self, ui: &mut egui::Ui) {
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        let Some(tree) = &mut self.calls else {
+            ui.weak("함수에서 호출 계층(Shift+Alt+H)을 부르면 부르는 곳과 부르는 함수를 보입니다");
+            return;
+        };
+        let encoding = tree.encoding;
+        match tree.ui(ui, root.as_deref()) {
+            Some(CallAction::Expand(node)) => self.expand_call(node),
+            Some(CallAction::Jump(target)) => {
+                self.navigate_to(&target.path, target.range, encoding)
+            }
+            Some(CallAction::Flip) => {
+                tree.flip();
+                self.expand_call(0);
+            }
+            None => {}
+        }
+    }
+
     fn show_references(&mut self, list: ReferenceList) {
         self.references = Some(list);
         dock::show(&mut self.layout, Pane::References);
@@ -3271,7 +3342,7 @@ impl FerriteApp {
                     }
                 });
                 ui.menu_button("코드", |ui| {
-                    let items: [(&str, Command, Option<LspRequest>); 7] = [
+                    let items: [(&str, Command, Option<LspRequest>); 8] = [
                         (
                             "정의로 이동",
                             Command::Definition,
@@ -3286,6 +3357,11 @@ impl FerriteApp {
                             "참조 찾기",
                             Command::References,
                             Some(LspRequest::References),
+                        ),
+                        (
+                            "호출 계층",
+                            Command::CallHierarchy,
+                            Some(LspRequest::CallHierarchy),
                         ),
                         (
                             "자동완성",
@@ -4764,6 +4840,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
             Pane::Problems => app.problems_panel(ui),
             Pane::Search => app.find_in_files_panel(ui),
             Pane::References => app.references_panel(ui),
+            Pane::Calls => app.calls_panel(ui),
             Pane::Debug => {
                 if let Some(notice) = app.debugger.panel_ui(ui) {
                     app.on_debug_notice(notice);
@@ -4857,6 +4934,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
         match tiles.get(tile_id) {
             Some(egui_tiles::Tile::Pane(Pane::Search)) => self.0.find_in_files.stop(),
             Some(egui_tiles::Tile::Pane(Pane::References)) => self.0.references = None,
+            Some(egui_tiles::Tile::Pane(Pane::Calls)) => self.0.calls = None,
             _ => {}
         }
         true
@@ -5608,6 +5686,66 @@ mod tests {
             "고친 뒤 힌트가 다시 오지 않음: {:?}",
             hints(harness.state(), 7)
         );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn rust_analyzer로_호출_계층을_펼치고_이동하고_방향을_바꾼다() {
+        if !rust_analyzer_runs() {
+            return;
+        }
+        let text = "fn leaf() -> i32 {\n    1\n}\n\nfn middle() -> i32 {\n    leaf() + leaf()\n}\n\nfn main() {\n    let _ = middle();\n}\n";
+        let (dir, file) = cargo_project("calls", text);
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(file.clone())));
+        assert!(
+            run_until_slow(&mut harness, |app| {
+                matches!(
+                    app.hub.status(&app.docs[0].path, Lang::Rust),
+                    Some((_, ServerState::Ready))
+                )
+            }),
+            "서버 준비 시간 초과"
+        );
+        assert!(
+            wait_quiescent(&mut harness),
+            "{}",
+            ra_state(harness.state())
+        );
+        let rows = |app: &FerriteApp| app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+        let row = |depth: usize, name: &str| (depth, name.to_owned());
+        // `leaf` 이름 위에서 단축키로 연다. 부르는 곳(middle)이 보인다.
+        harness.state_mut().docs[0].buffer.move_to(4, false);
+        harness.key_press_modifiers(Modifiers::ALT.plus(Modifiers::SHIFT), Key::H);
+        assert!(
+            run_until_slow(&mut harness, |app| rows(app)
+                == [row(0, "leaf"), row(1, "middle")]),
+            "{:?} / {}",
+            rows(harness.state()),
+            harness.state().status
+        );
+        // middle을 펼치면 그것을 부르는 main을 묻는다.
+        harness.get_by_label("▶").click();
+        assert!(
+            run_until_slow(&mut harness, |app| rows(app)
+                == [row(0, "leaf"), row(1, "middle"), row(2, "main")]),
+            "{:?}",
+            rows(harness.state())
+        );
+        // 부르는 곳을 누르면 그 호출 자리(main 안의 `middle()`)로 간다.
+        harness.get_by_label("main").click();
+        harness.run_ok();
+        let doc = &harness.state().docs[0];
+        assert_eq!(doc.buffer.pos_to_line_col(doc.buffer.selection().head).0, 9);
+        // 방향을 바꾸면 leaf가 부르는 함수(없음)를 묻고, 다시 바꾸면 부르는 곳으로 돌아온다.
+        harness.get_by_label("부르는 함수").click();
+        wait_for_label(&mut harness, "부르는 함수가 없습니다");
+        assert_eq!(rows(harness.state()), [row(0, "leaf")]);
+        harness.get_by_label("부르는 곳").click();
+        assert!(run_until_slow(&mut harness, |app| rows(app)
+            == [row(0, "leaf"), row(1, "middle")]));
         drop(harness);
         remove_project(&dir);
     }

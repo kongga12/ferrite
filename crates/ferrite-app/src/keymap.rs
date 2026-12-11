@@ -36,6 +36,7 @@ pub enum Command {
     Back,
     Forward,
     References,
+    CallHierarchy,
     Format,
     Rename,
     CodeAction,
@@ -240,6 +241,13 @@ const TABLE: &[Row] = &[
         "참조 찾기",
         &["Shift+F12"],
         &["Ctrl+Shift+G"],
+    ),
+    (
+        Command::CallHierarchy,
+        "code.callHierarchy",
+        "호출 계층",
+        &["Shift+Alt+H"],
+        &["Ctrl+Alt+H"],
     ),
     (
         Command::Format,

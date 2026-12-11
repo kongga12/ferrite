@@ -24,8 +24,8 @@ use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::{Problem, to_problems};
 use ferrite_lsp::spring;
 use lsp_types::{
-    CodeActionProviderCapability, Diagnostic, HoverProviderCapability,
-    ImplementationProviderCapability, OneOf,
+    CallHierarchyServerCapability, CodeActionProviderCapability, Diagnostic,
+    HoverProviderCapability, ImplementationProviderCapability, OneOf,
 };
 use ropey::Rope;
 use serde_json::{Value, json};
@@ -106,6 +106,9 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
         WORKSPACE_SYMBOL => on(c.workspace_symbol_provider),
         INLAY_HINT => on(c.inlay_hint_provider),
         "textDocument/references" => on(c.references_provider),
+        "textDocument/prepareCallHierarchy" => c
+            .call_hierarchy_provider
+            .is_some_and(|p| !matches!(p, CallHierarchyServerCapability::Simple(false))),
         "textDocument/formatting" => on(c.document_formatting_provider),
         "textDocument/rename" => on(c.rename_provider),
         "textDocument/codeAction" | "codeAction/resolve" => c

@@ -26,10 +26,11 @@ pub enum Pane {
     Http,
     Tests,
     Agent,
+    Calls,
 }
 
 /// 열고 닫는 도구 창. 프로젝트와 에디터는 늘 있다.
-const TOOLS: [Pane; 14] = [
+const TOOLS: [Pane; 15] = [
     Pane::Terminal,
     Pane::Problems,
     Pane::Search,
@@ -44,9 +45,10 @@ const TOOLS: [Pane; 14] = [
     Pane::Http,
     Pane::Tests,
     Pane::Agent,
+    Pane::Calls,
 ];
 
-const ALL: [Pane; 16] = [
+const ALL: [Pane; 17] = [
     Pane::Project,
     Pane::Editor,
     Pane::Terminal,
@@ -63,6 +65,7 @@ const ALL: [Pane; 16] = [
     Pane::Http,
     Pane::Tests,
     Pane::Agent,
+    Pane::Calls,
 ];
 
 impl Pane {
@@ -84,6 +87,7 @@ impl Pane {
             Pane::Http => "HTTP 응답",
             Pane::Tests => "테스트",
             Pane::Agent => "에이전트",
+            Pane::Calls => "호출 계층",
         }
     }
 
@@ -211,8 +215,9 @@ pub fn load(path: Option<&Path>) -> Layout {
         .and_then(|text| serde_json::from_str::<Layout>(&text).ok())
         .filter(is_valid)
         .unwrap_or_else(default_layout);
-    // 참조 결과는 저장하지 않으므로, 빈 참조 창이 남지 않게 뺀다.
+    // 참조·호출 계층 결과는 저장하지 않으므로, 빈 창이 남지 않게 뺀다.
     hide(&mut layout, Pane::References);
+    hide(&mut layout, Pane::Calls);
     layout
 }
 
