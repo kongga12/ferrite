@@ -10,6 +10,7 @@ use eframe::egui::{
     text::{CCursor, Galley, LayoutJob},
 };
 use ferrite_core::buffer::{Buffer, Indent};
+use ferrite_core::fold::{Folded, fold_ends};
 use ferrite_core::git::LineChange;
 use ferrite_lsp::features::InlayHint;
 use ferrite_lsp::problem::{Problem, Severity};
@@ -24,6 +25,17 @@ const CHANGE_BAR: f32 = 3.0;
 /// 중단점 점이 들어가는 거터 왼쪽 칸의 폭(줄 높이의 배수).
 const MARK_COLUMN: f32 = 1.1;
 const CURSOR_WIDTH: f32 = 2.0;
+/// 거터 오른쪽 접기 칸(▶·▼)의 폭(글자 폭의 배수).
+const FOLD_COLUMN: f32 = 1.6;
+
+/// 편집기 왼쪽 끝에서 거터 접기 칸 가운데까지의 거리(시험이 그 칸을 누른다).
+#[cfg(test)]
+pub fn fold_column_center(ctx: &egui::Context, line_count: usize) -> f32 {
+    // 글꼴 잠금 안에서 스타일을 읽으면 같은 잠금을 다시 잡아 멈춘다. 먼저 읽는다.
+    let font = egui::TextStyle::Monospace.resolve(&ctx.global_style());
+    let (row, char_width) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, ' ')));
+    row * MARK_COLUMN + gutter_width(line_count, char_width) + char_width * FOLD_COLUMN / 2.0
+}
 
 /// 줄마다 (줄 안 바이트 범위, 색) 목록.
 pub type LineStyles = Vec<Vec<(Range<usize>, Color32)>>;
@@ -53,6 +65,107 @@ pub struct EditorState {
     scroll_to_cursor: bool,
     /// 커서가 화면 밖이면 가운데로 가져온다(앱이 옮긴 자리). 아니면 보일 만큼만 스크롤한다.
     center: bool,
+    /// 줄마다 접을 곳의 끝 줄과, 그것을 센 (버퍼 판, 탭 폭).
+    fold_ends: Option<FoldEnds>,
+}
+
+/// (버퍼 판, 탭 폭)과 그때 센 줄마다 접을 곳의 끝 줄.
+type FoldEnds = ((u64, usize), Vec<Option<usize>>);
+
+/// 줄마다 접을 곳의 끝 줄(버퍼 판이 바뀌었을 때만 다시 센다).
+fn ends<'s>(state: &'s mut EditorState, buffer: &Buffer, tab_size: usize) -> &'s [Option<usize>] {
+    let key = (buffer.version(), tab_size);
+    if state.fold_ends.as_ref().is_none_or(|(k, _)| *k != key) {
+        state.fold_ends = Some((key, fold_ends(buffer, tab_size)));
+    }
+    &state.fold_ends.as_ref().expect("방금 셌다").1
+}
+
+/// 접은 줄 중 아직 접을 수 있는 것만 남기고, 커서가 숨은 줄에 들어갔으면(정의로 가기·찾기 등) 그 블록을
+/// 편다. 숨은 줄 구간을 돌려준다.
+fn current_folds(buffer: &mut Buffer, state: &mut EditorState, tab_size: usize) -> Folded {
+    let starts = buffer.folded_lines();
+    if starts.is_empty() {
+        return Folded::default();
+    }
+    let cursor = buffer.pos_to_line_col(buffer.selection().head).0;
+    let ends = ends(state, buffer, tab_size);
+    let keep: Vec<(usize, usize)> = starts
+        .iter()
+        .filter_map(|&start| Some((start, ends.get(start).copied().flatten()?)))
+        .filter(|&(start, end)| !(start < cursor && cursor <= end))
+        .collect();
+    if keep.len() != starts.len() {
+        let lines: Vec<usize> = keep.iter().map(|(start, _)| *start).collect();
+        buffer.set_folded_lines(&lines);
+    }
+    Folded::new(keep)
+}
+
+/// 그 줄의 블록을 접거나 편다. 접을 곳이 아니면 false.
+pub fn toggle_fold(
+    buffer: &mut Buffer,
+    state: &mut EditorState,
+    tab_size: usize,
+    line: usize,
+) -> bool {
+    if ends(state, buffer, tab_size)
+        .get(line)
+        .copied()
+        .flatten()
+        .is_none()
+    {
+        return false;
+    }
+    let mut lines = buffer.folded_lines();
+    match lines.binary_search(&line) {
+        Ok(i) => {
+            lines.remove(i);
+        }
+        Err(i) => lines.insert(i, line),
+    }
+    buffer.set_folded_lines(&lines);
+    true
+}
+
+/// 커서를 품은 가장 안쪽 블록을 접고 커서를 그 첫 줄로 옮긴다(`fold`), 또는 커서 줄의 접힌 블록을 편다.
+/// 한 것이 없으면 false.
+pub fn fold_at_cursor(
+    buffer: &mut Buffer,
+    state: &mut EditorState,
+    tab_size: usize,
+    fold: bool,
+) -> bool {
+    let line = buffer.pos_to_line_col(buffer.selection().head).0;
+    let mut lines = buffer.folded_lines();
+    if !fold {
+        let Ok(i) = lines.binary_search(&line) else {
+            return false;
+        };
+        lines.remove(i);
+        buffer.set_folded_lines(&lines);
+        return true;
+    }
+    let ends = ends(state, buffer, tab_size);
+    let Some(start) = (0..=line)
+        .rev()
+        .find(|&start| {
+            ends.get(start)
+                .copied()
+                .flatten()
+                .is_some_and(|end| line <= end)
+        })
+        .filter(|start| lines.binary_search(start).is_err())
+    else {
+        return false;
+    };
+    let i = lines.binary_search(&start).unwrap_err();
+    lines.insert(i, start);
+    buffer.set_folded_lines(&lines);
+    if start != line {
+        buffer.move_to(buffer.line_start(start), false);
+    }
+    true
 }
 
 impl EditorState {
@@ -196,6 +309,10 @@ struct Geometry {
     char_width: f32,
     font_id: FontId,
     tab_size: usize,
+    /// 거터 오른쪽의 접기 칸 폭(▶·▼).
+    fold: f32,
+    /// 접어서 숨은 줄.
+    folded: Folded,
 }
 
 impl Geometry {
@@ -204,12 +321,20 @@ impl Geometry {
     }
 
     fn line_y(&self, line: usize) -> f32 {
-        self.origin.y + line as f32 * self.row_height
+        self.origin.y + self.folded.row_of(line) as f32 * self.row_height
     }
 
     fn line_at(&self, pointer: Pos2, buffer: &Buffer) -> usize {
         let y = (pointer.y - self.origin.y).max(0.0);
-        ((y / self.row_height) as usize).min(buffer.line_count() - 1)
+        self.folded
+            .line_of((y / self.row_height) as usize)
+            .min(buffer.line_count() - 1)
+    }
+
+    /// 거터의 접기 칸(그 오른쪽의 변경 막대 칸까지)에 있는가.
+    fn in_fold_column(&self, x: f32) -> bool {
+        let right = self.origin.x + self.gutter;
+        (right - CHANGE_BAR - self.fold..right).contains(&x)
     }
 }
 
@@ -230,11 +355,13 @@ pub fn show(
         .auto_shrink(false)
         .show_viewport(ui, |ui, viewport| {
             let mark = row_height * MARK_COLUMN;
-            let gutter = mark + gutter_width(buffer.line_count(), char_width);
+            let fold = char_width * FOLD_COLUMN;
+            let gutter = mark + gutter_width(buffer.line_count(), char_width) + fold;
+            let folded = current_folds(buffer, state, opts.tab_size);
             // 마지막 줄 아래로 반 화면을 더 스크롤할 수 있게 한다.
             let content = Vec2::new(
                 gutter + state.max_width + char_width * 4.0,
-                buffer.line_count() as f32 * row_height + viewport.height() * 0.5,
+                folded.rows(buffer.line_count()) as f32 * row_height + viewport.height() * 0.5,
             )
             .max(viewport.size());
             let (rect, _) = ui.allocate_exact_size(content, Sense::hover());
@@ -245,7 +372,7 @@ pub fn show(
                 egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, "")
             });
 
-            let geom = Geometry {
+            let mut geom = Geometry {
                 origin: rect.min,
                 gutter,
                 mark,
@@ -253,30 +380,67 @@ pub fn show(
                 char_width,
                 font_id: font_id.clone(),
                 tab_size: opts.tab_size,
+                fold,
+                folded,
             };
             handle_pointer(ui, &response, buffer, state, &geom, opts.inlay_hints);
             if response.has_focus() {
                 let page = (viewport.height() / row_height) as isize - 1;
-                if handle_keys(ui, id, buffer, state, opts, page.max(1)) {
+                if handle_keys(ui, id, buffer, state, opts, page.max(1), &geom.folded) {
                     state.scroll_to_cursor = true;
+                    // 고친 줄 수만큼 접은 곳도 옮겨졌다.
+                    geom.folded = current_folds(buffer, state, opts.tab_size);
                 }
+            }
+            let fold_click = response
+                .clicked()
+                .then(|| response.interact_pointer_pos())
+                .flatten()
+                .filter(|p| geom.in_fold_column(p.x))
+                .map(|p| geom.line_at(p, buffer));
+            if let Some(line) = fold_click
+                && toggle_fold(buffer, state, opts.tab_size, line)
+            {
+                geom.folded = current_folds(buffer, state, opts.tab_size);
             }
 
             let screen_view = viewport.translate(rect.min.to_vec2());
+            let rows = geom.folded.rows(buffer.line_count());
             let first = (viewport.min.y / row_height).floor().max(0.0) as usize;
-            let last = ((viewport.max.y / row_height).ceil() as usize).min(buffer.line_count());
-            let first = first.min(last);
-            let styles = styler.map(|s| s.styles(buffer, first..last, ui.visuals().dark_mode));
+            let last = ((viewport.max.y / row_height).ceil() as usize).min(rows);
+            let lines: Vec<usize> = (first.min(last)..last)
+                .map(|row| geom.folded.line_of(row))
+                .collect();
+            // 접은 곳을 건너 이어진 줄 묶음마다 강조를 묻는다(숨은 줄은 세지 않는다).
+            let styles = styler.map(|s| {
+                let dark = ui.visuals().dark_mode;
+                let mut all = LineStyles::new();
+                let mut rest = &lines[..];
+                while let Some(&start) = rest.first() {
+                    let run = rest
+                        .iter()
+                        .enumerate()
+                        .take_while(|(i, line)| **line == start + i)
+                        .count();
+                    let mut styles = s.styles(buffer, start..start + run, dark);
+                    styles.resize(run, Vec::new());
+                    all.extend(styles);
+                    rest = &rest[run..];
+                }
+                all
+            });
+            let hover_gutter = response.hover_pos().is_some_and(|p| p.x < geom.text_x());
             paint(
                 ui,
                 screen_view,
                 buffer,
                 state,
                 &geom,
-                first..last,
+                &lines,
                 styles.as_ref(),
                 opts,
                 response.has_focus(),
+                hover_gutter,
             );
             let mut response = response;
             let ctrl_click = (response.clicked() && click_modifiers(ui).command)
@@ -286,7 +450,7 @@ pub fn show(
             let gutter_click = (response.clicked() || response.secondary_clicked())
                 .then(|| response.interact_pointer_pos())
                 .flatten()
-                .filter(|p| p.x < geom.text_x())
+                .filter(|p| p.x < geom.text_x() && !geom.in_fold_column(p.x))
                 .map(|p| (geom.line_at(p, buffer), response.secondary_clicked()));
             let mut hover_pos = None;
             if response.hovered()
@@ -543,6 +707,7 @@ fn handle_keys(
     state: &mut EditorState,
     opts: &EditorOptions<'_>,
     page: isize,
+    folded: &Folded,
 ) -> bool {
     let filter = EventFilter {
         tab: true,
@@ -606,7 +771,7 @@ fn handle_keys(
                 pressed: true,
                 modifiers,
                 ..
-            } => handle_key(buffer, key, modifiers, opts, page, now),
+            } => handle_key(buffer, key, modifiers, opts, page, now, folded),
             _ => false,
         };
     }
@@ -628,6 +793,7 @@ fn handle_key(
     opts: &EditorOptions<'_>,
     page: isize,
     now: Instant,
+    folded: &Folded,
 ) -> bool {
     let word = if cfg!(target_os = "macos") {
         m.alt
@@ -646,10 +812,10 @@ fn handle_key(
         Key::ArrowDown if m.alt => buffer.move_lines(false, now),
         Key::ArrowUp if m.mac_cmd => buffer.move_to(0, shift),
         Key::ArrowDown if m.mac_cmd => buffer.move_to(buffer.len_chars(), shift),
-        Key::ArrowUp => buffer.move_vertical(-1, shift),
-        Key::ArrowDown => buffer.move_vertical(1, shift),
-        Key::PageUp => buffer.move_vertical(-page, shift),
-        Key::PageDown => buffer.move_vertical(page, shift),
+        Key::ArrowUp => move_visible(buffer, -1, shift, folded),
+        Key::ArrowDown => move_visible(buffer, 1, shift, folded),
+        Key::PageUp => move_visible(buffer, -page, shift, folded),
+        Key::PageDown => move_visible(buffer, page, shift, folded),
         Key::Home if m.command => buffer.move_to(0, shift),
         Key::End if m.command => buffer.move_to(buffer.len_chars(), shift),
         Key::Home => buffer.move_line_start(shift),
@@ -682,6 +848,15 @@ fn handle_key(
         _ => return false,
     }
     true
+}
+
+/// 위아래로 옮기되 접어서 숨은 줄은 건너뛴다(아래로는 블록 다음 줄, 위로는 접은 줄).
+fn move_visible(buffer: &mut Buffer, lines: isize, extend: bool, folded: &Folded) {
+    buffer.move_vertical(lines, extend);
+    let step = lines.signum();
+    while folded.is_hidden(buffer.pos_to_line_col(buffer.selection().head).0) {
+        buffer.move_vertical(step, extend);
+    }
 }
 
 /// 커서의 화면 좌표 사각형(얇은 세로 막대).
@@ -741,21 +916,25 @@ fn paint(
     buffer: &Buffer,
     state: &mut EditorState,
     geom: &Geometry,
-    lines: Range<usize>,
+    lines: &[usize],
     styles: Option<&LineStyles>,
     opts: &EditorOptions<'_>,
     focused: bool,
+    hover_gutter: bool,
 ) {
+    let (Some(&first), Some(&last)) = (lines.first(), lines.last()) else {
+        return;
+    };
     let visuals = ui.visuals();
     let match_fill = Color32::from_rgba_unmultiplied(230, 180, 0, 70);
     let matches = opts.search_matches;
     // 진단은 여러 줄에 걸칠 수 있어 끝 위치로 이분 탐색할 수 없다. 보이는 범위에 걸친 것만 미리 고른다.
-    let visible_end = if lines.end >= buffer.line_count() {
+    let visible_end = if last + 1 >= buffer.line_count() {
         buffer.len_chars()
     } else {
-        buffer.line_start(lines.end)
+        buffer.line_start(last + 1)
     };
-    let visible = buffer.line_start(lines.start)..visible_end;
+    let visible = buffer.line_start(first)..visible_end;
     let problems: Vec<&Problem> = opts
         .problems
         .iter()
@@ -775,7 +954,7 @@ fn paint(
         .map(|(a, b)| vec![a..a + 1, b..b + 1])
         .unwrap_or_default();
 
-    for (i, line) in lines.clone().enumerate() {
+    for (i, &line) in lines.iter().enumerate() {
         let y = geom.line_y(line);
         let row = Rect::from_min_size(
             Pos2::new(screen_view.min.x, y),
@@ -864,6 +1043,16 @@ fn paint(
         for (at, hint) in hint_spots {
             text_painter.galley(at, hint, visuals.weak_text_color());
         }
+        if geom.folded.is_folded(line) {
+            text_painter.text(
+                Pos2::new(geom.text_x() + tail + geom.char_width, y),
+                Align2::LEFT_TOP,
+                "⋯",
+                geom.font_id.clone(),
+                visuals.weak_text_color(),
+            );
+            tail += geom.char_width * 3.0;
+        }
         if let Some((_, note)) = opts.line_note.filter(|(at, _)| *at == line) {
             text_painter.text(
                 Pos2::new(geom.text_x() + tail + geom.char_width * 3.0, y),
@@ -890,7 +1079,27 @@ fn paint(
         Vec2::new(geom.gutter, screen_view.height()),
     );
     painter.rect_filled(gutter, 0.0, visuals.panel_fill);
-    for line in lines {
+    let fold_ends = state
+        .fold_ends
+        .as_ref()
+        .map_or(&[][..], |(_, ends)| ends.as_slice());
+    for &line in lines {
+        // 접을 곳: 접혔으면 늘 ▶, 펼쳐 있으면 거터에 마우스가 있을 때만 ▼.
+        if fold_ends.get(line).copied().flatten().is_some() {
+            let folded = geom.folded.is_folded(line);
+            if folded || hover_gutter {
+                painter.text(
+                    Pos2::new(
+                        gutter.max.x - CHANGE_BAR - geom.fold / 2.0,
+                        geom.line_y(line) + geom.row_height / 2.0,
+                    ),
+                    Align2::CENTER_CENTER,
+                    if folded { "▶" } else { "▼" },
+                    FontId::new(geom.font_id.size * 0.6, geom.font_id.family.clone()),
+                    visuals.weak_text_color(),
+                );
+            }
+        }
         if let Ok(i) = opts
             .line_changes
             .binary_search_by_key(&line, |(changed, _)| *changed)
@@ -996,7 +1205,7 @@ fn paint(
             visuals.weak_text_color()
         };
         painter.text(
-            Pos2::new(gutter.max.x - GUTTER_PAD, geom.line_y(line)),
+            Pos2::new(gutter.max.x - geom.fold - GUTTER_PAD, geom.line_y(line)),
             Align2::RIGHT_TOP,
             (line + 1).to_string(),
             geom.font_id.clone(),
@@ -1056,6 +1265,8 @@ mod tests {
                 char_width,
                 font_id,
                 tab_size: 4,
+                fold: 0.0,
+                folded: Folded::default(),
             };
             let x = |g: &Galley, col: usize| g.pos_from_cursor(CCursor::new(col)).min.x;
             let text = "\tab = 1;";

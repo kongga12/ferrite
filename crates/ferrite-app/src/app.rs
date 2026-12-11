@@ -444,6 +444,7 @@ impl Document {
         buffer.move_to(head.min(buffer.len_chars()), false);
         // 디스크에서 다시 읽어도 북마크한 줄은 남긴다(줄이 줄었으면 넘친 것은 버린다).
         buffer.set_marked_lines(&self.buffer.marked_lines());
+        buffer.set_folded_lines(&self.buffer.folded_lines());
         // EditorConfig가 감지한 것보다 앞선다. 줄바꿈이 파일과 다르면 저장할 때 바꾼다.
         self.editorconfig = editorconfig::properties(&self.path);
         self.indent = self
@@ -1489,6 +1490,20 @@ impl FerriteApp {
             Command::GotoLine => self.open_goto_line(),
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
                 self.bookmark_command(command);
+            }
+            Command::Fold | Command::Unfold => {
+                let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+                    return;
+                };
+                let tab = doc.editorconfig.tab_width.unwrap_or(self.settings.tab_size);
+                let fold = command == Command::Fold;
+                if !editor_view::fold_at_cursor(&mut doc.buffer, &mut doc.view, tab, fold) {
+                    self.status = if fold {
+                        "커서 자리에 접을 블록이 없습니다".into()
+                    } else {
+                        "커서 줄에 접힌 블록이 없습니다".into()
+                    };
+                }
             }
             Command::DeleteLine | Command::DuplicateDown | Command::DuplicateUp => {
                 let Some(i) = self.active else {
@@ -3385,6 +3400,8 @@ impl FerriteApp {
                         Command::ToggleBookmark,
                         Command::NextBookmark,
                         Command::PrevBookmark,
+                        Command::Fold,
+                        Command::Unfold,
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
@@ -7513,6 +7530,112 @@ mod tests {
         let app = harness.state();
         let doc = &app.docs[app.active.unwrap()];
         assert!(doc.path.ends_with("run.toml"), "{}", doc.path.display());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 블록을_접고_펴며_숨은_줄은_건너뛰고_편집을_따라간다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("fold"));
+        let file = dir.join("A.java");
+        fs::write(
+            &file,
+            "class A {\n    void f() {\n        one();\n        two();\n    }\n\n    void g() {\n        three();\n    }\n}\n",
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file.clone());
+        harness.run_ok();
+        let folds = |h: &Harness<'_, FerriteApp>| h.state().docs[0].buffer.folded_lines();
+        let line = |h: &Harness<'_, FerriteApp>| {
+            let buffer = &h.state().docs[0].buffer;
+            buffer.pos_to_line_col(buffer.selection().head).0
+        };
+        let caret = |h: &mut Harness<'_, FerriteApp>, line: usize| {
+            let buffer = &mut h.state_mut().docs[0].buffer;
+            let pos = buffer.line_start(line);
+            buffer.move_to(pos, false);
+            h.get_by_role(Role::MultilineTextInput).focus();
+            h.run_ok();
+        };
+        let fold = |h: &mut Harness<'_, FerriteApp>, open: bool| {
+            let key = if open {
+                Key::CloseBracket
+            } else {
+                Key::OpenBracket
+            };
+            h.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), key);
+            h.run_ok();
+        };
+        // f 안에서 접으면 f(1)를 접고 커서를 그 줄로 옮긴다.
+        caret(&mut harness, 2);
+        fold(&mut harness, false);
+        assert_eq!((folds(&harness), line(&harness)), (vec![1], 1));
+        // 아래로 가면 숨은 2·3을 건너 4로, 위로 가면 다시 1로.
+        harness.key_press(Key::ArrowDown);
+        harness.run_ok();
+        assert_eq!(line(&harness), 4);
+        // 커서(입력기 자리)는 셋째 화면 줄에 그려진다.
+        let rect = harness.get_by_role(Role::MultilineTextInput).rect();
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
+        let ime = harness.output().platform_output.ime.unwrap();
+        assert_eq!(((ime.cursor_rect.min.y - rect.min.y) / row).round(), 2.0);
+        harness.key_press(Key::ArrowUp);
+        harness.run_ok();
+        assert_eq!(line(&harness), 1);
+        // 셋째 화면 줄은 문서의 다섯째 줄이다(거터를 누르면 그 줄에 중단점).
+        click_gutter(&mut harness, 2, false);
+        assert_eq!(harness.state().breakpoints[&file][0].line, 5);
+        // 거터의 ▶ 칸을 누르면 편다.
+        let x = rect.min.x + editor_view::fold_column_center(&harness.ctx, 11);
+        let pos = egui::pos2(x, rect.min.y + row * 1.5);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run_ok();
+        }
+        assert!(folds(&harness).is_empty());
+        assert_eq!(
+            harness.state().breakpoints[&file].len(),
+            1,
+            "접기 칸은 중단점이 아니다"
+        );
+        // 숨은 줄로 옮겨 가면(정의로 가기·찾기 등) 그 블록을 편다.
+        fold(&mut harness, false);
+        assert_eq!(folds(&harness), [1]);
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(buffer.line_start(3), false);
+        harness.run_ok();
+        assert!(folds(&harness).is_empty());
+        // 위에 줄을 더하면 접은 곳이 따라 내려가고, 그 줄에서 펴기 단축키로 편다.
+        caret(&mut harness, 1);
+        fold(&mut harness, false);
+        harness.state_mut().docs[0].buffer.move_to(0, false);
+        harness.state_mut().docs[0]
+            .buffer
+            .insert("// 위\n", Instant::now());
+        harness.run_ok();
+        assert_eq!(folds(&harness), [2]);
+        caret(&mut harness, 2);
+        fold(&mut harness, true);
+        assert!(folds(&harness).is_empty());
+        // 커서를 품은 가장 안쪽 블록(g)을 접는다.
+        caret(&mut harness, 8);
+        fold(&mut harness, false);
+        assert_eq!((folds(&harness), line(&harness)), (vec![7], 7));
+        // f를 닫는 줄은 f 밖이라 그것을 품은 class를 접는다.
+        caret(&mut harness, 5);
+        fold(&mut harness, false);
+        assert_eq!((folds(&harness), line(&harness)), (vec![1, 7], 1));
         drop(harness);
         remove_project(&dir);
     }
