@@ -99,6 +99,8 @@ pub struct Buffer {
     track_syntax_edits: bool,
     syntax_edits: Vec<SyntaxEdit>,
     version: u64,
+    /// 북마크한 줄의 처음 위치(문자). 편집(되돌리기 포함)마다 내용을 따라 옮긴다.
+    marks: Vec<usize>,
 }
 
 impl Buffer {
@@ -114,6 +116,60 @@ impl Buffer {
             track_syntax_edits: false,
             syntax_edits: Vec::new(),
             version: 0,
+            marks: Vec::new(),
+        }
+    }
+
+    /// 북마크한 줄(0부터, 차례대로, 겹침 없이).
+    pub fn marked_lines(&self) -> Vec<usize> {
+        let mut lines: Vec<usize> = self
+            .marks
+            .iter()
+            .map(|&pos| self.rope.char_to_line(pos.min(self.len_chars())))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// 북마크를 이 줄들로 바꾼다. 문서 밖의 줄은 버린다.
+    pub fn set_marked_lines(&mut self, lines: &[usize]) {
+        self.marks = lines
+            .iter()
+            .filter(|&&line| line < self.line_count())
+            .map(|&line| self.line_start(line))
+            .collect();
+    }
+
+    /// 그 줄의 북마크를 켜고 끈다. 켰으면 true.
+    pub fn toggle_mark(&mut self, line: usize) -> bool {
+        let mut lines = self.marked_lines();
+        let on = match lines.binary_search(&line) {
+            Ok(i) => {
+                lines.remove(i);
+                false
+            }
+            Err(i) => {
+                lines.insert(i, line);
+                true
+            }
+        };
+        self.set_marked_lines(&lines);
+        on
+    }
+
+    /// `line` 다음(또는 앞)의 북마크한 줄. 끝에 닿으면 반대쪽 끝에서 이어 찾는다.
+    pub fn next_mark(&self, line: usize, forward: bool) -> Option<usize> {
+        let lines = self.marked_lines();
+        if forward {
+            lines.iter().find(|&&l| l > line).or(lines.first()).copied()
+        } else {
+            lines
+                .iter()
+                .rev()
+                .find(|&&l| l < line)
+                .or(lines.last())
+                .copied()
         }
     }
 
@@ -824,6 +880,16 @@ impl Buffer {
         let removed = self.rope.slice(start..end).to_string();
         self.rope.remove(start..end);
         self.rope.insert(start, text);
+        // 북마크: 앞은 그대로, 바뀐 곳 뒤는 늘고 준 만큼, 지운 곳 안이면 그 시작으로. 줄 처음에 넣은 글
+        // (위에 새 줄)은 북마크 앞으로 들어가 북마크가 원래 내용과 함께 내려간다.
+        let inserted = text.chars().count();
+        for mark in &mut self.marks {
+            if *mark >= end {
+                *mark = *mark + inserted - (end - start);
+            } else if *mark > start {
+                *mark = start;
+            }
+        }
         let new_end_byte = start_byte + text.len();
         if self.track_syntax_edits {
             self.syntax_edits.push(SyntaxEdit {
@@ -915,6 +981,48 @@ const MAX_BRACKET_SCAN: usize = 20_000;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 북마크는_편집과_되돌리기를_따라가고_지운_줄이면_다음_줄로_간다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("a\nb\nc\nd\n");
+        assert!(b.toggle_mark(1));
+        assert!(b.toggle_mark(3));
+        assert_eq!(b.marked_lines(), [1, 3]);
+        // 위에 줄을 더하면(줄 처음에서 Enter) 함께 내려간다.
+        b.move_to(0, false);
+        b.insert("새\n", now);
+        assert_eq!(b.marked_lines(), [2, 4]);
+        // 북마크 줄 안을 고쳐도 그 줄에 남는다.
+        let at = b.line_start(2) + 1;
+        b.move_to(at, false);
+        b.insert("!", now);
+        assert_eq!(b.marked_lines(), [2, 4]);
+        // 되돌리면 처음 줄로 돌아온다.
+        while b.undo() {}
+        assert_eq!(b.marked_lines(), [1, 3]);
+        // 북마크 줄을 지우면 그 자리(다음 줄)에, 둘이 겹치면 하나로.
+        b.set_selection(Selection {
+            anchor: b.line_start(1),
+            head: b.line_start(3),
+        });
+        b.backspace(now);
+        assert_eq!(b.marked_lines(), [1]);
+        assert_eq!(b.next_mark(0, true), Some(1));
+        assert_eq!(b.next_mark(1, true), Some(1), "끝에 닿으면 처음부터");
+        assert_eq!(b.next_mark(5, false), Some(1));
+        assert!(!b.toggle_mark(1));
+        assert_eq!(b.next_mark(0, true), None);
+        b.set_marked_lines(&[0, 99]);
+        assert_eq!(b.marked_lines(), [0], "문서 밖 줄은 버린다");
+        // 북마크한 줄 바로 처음에서 Enter를 쳐도 북마크는 원래 내용과 함께 내려간다.
+        let mut b = Buffer::new("a\nb\n");
+        b.toggle_mark(1);
+        b.move_to(b.line_start(1), false);
+        b.newline(now);
+        assert_eq!(b.marked_lines(), [2]);
+        assert_eq!(b.line_text(2).trim_end(), "b");
+    }
+
     use super::*;
 
     #[test]

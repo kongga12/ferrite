@@ -91,6 +91,8 @@ pub struct EditorOptions<'a> {
     pub read_only: bool,
     /// 언어 서버의 인레이 힌트(타입·매개변수 이름). 글자 사이에 흐리게 보인다.
     pub inlay_hints: Option<&'a InlayHints>,
+    /// 북마크한 줄(0부터, 차례대로). 거터 왼쪽 끝에 막대로 보인다.
+    pub bookmarks: &'a [usize],
     /// 줄(0부터) 끝에 흐리게 덧붙일 글(커서 줄의 git blame).
     pub line_note: Option<(usize, &'a str)>,
 }
@@ -919,6 +921,17 @@ fn paint(
                 ),
             };
             painter.rect_filled(rect, 0.0, color);
+        }
+        if opts.bookmarks.binary_search(&line).is_ok() {
+            let y = geom.line_y(line);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(gutter.min.x, y + 1.0),
+                    Pos2::new(gutter.min.x + CHANGE_BAR, y + geom.row_height - 1.0),
+                ),
+                1.0,
+                crate::theme::info(visuals),
+            );
         }
         let center = Pos2::new(
             gutter.min.x + geom.mark / 2.0,
