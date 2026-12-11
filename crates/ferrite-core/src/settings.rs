@@ -26,6 +26,12 @@ indent_size = 4
 # 디스크 파일이 밖에서 바뀌어 충돌한 파일은 건너뛴다.
 auto_save = false
 
+# 언어 서버가 주는 타입·매개변수 이름을 글자 사이에 흐리게 보인다.
+inlay_hints = true
+
+# 커서 줄 끝에 그 줄을 마지막으로 바꾼 커밋(작성자, 언제 · 제목)을 흐리게 보인다.
+git_blame = true
+
 # 시작할 때 새 판이 있는지 확인한다. 망이 막혀 있으면 조용히 넘어간다.
 update_check = true
 
@@ -113,6 +119,10 @@ pub struct Settings {
     pub indent_size: u8,
     /// 창이 포커스를 잃거나 다른 탭으로 옮길 때 고친 파일을 저장한다.
     pub auto_save: bool,
+    /// 언어 서버의 인레이 힌트를 보인다.
+    pub inlay_hints: bool,
+    /// 커서 줄의 git blame을 줄 끝에 보인다.
+    pub git_blame: bool,
     pub update_check: bool,
     pub update_url: String,
     pub mcp_server: bool,
@@ -162,6 +172,8 @@ impl Default for Settings {
             use_tabs: false,
             indent_size: 4,
             auto_save: false,
+            inlay_hints: true,
+            git_blame: true,
             update_check: true,
             update_url: String::new(),
             mcp_server: false,
