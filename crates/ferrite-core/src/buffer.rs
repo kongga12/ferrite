@@ -101,6 +101,8 @@ pub struct Buffer {
     version: u64,
     /// 북마크한 줄의 처음 위치(문자). 편집(되돌리기 포함)마다 내용을 따라 옮긴다.
     marks: Vec<usize>,
+    /// 접은 줄의 처음 위치(문자). 북마크처럼 편집을 따라 옮긴다.
+    folds: Vec<usize>,
 }
 
 impl Buffer {
@@ -117,13 +119,22 @@ impl Buffer {
             syntax_edits: Vec::new(),
             version: 0,
             marks: Vec::new(),
+            folds: Vec::new(),
         }
     }
 
-    /// 북마크한 줄(0부터, 차례대로, 겹침 없이).
-    pub fn marked_lines(&self) -> Vec<usize> {
-        let mut lines: Vec<usize> = self
-            .marks
+    /// 접은 줄(0부터, 차례대로, 겹침 없이).
+    pub fn folded_lines(&self) -> Vec<usize> {
+        self.anchor_lines(&self.folds)
+    }
+
+    /// 접은 줄을 이 줄들로 바꾼다. 문서 밖의 줄은 버린다.
+    pub fn set_folded_lines(&mut self, lines: &[usize]) {
+        self.folds = self.anchors(lines);
+    }
+
+    fn anchor_lines(&self, anchors: &[usize]) -> Vec<usize> {
+        let mut lines: Vec<usize> = anchors
             .iter()
             .map(|&pos| self.rope.char_to_line(pos.min(self.len_chars())))
             .collect();
@@ -132,13 +143,22 @@ impl Buffer {
         lines
     }
 
-    /// 북마크를 이 줄들로 바꾼다. 문서 밖의 줄은 버린다.
-    pub fn set_marked_lines(&mut self, lines: &[usize]) {
-        self.marks = lines
+    fn anchors(&self, lines: &[usize]) -> Vec<usize> {
+        lines
             .iter()
             .filter(|&&line| line < self.line_count())
             .map(|&line| self.line_start(line))
-            .collect();
+            .collect()
+    }
+
+    /// 북마크한 줄(0부터, 차례대로, 겹침 없이).
+    pub fn marked_lines(&self) -> Vec<usize> {
+        self.anchor_lines(&self.marks)
+    }
+
+    /// 북마크를 이 줄들로 바꾼다. 문서 밖의 줄은 버린다.
+    pub fn set_marked_lines(&mut self, lines: &[usize]) {
+        self.marks = self.anchors(lines);
     }
 
     /// 그 줄의 북마크를 켜고 끈다. 켰으면 true.
@@ -880,10 +900,10 @@ impl Buffer {
         let removed = self.rope.slice(start..end).to_string();
         self.rope.remove(start..end);
         self.rope.insert(start, text);
-        // 북마크: 앞은 그대로, 바뀐 곳 뒤는 늘고 준 만큼, 지운 곳 안이면 그 시작으로. 줄 처음에 넣은 글
-        // (위에 새 줄)은 북마크 앞으로 들어가 북마크가 원래 내용과 함께 내려간다.
+        // 북마크·접은 줄: 앞은 그대로, 바뀐 곳 뒤는 늘고 준 만큼, 지운 곳 안이면 그 시작으로. 줄 처음에 넣은
+        // 글(위에 새 줄)은 그 앞으로 들어가 원래 내용과 함께 내려간다.
         let inserted = text.chars().count();
-        for mark in &mut self.marks {
+        for mark in self.marks.iter_mut().chain(&mut self.folds) {
             if *mark >= end {
                 *mark = *mark + inserted - (end - start);
             } else if *mark > start {

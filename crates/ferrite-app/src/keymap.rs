@@ -22,6 +22,8 @@ pub enum Command {
     ToggleBookmark,
     NextBookmark,
     PrevBookmark,
+    Fold,
+    Unfold,
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
@@ -156,6 +158,20 @@ const TABLE: &[Row] = &[
         "이전 북마크",
         &["Ctrl+Alt+J"],
         &["Ctrl+Alt+J"],
+    ),
+    (
+        Command::Fold,
+        "edit.fold",
+        "접기",
+        &["Ctrl+Shift+["],
+        &["Ctrl+Shift+["],
+    ),
+    (
+        Command::Unfold,
+        "edit.unfold",
+        "펴기",
+        &["Ctrl+Shift+]"],
+        &["Ctrl+Shift+]"],
     ),
     (
         Command::DeleteLine,
@@ -395,6 +411,8 @@ impl Command {
                 | Command::ToggleBookmark
                 | Command::NextBookmark
                 | Command::PrevBookmark
+                | Command::Fold
+                | Command::Unfold
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp
