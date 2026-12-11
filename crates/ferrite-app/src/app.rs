@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use ferrite_core::buffer::{Buffer, Indent, Selection, detect_indent};
@@ -86,6 +86,12 @@ struct JavaDebugPending {
     file: Option<PathBuf>,
     ctx: egui::Context,
 }
+
+/// 인레이 힌트를 물을 (문서, (버퍼 판, 서버의 다시 묻기 수)).
+type InlayAsk = (PathBuf, (u64, u64));
+
+/// 고치기를 멈춘 뒤 인레이 힌트를 묻기까지 기다리는 시간.
+const INLAY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// java-debug를 싣는 언어 서버.
 const JDTLS: &str = "jdtls";
@@ -375,6 +381,9 @@ struct Document {
     /// tree-sitter 언어가 없는 파일의 언어 확장(플러그인 폴더)과 그 TextMate 강조.
     ext: Option<std::sync::Arc<ferrite_textmate::Language>>,
     textmate: Option<ferrite_textmate::TextMateSyntax>,
+    /// 언어 서버의 인레이 힌트와, 마지막으로 물은 (버퍼 판, 서버의 다시 묻기 수).
+    inlay_hints: Option<editor_view::InlayHints>,
+    inlay_key: Option<(u64, u64)>,
 }
 
 impl Document {
@@ -409,6 +418,8 @@ impl Document {
             notebook,
             ext: None,
             textmate: None,
+            inlay_hints: None,
+            inlay_key: None,
         };
         doc.replace_content(&content, &bytes, default_indent);
         Ok(doc)
@@ -685,6 +696,8 @@ pub struct FerriteApp {
     /// 그 밑의 위젯에 포커스를 주지 않아 한 번 물은 것이 사라진다.
     focus_retry: u8,
     settings: Settings,
+    /// 인레이 힌트를 물으려고 마지막으로 본 (문서, (버퍼 판, 다시 묻기 수))와 그때. 고치는 동안은 기다린다.
+    inlay_seen: Option<(InlayAsk, Instant)>,
     /// 지난 프레임의 활성 문서 경로. 자동 저장이 탭을 떠난 것을 알아챈다.
     auto_save_last: Option<PathBuf>,
     /// 설정 파일을 저장해 다음 프레임에 다시 적용해야 한다.
@@ -797,6 +810,7 @@ impl FerriteApp {
             focus_retry: 0,
             settings,
             auto_save_last: None,
+            inlay_seen: None,
             settings_changed: false,
             updater: Default::default(),
             plugins: crate::plugin_ui::Plugins::load(crate::plugin_ui::plugins_dir()),
@@ -3777,6 +3791,26 @@ impl FerriteApp {
                     result,
                     encoding,
                 } => self.outline.receive(&path, &result, encoding),
+                HubUpdate::InlayHints {
+                    path,
+                    version,
+                    result,
+                    encoding,
+                } => {
+                    // 그사이 고쳤으면 위치가 맞지 않아 버린다(판이 바뀌어 곧 다시 묻는다).
+                    if let Some(doc) = self
+                        .docs
+                        .iter_mut()
+                        .find(|d| d.path == path && d.buffer.version() == version)
+                    {
+                        let hints = ferrite_lsp::features::parse_inlay_hints(
+                            &result,
+                            doc.buffer.rope(),
+                            encoding,
+                        );
+                        doc.inlay_hints = Some(editor_view::InlayHints::new(&doc.buffer, hints));
+                    }
+                }
                 HubUpdate::WorkspaceSymbols {
                     generation,
                     server,
@@ -3795,6 +3829,47 @@ impl FerriteApp {
     fn show_outline(&mut self) {
         dock::show_beside(&mut self.layout, Pane::Outline, Pane::Project);
         self.outline.focus = true;
+    }
+
+    /// 활성 문서의 인레이 힌트를 묻는다. 고치는 동안은 잠깐 멈춘 뒤에, 서버가 다시 물으라고 하면 그때 묻는다.
+    /// 물을 서버가 없으면 잠시 뒤 다시 본다(서버가 늦게 준비된다).
+    fn ask_inlay_hints(&mut self, ctx: &egui::Context) {
+        let refreshes = self.hub.inlay_refreshes();
+        let Some(doc) = self
+            .active
+            .and_then(|i| self.docs.get_mut(i))
+            .filter(|d| d.notebook.is_none())
+        else {
+            return;
+        };
+        let Some(lang) = doc.lang else {
+            return;
+        };
+        let key = (doc.buffer.version(), refreshes);
+        if doc.inlay_key == Some(key) {
+            return;
+        }
+        let seen = (doc.path.clone(), key);
+        let waited = match &self.inlay_seen {
+            Some((at_key, at)) if *at_key == seen => at.elapsed(),
+            _ => {
+                self.inlay_seen = Some((seen.clone(), Instant::now()));
+                Duration::ZERO
+            }
+        };
+        if waited < INLAY_DEBOUNCE {
+            ctx.request_repaint_after(INLAY_DEBOUNCE - waited);
+            return;
+        }
+        if self
+            .hub
+            .inlay_hints(&doc.path, lang, &doc.buffer, &mut doc.lsp)
+        {
+            doc.inlay_key = Some(key);
+        } else {
+            self.inlay_seen = Some((seen, Instant::now()));
+            ctx.request_repaint_after(INLAY_DEBOUNCE);
+        }
     }
 
     /// 보이는 개요·엔드포인트 창에 필요한 기호를 묻는다.
@@ -4473,6 +4548,7 @@ impl FerriteApp {
                     .as_ref()
                     .map_or(&[], |(_, lines)| lines.as_slice()),
                 read_only: self.debugger.is_stored(&doc.path),
+                inlay_hints: doc.inlay_hints.as_ref(),
             };
             let id = ui.make_persistent_id(&doc.path);
             // 에디터가 Enter를 받기 전에 가로챈다.
@@ -4818,6 +4894,7 @@ impl eframe::App for FerriteApp {
         }
         self.finish_server_jobs();
         self.sync_language_servers();
+        self.ask_inlay_hints(ctx);
         if dock::is_shown(&self.layout, Pane::Endpoints)
             && let Some(wait) = self.endpoints.until_due()
         {
@@ -5444,6 +5521,78 @@ mod tests {
             problem.range.start
         );
 
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn rust_analyzer의_인레이_힌트를_보이고_줄이_밀려도_따라가며_고친_줄은_다시_묻는다() {
+        if !rust_analyzer_runs() {
+            return;
+        }
+        let text = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let 합 = add(1, 2);\n    let _ = 합;\n}\n";
+        let (dir, file) = cargo_project("inlay", text);
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(file.clone())));
+        let hints = |app: &FerriteApp, line: usize| -> Vec<(usize, String)> {
+            let doc = &app.docs[0];
+            doc.inlay_hints
+                .as_ref()
+                .map_or(Vec::new(), |h| h.at_line(&doc.buffer, line).to_vec())
+        };
+        // "    let 합 = add(1, 2);": `합` 뒤(9)에 타입, `1`(16)·`2`(19) 앞에 매개변수 이름.
+        let expected = |found: &[(usize, String)]| {
+            found.iter().map(|(c, _)| *c).collect::<Vec<_>>() == [9, 16, 19]
+                && found[0].1.contains("i32")
+                && found[1].1.trim() == "a:"
+                && found[2].1.trim() == "b:"
+        };
+        assert!(
+            run_until_slow(&mut harness, |app| expected(&hints(app, 5))),
+            "힌트가 오지 않음: {:?} / {}",
+            hints(harness.state(), 5),
+            ra_state(harness.state())
+        );
+        // 위에 줄을 더하면 다시 묻기 전에도 밀린 줄(6)에 그대로 보인다.
+        let doc = &mut harness.state_mut().docs[0];
+        doc.buffer.move_to(0, false);
+        doc.buffer.insert("// 위\n", Instant::now());
+        assert!(expected(&hints(harness.state(), 6)));
+        harness.run_ok();
+        // 그 줄을 고치면 그 줄의 힌트는 사라졌다가, 고친 내용으로 다시 물어 받는다.
+        let doc = &mut harness.state_mut().docs[0];
+        let end = doc.buffer.line_start(6) + doc.buffer.line_len(6);
+        doc.buffer.move_to(end, false);
+        doc.buffer.insert(" ", Instant::now());
+        assert!(hints(harness.state(), 6).is_empty());
+        // 어느 줄의 힌트든 비었거나 제자리여야 한다(옛 판의 위치로 지금 내용에 붙이지 않는다).
+        let consistent = |app: &FerriteApp| {
+            (0..app.docs[0].buffer.line_count()).all(|line| {
+                let found = hints(app, line);
+                found.is_empty() || expected(&found)
+            })
+        };
+        let asked = |app: &FerriteApp| {
+            let doc = &app.docs[0];
+            doc.inlay_key.map(|k| k.0) == Some(doc.buffer.version())
+        };
+        // 고친 내용으로 물은 바로 뒤, 답이 오기 전에 위에 줄을 더 더한다. 그 답은 버리고 다시 묻는다.
+        assert!(run_until_slow(&mut harness, |app| {
+            assert!(consistent(app));
+            asked(app)
+        }));
+        let doc = &mut harness.state_mut().docs[0];
+        doc.buffer.move_to(0, false);
+        doc.buffer.insert("// 둘\n", Instant::now());
+        assert!(
+            run_until_slow(&mut harness, |app| {
+                assert!(consistent(app), "{:?}", hints(app, 7));
+                asked(app) && expected(&hints(app, 7))
+            }),
+            "고친 뒤 힌트가 다시 오지 않음: {:?}",
+            hints(harness.state(), 7)
+        );
         drop(harness);
         remove_project(&dir);
     }

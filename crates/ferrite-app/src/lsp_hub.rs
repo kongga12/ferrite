@@ -14,8 +14,8 @@ use ferrite_core::settings::JsonSchemaSetting;
 use ferrite_core::syntax::{Lang, MAX_SYNTAX_BYTES};
 use ferrite_lsp::catalog::{self, Launch, Server as ServerSpec, Source};
 use ferrite_lsp::client::{
-    DIAGNOSTIC_REFRESH, LanguageServer, PROGRESS, RpcError, SERVER_STATUS, ServerEvent,
-    parse_diagnostics, parse_pulled_diagnostics,
+    DIAGNOSTIC_REFRESH, INLAY_HINT_REFRESH, LanguageServer, PROGRESS, RpcError, SERVER_STATUS,
+    ServerEvent, parse_diagnostics, parse_pulled_diagnostics,
 };
 use ferrite_lsp::edits::{FileEdit, parse_workspace_edit};
 use ferrite_lsp::install;
@@ -83,6 +83,7 @@ struct FanOut {
 const PULL_DIAGNOSTICS: &str = "textDocument/diagnostic";
 const DOCUMENT_SYMBOL: &str = "textDocument/documentSymbol";
 const WORKSPACE_SYMBOL: &str = "workspace/symbol";
+const INLAY_HINT: &str = "textDocument/inlayHint";
 
 fn supports(lsp: &LanguageServer, method: &str) -> bool {
     let Some(c) = lsp.capabilities() else {
@@ -103,6 +104,7 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
             .is_some_and(|p| !matches!(p, ImplementationProviderCapability::Simple(false))),
         DOCUMENT_SYMBOL => on(c.document_symbol_provider),
         WORKSPACE_SYMBOL => on(c.workspace_symbol_provider),
+        INLAY_HINT => on(c.inlay_hint_provider),
         "textDocument/references" => on(c.references_provider),
         "textDocument/formatting" => on(c.document_formatting_provider),
         "textDocument/rename" => on(c.rename_provider),
@@ -388,6 +390,13 @@ pub enum HubUpdate {
         result: Value,
         encoding: PositionEncoding,
     },
+    /// 문서의 인레이 힌트(`inlay_hints`로 물은 것)와 물을 때의 버퍼 판.
+    InlayHints {
+        path: PathBuf,
+        version: u64,
+        result: Value,
+        encoding: PositionEncoding,
+    },
     /// 프로젝트 기호(`workspace_symbols`로 물은 것). 서버마다 따로 온다. 실패한 서버는 null이다.
     WorkspaceSymbols {
         generation: u64,
@@ -429,6 +438,10 @@ pub struct LspHub {
     pulls: HashMap<(&'static str, i64), PathBuf>,
     /// 개요를 물은 요청: (서버, 요청 ID) → 문서.
     outlines: HashMap<(&'static str, i64), PathBuf>,
+    /// 인레이 힌트를 물은 요청: (서버, 요청 ID) → (문서, 물을 때의 버퍼 판).
+    inlays: HashMap<(&'static str, i64), (PathBuf, u64)>,
+    /// 서버가 인레이 힌트를 다시 물으라고 한 수. 바뀌면 앱이 다시 묻는다.
+    inlay_refreshes: u64,
     /// 프로젝트 기호를 물은 요청: (서버, 요청 ID) → 물은 차례.
     symbol_queries: HashMap<(&'static str, i64), u64>,
     symbol_generation: u64,
@@ -460,6 +473,8 @@ impl LspHub {
             internal: HashSet::new(),
             pulls: HashMap::new(),
             outlines: HashMap::new(),
+            inlays: HashMap::new(),
+            inlay_refreshes: 0,
             symbol_queries: HashMap::new(),
             symbol_generation: 0,
             java_changes: 0,
@@ -482,6 +497,7 @@ impl LspHub {
             self.internal.clear();
             self.pulls.clear();
             self.outlines.clear();
+            self.inlays.clear();
             self.symbol_queries.clear();
             self.spring_requested = false;
             self.crashes.clear();
@@ -666,6 +682,7 @@ impl LspHub {
         self.internal.retain(alive);
         self.pulls.retain(|k, _| alive(k));
         self.outlines.retain(|k, _| alive(k));
+        self.inlays.retain(|k, _| alive(k));
         self.symbol_queries.retain(|k, _| alive(k));
         // 빠진 서버에 보낸 것이 있는 묶음은 답이 다 올 수 없어 버린다(서버가 죽으면 요청도 사라진다).
         self.fan_outs.retain(|g| g.waiting.iter().all(alive));
@@ -823,6 +840,47 @@ impl LspHub {
             self.outlines.insert((name, id), path.to_path_buf());
         }
         true
+    }
+
+    /// 문서 전체의 인레이 힌트를 이 문서를 맡은 서버 중 처음으로 힌트를 주는 준비된 서버에 묻는다. 답은
+    /// `HubUpdate::InlayHints`로 온다. 물을 서버가 없으면 false.
+    pub fn inlay_hints(
+        &mut self,
+        path: &Path,
+        lang: Lang,
+        buffer: &Buffer,
+        sync: &mut DocSync,
+    ) -> bool {
+        self.sync_inner(path, lang, buffer, sync, true);
+        let name = catalog::servers_for(language_id(lang, path))
+            .map(|spec| spec.name)
+            .find(|name| {
+                self.servers.get(name).is_some_and(|s| {
+                    s.opened.contains_key(path)
+                        && s.lsp
+                            .as_ref()
+                            .is_some_and(|l| l.is_ready() && supports(l, INLAY_HINT))
+                })
+            });
+        let Some((name, lsp)) =
+            name.and_then(|n| Some((n, self.servers.get_mut(n)?.lsp.as_mut()?)))
+        else {
+            return false;
+        };
+        let Some(params) =
+            ferrite_lsp::features::inlay_hint_params(path, buffer.rope(), lsp.encoding())
+        else {
+            return false;
+        };
+        let id = lsp.request(INLAY_HINT, params);
+        self.inlays
+            .insert((name, id), (path.to_path_buf(), buffer.version()));
+        true
+    }
+
+    /// 서버가 인레이 힌트를 다시 물으라고 한 수.
+    pub fn inlay_refreshes(&self) -> u64 {
+        self.inlay_refreshes
     }
 
     /// Java 파일의 바뀜을 서버에 알린 수. 바뀌면 엔드포인트를 다시 묻는다.
@@ -1120,6 +1178,10 @@ impl LspHub {
                     self.ctx.request_repaint();
                 }
             }
+            ServerEvent::Notification { method, .. } if method == INLAY_HINT_REFRESH => {
+                self.inlay_refreshes += 1;
+                self.ctx.request_repaint();
+            }
             ServerEvent::Notification { method, .. } if method == DIAGNOSTIC_REFRESH => {
                 // 다음 동기화 때 열린 문서마다 다시 묻는다.
                 if let Some(server) = self.servers.get_mut(name) {
@@ -1133,7 +1195,19 @@ impl LspHub {
                 }
             }
             ServerEvent::Response { id, result } => {
-                if let Some(path) = self.outlines.remove(&(name, id)) {
+                if let Some((path, version)) = self.inlays.remove(&(name, id)) {
+                    match result {
+                        Ok(result) => updates.push(HubUpdate::InlayHints {
+                            path,
+                            version,
+                            result,
+                            encoding,
+                        }),
+                        // 서버가 버린 요청(rust-analyzer가 작업 공간을 다시 읽는 중 등)은 다시 묻게 한다.
+                        Err(e) if e.is_retryable() => self.inlay_refreshes += 1,
+                        Err(_) => {}
+                    }
+                } else if let Some(path) = self.outlines.remove(&(name, id)) {
                     if let Ok(result) = result {
                         updates.push(HubUpdate::Outline {
                             path,

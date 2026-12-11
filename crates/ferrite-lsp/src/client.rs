@@ -387,6 +387,8 @@ impl Drop for LanguageServer {
 
 /// 서버가 진단을 다시 물으라고 보내는 요청. 앱에는 같은 이름의 알림으로 넘긴다.
 pub const DIAGNOSTIC_REFRESH: &str = "workspace/diagnostic/refresh";
+/// 서버가 인레이 힌트를 다시 물으라고 하는 요청(색인을 마친 뒤 등).
+pub const INLAY_HINT_REFRESH: &str = "workspace/inlayHint/refresh";
 
 /// rust-analyzer의 상태 알림(작업 공간을 읽는 중인지, 문제가 있는지). 클라이언트가 지원한다고 알려야
 /// 보낸다.
@@ -438,6 +440,8 @@ fn initialize_params(root: &Path, init_options: &Value) -> Result<Value, String>
                 "hover": { "contentFormat": ["plaintext", "markdown"] },
                 "definition": { "linkSupport": true },
                 "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                // 힌트를 누르거나(명령) 나중에 채우는(resolve) 것은 하지 않고 이름만 그린다.
+                "inlayHint": {},
                 "references": {},
                 "formatting": {},
                 "rename": { "prepareSupport": false },
@@ -458,6 +462,7 @@ fn initialize_params(root: &Path, init_options: &Value) -> Result<Value, String>
                 "workspaceFolders": true,
                 "configuration": true,
                 "diagnostics": { "refreshSupport": true },
+                "inlayHint": { "refreshSupport": true },
                 "symbol": {},
                 // 디스크 바뀜(에이전트·git·다른 도구가 쓴 것)은 서버가 등록한 패턴에 맞춰 알린다.
                 "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
@@ -521,8 +526,8 @@ fn reader_loop(
                     _ => {}
                 }
                 reply_to_server_request(stdin, id, method, message.get("params"));
-                // 진단을 다시 물으라는 요청은 답하고 앱에도 알린다(앱이 열린 문서의 진단을 다시 묻는다).
-                if method == DIAGNOSTIC_REFRESH {
+                // 진단·인레이 힌트를 다시 물으라는 요청은 답하고 앱에도 알린다(앱이 열린 문서에 다시 묻는다).
+                if method == DIAGNOSTIC_REFRESH || method == INLAY_HINT_REFRESH {
                     send(ServerEvent::Notification {
                         method: method.to_owned(),
                         params: Value::Null,
@@ -610,7 +615,7 @@ fn reply_to_server_request(
         | "window/workDoneProgress/create"
         | "window/showMessageRequest"
         | "workspace/semanticTokens/refresh"
-        | "workspace/inlayHint/refresh"
+        | INLAY_HINT_REFRESH
         | "workspace/codeLens/refresh"
         | DIAGNOSTIC_REFRESH => Value::Null,
         _ => {
