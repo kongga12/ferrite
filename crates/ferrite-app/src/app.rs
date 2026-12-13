@@ -4027,6 +4027,14 @@ impl FerriteApp {
     /// 활성 문서의 인레이 힌트를 묻는다. 고치는 동안은 잠깐 멈춘 뒤에, 서버가 다시 물으라고 하면 그때 묻는다.
     /// 물을 서버가 없으면 잠시 뒤 다시 본다(서버가 늦게 준비된다).
     fn ask_inlay_hints(&mut self, ctx: &egui::Context) {
+        if !self.settings.inlay_hints {
+            // 끄면 받아 둔 것도 버린다. 다시 켜면 처음부터 묻는다.
+            for doc in &mut self.docs {
+                doc.inlay_hints = None;
+                doc.inlay_key = None;
+            }
+            return;
+        }
         let refreshes = self.hub.inlay_refreshes();
         let Some(doc) = self
             .active
@@ -4651,7 +4659,7 @@ impl FerriteApp {
                 doc.git_key = Some(key);
             }
             let bookmarks = doc.buffer.marked_lines();
-            let blame = if doc.notebook.is_none() {
+            let blame = if doc.notebook.is_none() && self.settings.git_blame {
                 let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
                 let note = self.git.blame_note(ui.ctx(), &doc.path, line, doc.buffer.version(), || {
                     text_file::encode(&TextContent {
@@ -5806,6 +5814,12 @@ mod tests {
             "고친 뒤 힌트가 다시 오지 않음: {:?}",
             hints(harness.state(), 7)
         );
+        // 설정에서 끄면 바로 사라지고, 다시 켜면 다시 묻는다.
+        harness.state_mut().settings.inlay_hints = false;
+        harness.run_ok();
+        assert!(harness.state().docs[0].inlay_hints.is_none());
+        harness.state_mut().settings.inlay_hints = true;
+        assert!(run_until_slow(&mut harness, |app| expected(&hints(app, 7))));
         drop(harness);
         remove_project(&dir);
     }
@@ -9863,6 +9877,19 @@ third"
         wait(&mut harness, 0, "커밋하지 않음");
         caret(&mut harness, 2);
         wait(&mut harness, 2, "작성자, 방금 · 회원 화면");
+        // 설정에서 끄면 다른 줄로 가도 묻지 않고, 켜면 다시 묻는다.
+        harness.state_mut().settings.git_blame = false;
+        caret(&mut harness, 1);
+        for _ in 0..30 {
+            harness.run_ok();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            harness.state().git.shown_blame().map(|(line, _)| line),
+            Some(2)
+        );
+        harness.state_mut().settings.git_blame = true;
+        wait(&mut harness, 1, "작성자, 방금 · 회원 화면");
         drop(harness);
         remove_project(&dir);
     }
