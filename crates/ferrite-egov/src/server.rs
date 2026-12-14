@@ -472,7 +472,7 @@ impl Server {
         let targets = if is_jsp(&path) {
             let included = self.jsp_targets(&path, &text, offset);
             if included.is_empty() {
-                return self.handlers(url::address_at(&text, offset));
+                return self.handler_locations(url::address_at(&text, offset));
             }
             included
         } else if is_java(&path) {
@@ -480,7 +480,7 @@ impl Server {
             if let Some(Target::StatementId(value)) = java::target_at(&text, offset)
                 && (value.starts_with("redirect:") || value.starts_with("forward:"))
             {
-                return self.handlers(url::parse(&value));
+                return self.handler_locations(url::parse(&value));
             }
             self.java_targets(&text, offset)
         } else {
@@ -489,12 +489,24 @@ impl Server {
         self.locations(targets)
     }
 
+    /// `handlers`를 LSP 위치 목록으로. 없으면 null.
+    fn handler_locations(&self, address: Option<url::Address>) -> Value {
+        let found = address.map_or_else(Vec::new, |a| self.handlers(&a));
+        let locations: Vec<Value> = found
+            .into_iter()
+            .filter_map(|(_, path, range)| {
+                Some(json!({ "uri": path_to_uri(path).ok()?, "range": range }))
+            })
+            .collect();
+        match locations.is_empty() {
+            true => Value::Null,
+            false => Value::Array(locations),
+        }
+    }
+
     /// 이 주소의 요청을 처리하는 컨트롤러 메서드들. 가장 잘 맞은 단계의 것만 준다(똑같은 매핑이 있으면 경로
-    /// 변수로 맞는 것은 빼고). 없으면 null.
-    fn handlers(&self, address: Option<url::Address>) -> Value {
-        let Some(address) = address else {
-            return Value::Null;
-        };
+    /// 변수로 맞는 것은 빼고).
+    fn handlers(&self, address: &url::Address) -> Vec<(url::Rank, &PathBuf, lsp_types::Range)> {
         let mut found: Vec<(url::Rank, &PathBuf, lsp_types::Range)> = Vec::new();
         for (path, file) in &self.java {
             for endpoint in file.types.iter().flat_map(|t| &t.endpoints) {
@@ -507,17 +519,109 @@ impl Server {
         // 한 메서드에 경로가 여럿이면 자리가 같다.
         found.dedup();
         let best = found.first().map(|(rank, ..)| *rank);
-        let locations: Vec<Value> = found
+        found.retain(|(rank, ..)| Some(*rank) == best);
+        found
+    }
+
+    /// 이 Java 메서드가 처리하는 요청 주소를 쓰는 화면들(들어오는 호출). 컨트롤러 메서드가 아니면 빈 목록.
+    /// 상대 주소(`list.do`)는 어느 컨트롤러인지 하나로 정해질 때만 넣는다(아니면 화면마다 다 걸린다).
+    // ponytail: 물을 때마다 웹 루트의 화면을 다 읽는다(늘 지금 내용이다). 느리면 주소만 색인해 둔다.
+    fn pages_calling(&self, path: &PathBuf, params: &Value) -> Vec<Value> {
+        // jdt.ls는 부르는 메서드의 `selectionRange`에 이름이 아니라 호출 자리를 담는다. 메서드 전체 범위 안에
+        // 이름이 있는 것을 찾는다. 필드 초기값에서 부르면 항목이 클래스라 범위에 메서드가 다 드니 뺀다.
+        let item = &params["item"];
+        let Ok(method) = serde_json::from_value::<lsp_types::Range>(item["range"].clone()) else {
+            return Vec::new();
+        };
+        let here = |at: &lsp_types::Range| {
+            item["kind"] == 6 && method.start <= at.start && at.start < method.end
+        };
+        let mappings: Vec<&str> = self
+            .java
+            .get(path)
             .into_iter()
-            .take_while(|(rank, ..)| Some(*rank) == best)
-            .filter_map(|(_, path, range)| {
-                Some(json!({ "uri": path_to_uri(path).ok()?, "range": range }))
-            })
+            .flat_map(|file| file.types.iter().flat_map(|t| &t.endpoints))
+            .filter(|e| here(&e.location))
+            .map(|e| e.path.as_str())
             .collect();
-        match locations.is_empty() {
-            true => Value::Null,
-            false => Value::Array(locations),
+        if mappings.is_empty() {
+            return Vec::new();
         }
+        let calls = |address: &url::Address| {
+            // 매핑 모두와 맞춰 보기 전에 이 메서드의 것부터 본다.
+            if !mappings.iter().any(|m| address.matches(m).is_some()) {
+                return false;
+            }
+            let handlers = self.handlers(address);
+            let vague = handlers.len() > 1 && handlers[0].0 == url::Rank::Relative;
+            !vague
+                && handlers
+                    .iter()
+                    .any(|(_, file, range)| *file == path && here(range))
+        };
+        // 맞은 주소에는 매핑과 글자가 같은 조각이 하나는 있다. 그런 글자가 없는 화면(거의 모두)은 풀지 않는다.
+        let words: Vec<&str> = mappings.iter().flat_map(|m| m.split('/')).collect();
+        let page = &|file: &PathBuf| {
+            let text = match self.open.get(file) {
+                Some(rope) => rope.to_string(),
+                None => read_text(file)?,
+            };
+            if !words.iter().any(|w| !w.is_empty() && text.contains(w)) {
+                return None;
+            }
+            let used: Vec<Range<usize>> = url::addresses(&text)
+                .into_iter()
+                .filter(|(address, _)| calls(address))
+                .map(|(_, range)| range)
+                .collect();
+            let first = used.first()?;
+            let detail = match used.len() {
+                1 => text[first.clone()].to_owned(),
+                n => format!("{} 외 {}곳", &text[first.clone()], n - 1),
+            };
+            let name = file.file_name()?.to_string_lossy();
+            let rope = Rope::from_str(&text);
+            let item = call_item(file, &rope, &name, &detail, first)?;
+            let from: Vec<_> = used.iter().map(|r| lsp_range(&rope, r)).collect();
+            Some(json!({ "from": item, "fromRanges": from }))
+        };
+        // 값의 대부분이 파일을 여는 시간이라(백신이 처음 보는 파일은 10ms가 넘는다) 나눠 읽는다.
+        let pages = self.pages();
+        let threads = std::thread::available_parallelism().map_or(4, usize::from);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = pages
+                .chunks(pages.len().div_ceil(threads).max(1))
+                .map(|part| scope.spawn(move || part.iter().filter_map(page).collect::<Vec<_>>()))
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().unwrap_or_default())
+                .collect()
+        })
+    }
+
+    /// 웹 루트 아래의 JSP 파일(경로 순).
+    fn pages(&self) -> Vec<PathBuf> {
+        let mut pages = Vec::new();
+        let mut stack = self.web_roots.clone();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {
+                        if !SKIP_DIRS.iter().any(|s| entry.file_name() == *s) {
+                            stack.push(path);
+                        }
+                    }
+                    _ if is_jsp(&path) => pages.push(path),
+                    _ => {}
+                }
+            }
+        }
+        pages.sort();
+        // 웹 루트 안에 웹 루트가 있으면 두 번 본다.
+        pages.dedup();
+        pages
     }
 
     /// Mapper 인터페이스 메서드(선언이나 부르는 자리)의 XML 문장. 그 밖(DAO 문자열 id, 뷰 이름)은 정의 이동이다.
@@ -571,11 +675,15 @@ impl Server {
             .map_or(Value::Null, |item| json!([item]))
     }
 
-    /// 이 문장을 부르는 Java 메서드: Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO 메서드.
+    /// 매퍼 문장이면 그것을 부르는 Java 메서드(Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO
+    /// 메서드), 컨트롤러 메서드면 그 요청 주소를 쓰는 화면. Java끼리의 호출은 jdt.ls가 답한다.
     fn incoming_calls(&self, params: &Value) -> Value {
         let Some((path, offset)) = self.item_at(params) else {
             return Value::Null;
         };
+        if is_java(&path) {
+            return Value::Array(self.pages_calling(&path, params));
+        }
         let Some(def) = self.index.mappers.get(&path).and_then(|m| {
             let at = |d: &&mapper::Def| d.kind == Kind::Statement && d.range.start == offset;
             m.defs.iter().find(at)
