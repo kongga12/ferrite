@@ -63,6 +63,8 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// HEAD 커밋. 커밋이 없으면 None.
+    pub head: Option<String>,
     /// 현재 브랜치. 분리된 HEAD면 None.
     pub branch: Option<String>,
     pub upstream: Option<String>,
@@ -367,6 +369,7 @@ fn parse_status(text: &str) -> Status {
         if let Some(header) = record.strip_prefix("# ") {
             let (key, value) = header.split_once(' ').unwrap_or((header, ""));
             match key {
+                "branch.oid" if value != "(initial)" => status.head = Some(value.to_owned()),
                 "branch.head" if value != "(detached)" => status.branch = Some(value.to_owned()),
                 "branch.upstream" => status.upstream = Some(value.to_owned()),
                 "branch.ab" => {
