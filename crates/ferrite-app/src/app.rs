@@ -8656,13 +8656,22 @@ third"
 
     /// 빌드 도구 없이 `.project`·`.classpath`만 둔 프로젝트(egov에 흔하다)를 앱 그대로 디버그한다: 띄워서 멈추고, JDK
     /// 안으로 들어가 소스를 보고, 나와서 끝까지 돌린 뒤, 따로 띄운 JVM의 5005 포트에 붙는다.
-    #[test]
-    #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
-    fn jdtls로_controller_service_dao의_호출_계층과_매개변수_힌트를_본다() {
+    /// jdt.ls와 Eclipse 형식 Java 프로젝트를 연 앱. 앱을 닫은 뒤 `clean`으로 프로젝트와 jdt.ls 작업 자료를 지운다.
+    struct JavaProject {
+        harness: Harness<'static, FerriteApp>,
+        src: PathBuf,
+        clean: Box<dyn FnOnce()>,
+    }
+
+    /// `sources`(`src/demo`의 파일)를 열고 jdt.ls가 모두 컴파일할 때까지 기다린다. jdt.ls는 이 앱이 설치한 것을
+    /// 쓰고 없으면 받는다.
+    fn java_project(tag: &str, sources: &[(&str, &str)]) -> JavaProject {
         let jdtls = ferrite_lsp::catalog::all()
             .find(|server| server.name == JDTLS)
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("ferrite-java-calls-{}", std::process::id()));
+        // jdt.ls의 작업 자료가 이 이름으로 설치 폴더에 남는다.
+        let name = format!("ferrite-java-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
         let _ = fs::remove_dir_all(&dir);
         let mut servers = servers_root();
         if ferrite_lsp::install::installed(&servers, jdtls).is_none() {
@@ -8670,53 +8679,186 @@ third"
             ferrite_lsp::install::install(&servers, jdtls, &mut |_, _| {})
                 .unwrap_or_else(|e| panic!("jdt.ls 설치 실패: {e}"));
         }
-        // jdt.ls의 작업 자료가 이 이름으로 설치 폴더에 남는다. 끝나면 지운다.
-        let name = format!("ferrite-java-calls-{}", std::process::id());
         let project = dir.join(&name);
         let src = project.join("src/demo");
         fs::create_dir_all(&src).unwrap();
-        for (path, text) in [
-            (
-                project.join(".project"),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription><name>calls</name><comment></comment><projects></projects>\
-                 <buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name><arguments></arguments></buildCommand></buildSpec>\
-                 <natures><nature>org.eclipse.jdt.core.javanature</nature></natures></projectDescription>\n",
-            ),
-            (
-                project.join(".classpath"),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
-                 <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
-                 <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
-            ),
-            (
-                src.join("MemberDao.java"),
-                "package demo;\n\npublic class MemberDao {\n    int count(String table) {\n        return 1;\n    }\n}\n",
-            ),
-            (
-                src.join("MemberService.java"),
-                "package demo;\n\npublic class MemberService {\n    private final MemberDao dao = new MemberDao();\n\n    int total() {\n        return dao.count(\"member\");\n    }\n}\n",
-            ),
-            (
-                src.join("MemberController.java"),
-                "package demo;\n\npublic class MemberController {\n    private final MemberService service = new MemberService();\n\n    int list() {\n        int n = service.total();\n        return n;\n    }\n}\n",
-            ),
-        ] {
-            fs::write(path, text).unwrap();
+        fs::write(
+            project.join(".project"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription><name>calls</name><comment></comment><projects></projects>\
+             <buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name><arguments></arguments></buildCommand></buildSpec>\
+             <natures><nature>org.eclipse.jdt.core.javanature</nature></natures></projectDescription>\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".classpath"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<classpath><classpathentry kind=\"src\" path=\"src\"/>\
+             <classpathentry kind=\"con\" path=\"org.eclipse.jdt.launching.JRE_CONTAINER\"/>\
+             <classpathentry kind=\"output\" path=\"bin\"/></classpath>\n",
+        )
+        .unwrap();
+        for (file, text) in sources {
+            fs::write(src.join(file), text).unwrap();
         }
+        let root = project.clone();
         let mut harness = harness_builder()
             .with_size(egui::vec2(1400.0, 1000.0))
-            .build_eframe(|cc| FerriteApp::new(cc, Some(project.clone())));
+            .build_eframe(move |cc| FerriteApp::new(cc, Some(root)));
         isolate_servers(&mut harness, &servers);
-        harness
-            .state_mut()
-            .open_file(src.join("MemberService.java"));
-        let class = project.join("bin/demo/MemberController.class");
+        harness.state_mut().open_file(src.join(sources[0].0));
+        let classes: Vec<PathBuf> = sources
+            .iter()
+            .map(|(file, _)| project.join("bin/demo").join(file).with_extension("class"))
+            .collect();
         assert!(
             run_until_slow(&mut harness, |app| app.hub.is_ready(JDTLS)
-                && class.is_file()),
+                && classes.iter().all(|c| c.is_file())),
             "jdt.ls 준비 시간 초과: {}",
             harness.state().status
         );
+        let clean = move || {
+            remove_project(&dir);
+            let workspaces = fs::read_dir(servers.join(".workspaces/jdtls"));
+            for entry in workspaces.into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&name) {
+                    remove_project(&entry.path());
+                }
+            }
+        };
+        JavaProject {
+            harness,
+            src,
+            clean: Box::new(clean),
+        }
+    }
+
+    /// `file`의 `line`줄(0부터) `col`열에서 호출 계층을 열고, `outgoing`이면 부르는 함수 쪽으로 바꾼 뒤 이름이
+    /// `names` 차례(뿌리부터 한 단계씩)가 될 때까지 가장 안쪽 ▶를 펼친다.
+    fn expect_calls(
+        harness: &mut Harness<'_, FerriteApp>,
+        (file, line, col): (&Path, usize, usize),
+        outgoing: bool,
+        names: &[&str],
+    ) {
+        harness.state_mut().open_file(file.to_path_buf());
+        let app = harness.state_mut();
+        app.calls = None;
+        let buffer = &mut app.docs[app.active.unwrap()].buffer;
+        buffer.move_to(buffer.line_start(line) + col, false);
+        app.request_at_cursor(LspRequest::CallHierarchy);
+        let rows = |app: &FerriteApp| -> Vec<(usize, String)> {
+            let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+            let name = |label: String| label.split('(').next().unwrap_or_default().to_owned();
+            rows.into_iter()
+                .map(|(depth, label)| (depth, name(label)))
+                .collect()
+        };
+        let wait = |h: &mut Harness<'_, FerriteApp>, count: usize| {
+            let want: Vec<_> = names[..count]
+                .iter()
+                .map(|n| (*n).to_owned())
+                .enumerate()
+                .collect();
+            assert!(
+                run_until_slow(h, |app| rows(app) == want),
+                "{want:?}가 아니라 {:?} / {}",
+                rows(h.state()),
+                h.state().status
+            );
+        };
+        if outgoing {
+            assert!(run_until_slow(harness, |app| !rows(app).is_empty()));
+            harness.get_by_label("부르는 함수").click();
+        }
+        for count in 2..=names.len() {
+            if count > 2 {
+                let closed = harness.query_all_by_label("▶").last();
+                closed.expect("펼칠 노드").click();
+            }
+            wait(harness, count);
+        }
+    }
+
+    #[test]
+    #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
+    fn jdtls로_주입과_인터페이스를_거친_호출을_controller에서_mapper까지_잇는다() {
+        // egov 모양: Controller → Service(인터페이스) → ServiceImpl → Mapper(인터페이스). 필드는 주입이라 값을
+        // 넣는 코드가 없다(어노테이션은 이름만 같은 것으로 둔다).
+        let JavaProject {
+            mut harness,
+            src,
+            clean,
+        } = java_project(
+            "spring",
+            &[
+                (
+                    "Autowired.java",
+                    "package demo;\n\npublic @interface Autowired {\n}\n",
+                ),
+                (
+                    "MemberMapper.java",
+                    "package demo;\n\npublic interface MemberMapper {\n    int selectCount();\n}\n",
+                ),
+                (
+                    "MemberService.java",
+                    "package demo;\n\npublic interface MemberService {\n    int total();\n}\n",
+                ),
+                (
+                    "MemberServiceImpl.java",
+                    "package demo;\n\npublic class MemberServiceImpl implements MemberService {\n    @Autowired\n    private MemberMapper memberMapper;\n\n    @Override\n    public int total() {\n        return memberMapper.selectCount();\n    }\n}\n",
+                ),
+                (
+                    "MemberController.java",
+                    "package demo;\n\npublic class MemberController {\n    @Autowired\n    private MemberService memberService;\n\n    public int list() {\n        return memberService.total();\n    }\n}\n",
+                ),
+            ],
+        );
+        // 아래에서 위로: Mapper를 부르는 곳을 따라 Controller까지.
+        let mapper = src.join("MemberMapper.java");
+        expect_calls(
+            &mut harness,
+            (&mapper, 3, 9),
+            false,
+            &["selectCount", "total", "list"],
+        );
+        // 구현에서 열어도 인터페이스로 부른 곳이 나온다.
+        let service = src.join("MemberServiceImpl.java");
+        expect_calls(&mut harness, (&service, 7, 16), false, &["total", "list"]);
+        // 위에서 아래로: 인터페이스의 total 아래에 구현의 total이 이어진다.
+        let controller = src.join("MemberController.java");
+        let down = ["list", "total", "total", "selectCount"];
+        expect_calls(&mut harness, (&controller, 6, 16), true, &down);
+        drop(harness);
+        clean();
+    }
+
+    #[test]
+    #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
+    fn jdtls로_controller_service_dao의_호출_계층과_매개변수_힌트를_본다() {
+        let JavaProject {
+            mut harness,
+            src,
+            clean,
+        } = java_project(
+            "calls",
+            &[
+                (
+                    "MemberDao.java",
+                    "package demo;\n\npublic class MemberDao {\n    int count(String table) {\n        return 1;\n    }\n}\n",
+                ),
+                (
+                    "MemberService.java",
+                    "package demo;\n\npublic class MemberService {\n    private final MemberDao dao = new MemberDao();\n\n    int total() {\n        return dao.count(\"member\");\n    }\n}\n",
+                ),
+                (
+                    "MemberController.java",
+                    "package demo;\n\npublic class MemberController {\n    private final MemberService service = new MemberService();\n\n    int list() {\n        int n = service.total();\n        return n;\n    }\n}\n",
+                ),
+            ],
+        );
+        harness
+            .state_mut()
+            .open_file(src.join("MemberService.java"));
+        harness.run_ok();
         // 문자열 상수 인자에 매개변수 이름(jdt.ls 기본값: 상수 인자만).
         let hints = |app: &FerriteApp| -> Vec<(usize, String)> {
             let doc = &app.docs[app.active.unwrap()];
@@ -8770,13 +8912,7 @@ third"
                 && doc.buffer.pos_to_line_col(doc.buffer.selection().head).0 == 6
         }));
         drop(harness);
-        remove_project(&dir);
-        let workspaces = fs::read_dir(servers.join(".workspaces/jdtls"));
-        for entry in workspaces.into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&name) {
-                remove_project(&entry.path());
-            }
-        }
+        clean();
     }
 
     #[test]
