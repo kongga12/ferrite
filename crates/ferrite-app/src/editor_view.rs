@@ -122,20 +122,25 @@ pub fn toggle_fold(
     tab_size: usize,
     line: usize,
 ) -> bool {
-    if ends(state, buffer, tab_size)
-        .get(line)
-        .copied()
-        .flatten()
-        .is_none()
-    {
+    let Some(end) = ends(state, buffer, tab_size).get(line).copied().flatten() else {
         return false;
-    }
+    };
     let mut lines = buffer.folded_lines();
     match lines.binary_search(&line) {
         Ok(i) => {
             lines.remove(i);
         }
-        Err(i) => lines.insert(i, line),
+        Err(i) => {
+            lines.insert(i, line);
+            // 커서가 블록 안에 있으면 첫 줄로 옮긴다(숨은 줄에 남으면 바로 다시 펴진다).
+            let inside = buffer
+                .selections()
+                .map(|s| buffer.pos_to_line_col(s.head).0)
+                .any(|at| line < at && at <= end);
+            if inside {
+                buffer.move_to(buffer.line_start(line), false);
+            }
+        }
     }
     buffer.set_folded_lines(&lines);
     true
@@ -361,9 +366,10 @@ impl Geometry {
 
     fn line_at(&self, pointer: Pos2, buffer: &Buffer) -> usize {
         let y = (pointer.y - self.origin.y).max(0.0);
+        // 파일 아래 빈 곳이면 보이는 마지막 줄(숨은 끝 줄이 아니라).
+        let last = self.folded.rows(buffer.line_count()) - 1;
         self.folded
-            .line_of((y / self.row_height) as usize)
-            .min(buffer.line_count() - 1)
+            .line_of(((y / self.row_height) as usize).min(last))
     }
 
     /// 거터의 접기 칸(그 오른쪽의 변경 막대 칸까지)에 있는가.
@@ -465,6 +471,8 @@ pub fn show(
                 all
             });
             let hover_gutter = response.hover_pos().is_some_and(|p| p.x < geom.text_x());
+            // 거터의 접기 표시는 지금 내용으로 센 것이어야 한다(접은 곳이 없어도).
+            ends(state, buffer, opts.tab_size);
             paint(
                 ui,
                 screen_view,
@@ -897,12 +905,23 @@ fn handle_key(
     true
 }
 
-/// 위아래로 옮기되 접어서 숨은 줄은 건너뛴다(아래로는 블록 다음 줄, 위로는 접은 줄).
+/// 위아래로 옮기되 접어서 숨은 줄은 건너뛴다(아래로는 블록 다음 줄, 위로는 접은 줄). 파일 끝까지 숨었으면
+/// 접은 줄에 남는다.
 fn move_visible(buffer: &mut Buffer, lines: isize, extend: bool, folded: &Folded) {
     buffer.move_vertical(lines, extend);
     let step = lines.signum();
-    while folded.is_hidden(buffer.pos_to_line_col(buffer.selection().head).0) {
+    loop {
+        let head = buffer.selection().head;
+        let line = buffer.pos_to_line_col(head).0;
+        if !folded.is_hidden(line) {
+            return;
+        }
         buffer.move_vertical(step, extend);
+        if buffer.selection().head == head {
+            let shown = folded.line_of(folded.row_of(line));
+            buffer.move_vertical(shown as isize - line as isize, extend);
+            return;
+        }
     }
 }
 
@@ -1040,13 +1059,18 @@ fn paint(
         let hints = line_hints(ui, opts.inlay_hints, line, &text, geom);
         let galley = layout_line(ui, &text, spans, preedit, &gaps(&hints), geom);
         let line_chars = text.chars().count();
+        // 조합 중인 글자는 버퍼에 없다. 그 뒤의 글자는 화면에서 그만큼 밀려 있다.
+        let shown = |col: usize| match preedit {
+            Some((at, pre)) if col > at => col + pre.chars().count(),
+            _ => col,
+        };
         // 비워 둔 자리 바로 뒤가 그 글자이므로 힌트는 글자 자리에서 제 폭만큼 앞에 그린다. 줄 끝의 힌트는 이어서 그린다.
         let mut tail = galley.size().x;
         let hint_spots: Vec<(Pos2, Arc<Galley>)> = hints
             .into_iter()
             .map(|(col, hint)| {
                 let x = if col < line_chars {
-                    galley.pos_from_cursor(CCursor::new(col)).min.x - hint.size().x
+                    galley.pos_from_cursor(CCursor::new(shown(col))).min.x - hint.size().x
                 } else {
                     tail += hint.size().x;
                     tail - hint.size().x
@@ -1062,7 +1086,12 @@ fn paint(
             if range.is_empty() || range.start > end || range.end <= start {
                 return;
             }
-            let x = |pos: usize| galley.pos_from_cursor(CCursor::new(pos - start)).min.x;
+            let x = |pos: usize| {
+                galley
+                    .pos_from_cursor(CCursor::new(shown(pos - start)))
+                    .min
+                    .x
+            };
             let x0 = x(range.start.max(start));
             // 줄바꿈까지 걸쳐 있으면 줄 끝 뒤를 조금 더 칠한다.
             let tail = if range.end > end {
@@ -1093,7 +1122,7 @@ fn paint(
         }
         let x = |pos: usize| {
             galley
-                .pos_from_cursor(CCursor::new(pos.clamp(start, end) - start))
+                .pos_from_cursor(CCursor::new(shown(pos.clamp(start, end) - start)))
                 .min
                 .x
         };

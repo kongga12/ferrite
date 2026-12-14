@@ -53,6 +53,9 @@ pub struct GitPanel {
     blame: Option<(BlameKey, Option<String>)>,
     blame_job: Option<(BlameKey, Receiver<Option<String>>)>,
     blame_seen: Option<(BlameKey, Instant)>,
+    /// 상태를 다시 읽은 수.
+    #[cfg(test)]
+    refreshes: u64,
 }
 
 impl GitPanel {
@@ -85,15 +88,21 @@ impl GitPanel {
     pub fn tick(&mut self, ctx: &egui::Context, open_docs: Vec<PathBuf>) {
         if let Some(snapshot) = self.refreshing.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.refreshing = None;
-            match snapshot.status {
-                Ok(status) => {
-                    self.status = Some(status);
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(e),
+            #[cfg(test)]
+            {
+                self.refreshes += 1;
             }
+            let (status, error) = match snapshot.status {
+                Ok(status) => (Some(status), None),
+                Err(e) => (self.status.clone(), Some(e)),
+            };
+            // 바뀐 것이 있을 때만 세대를 올린다(5초마다 거터와 blame을 다시 계산하지 않게).
+            if self.status != status || self.bases != snapshot.bases {
+                self.generation += 1;
+            }
+            self.status = status;
+            self.error = error;
             self.bases = snapshot.bases;
-            self.generation += 1;
         }
         let Some(repo) = self.repo.clone() else {
             return;
@@ -137,7 +146,7 @@ impl GitPanel {
             self.blame = Some((key.clone(), note));
             self.blame_job = None;
         }
-        let repo = self.repo.clone().filter(|r| r.relative(path).is_some())?;
+        let repo = self.repo.clone()?;
         let key = (path.to_path_buf(), line, version, self.generation);
         let asked = self.blame.as_ref().is_some_and(|(k, _)| *k == key)
             || self.blame_job.as_ref().is_some_and(|(k, _)| *k == key);
@@ -151,7 +160,12 @@ impl GitPanel {
             };
             if waited < BLAME_DEBOUNCE {
                 ctx.request_repaint_after(BLAME_DEBOUNCE - waited);
-            } else {
+            } else if repo.relative(path).is_none() {
+                // 저장소 밖의 파일. 매 프레임 실제 경로를 묻지 않게 답으로 적어 둔다.
+                self.blame = Some((key.clone(), None));
+            } else if self.blame_job.is_none() {
+                // 앞의 물음이 끝나기 전에는 새로 묻지 않는다(느린 저장소에서 git이 쌓이지 않게). 끝나면 그
+                // 스레드가 화면을 깨운다.
                 let contents = contents();
                 let (tx, rx) = channel();
                 let ctx = ctx.clone();
@@ -171,6 +185,11 @@ impl GitPanel {
             .as_ref()
             .filter(|((p, l, v, _), _)| *p == key.0 && *l == line && *v == version)
             .and_then(|(_, note)| note.clone())
+    }
+
+    #[cfg(test)]
+    pub fn refreshes(&self) -> u64 {
+        self.refreshes
     }
 
     /// 마지막으로 받은 blame의 (줄, 글).

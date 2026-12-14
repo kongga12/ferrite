@@ -67,6 +67,23 @@ struct Change {
     start: usize,
     removed: String,
     inserted: String,
+    /// 지운 글 안에 있던 북마크·접은 줄의 자리(`start` 기준). 되돌릴 때 제자리에 다시 둔다.
+    marks: Vec<usize>,
+    folds: Vec<usize>,
+}
+
+/// 되돌려 다시 넣은 글(`change.removed`) 안에 있던 자리를 되살린다. 지울 때 한곳으로 모인 것이 지금은 그 글의
+/// 끝(지우기만 했을 때)이나 처음(다른 글로 바꿨을 때)에 있다.
+fn restore_anchors(anchors: &mut [usize], change: &Change, offsets: &[usize]) {
+    let from = match change.inserted.is_empty() {
+        true => change.start + change.removed.chars().count(),
+        false => change.start,
+    };
+    for offset in offsets {
+        if let Some(anchor) = anchors.iter_mut().find(|a| **a == from) {
+            *anchor = change.start + offset;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +109,7 @@ pub struct Buffer {
     /// 주 커서 말고 더 둔 커서들(겹치지 않음). 여러 커서를 다루는 명령([`Buffer::each`])만 남기고,
     /// 다른 이동·편집은 비운다.
     extra: Vec<Selection>,
-    /// [`Buffer::each`]가 이미 처리한 커서의 자리. 남은 커서의 편집을 따라 옮긴다.
+    /// [`Buffer::each`]가 도는 동안 모든 커서의 자리. 다른 커서의 편집을 따라 옮긴다.
     track: Vec<usize>,
     /// 여러 커서가 한 편집이 끝난 되돌리기 목록의 길이(이어 치면 한 단위로 묶는다).
     multi_undo: Option<usize>,
@@ -131,6 +148,14 @@ impl Buffer {
             marks: Vec::new(),
             folds: Vec::new(),
         }
+    }
+
+    /// 디스크에서 다시 읽어 만든 이 버퍼가 `old`를 잇게 한다. 판은 되돌아가지 않고 늘며(판으로 묶어 둔 접을
+    /// 곳·힌트 등이 옛 내용 것으로 남지 않게), 북마크·접은 줄은 줄 번호로 옮긴다(넘친 줄은 버린다).
+    pub fn continue_from(&mut self, old: &Buffer) {
+        self.version = old.version + 1;
+        self.set_marked_lines(&old.marked_lines());
+        self.set_folded_lines(&old.folded_lines());
     }
 
     /// 접은 줄(0부터, 차례대로, 겹침 없이).
@@ -515,15 +540,19 @@ impl Buffer {
         order.sort_by_key(|(s, _)| std::cmp::Reverse(s.range().start));
         let count = order.len();
         let mut last = None;
-        self.track.clear();
-        for (i, (sel, _)) in order.iter().enumerate() {
-            self.selection = *sel;
+        // 끝난 커서와 남은 커서 모두의 자리. 편집마다 `apply_change`가 함께 옮긴다.
+        self.track = order.iter().flat_map(|(s, _)| [s.anchor, s.head]).collect();
+        for i in 0..count {
+            self.selection = Selection {
+                anchor: self.track[2 * i],
+                head: self.track[2 * i + 1],
+            };
             self.preferred_col = None;
             self.last_edit = None;
             f(self, count - 1 - i);
             last = self.last_edit;
-            self.track.push(self.selection.anchor);
-            self.track.push(self.selection.head);
+            self.track[2 * i] = self.selection.anchor;
+            self.track[2 * i + 1] = self.selection.head;
         }
         let track = std::mem::take(&mut self.track);
         for (i, (_, primary)) in order.iter().enumerate() {
@@ -747,7 +776,12 @@ impl Buffer {
     /// 복사한 것 등) 문서 순서대로 한 줄씩 나눠 넣는다.
     pub fn insert(&mut self, text: &str, now: Instant) {
         if !self.extra.is_empty() {
-            let parts: Vec<&str> = text.split('\n').collect();
+            // 줄째 복사한 글의 끝 줄바꿈은 줄 수에 넣지 않는다.
+            let parts: Vec<&str> = text
+                .strip_suffix('\n')
+                .unwrap_or(text)
+                .split('\n')
+                .collect();
             let split = parts.len() == self.extra.len() + 1;
             return self.each(|b, i| b.insert(if split { parts[i] } else { text }, now));
         }
@@ -815,7 +849,29 @@ impl Buffer {
 
     pub fn delete_word_back(&mut self, now: Instant) {
         if !self.extra.is_empty() {
-            return self.each(|b, _| b.delete_word_back(now));
+            // 지울 곳을 먼저 모두 고르고 겹친 것을 합친다(한 단어 안의 두 커서가 앞 단어까지 지우지 않게).
+            let (before, undo_len) = (self.selection, self.undo.len());
+            let word = |b: &Self, s: Selection| match s.is_empty() {
+                true => Selection {
+                    anchor: s.head,
+                    head: b.word_start_before(s.head),
+                },
+                false => s,
+            };
+            self.selection = word(self, self.selection);
+            self.extra = self.extra.iter().map(|s| word(self, *s)).collect();
+            self.merge_cursors();
+            self.each(|b, _| {
+                if !b.selection.is_empty() {
+                    b.delete_selection(now);
+                }
+            });
+            if self.undo.len() > undo_len
+                && let Some(tx) = self.undo.last_mut()
+            {
+                tx.before = before;
+            }
+            return;
         }
         let sel = self.selection;
         if !sel.is_empty() {
@@ -1090,6 +1146,8 @@ impl Buffer {
         };
         for c in tx.changes.iter().rev() {
             self.apply_change(c.start, c.start + c.inserted.chars().count(), &c.removed);
+            restore_anchors(&mut self.marks, c, &c.marks);
+            restore_anchors(&mut self.folds, c, &c.folds);
         }
         self.selection = tx.before;
         self.extra.clear();
@@ -1100,11 +1158,12 @@ impl Buffer {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(tx) = self.redo.pop() else {
+        let Some(mut tx) = self.redo.pop() else {
             return false;
         };
-        for c in &tx.changes {
-            self.apply_change(c.start, c.start + c.removed.chars().count(), &c.inserted);
+        for c in &mut tx.changes {
+            let end = c.start + c.removed.chars().count();
+            *c = self.apply_change(c.start, end, &c.inserted.clone());
         }
         self.selection = tx.after;
         self.extra.clear();
@@ -1187,6 +1246,11 @@ impl Buffer {
         let start_point = self.point(start_byte);
         let old_end_point = self.point(old_end_byte);
         let removed = self.rope.slice(start..end).to_string();
+        let inside = |anchors: &[usize]| -> Vec<usize> {
+            let inside = anchors.iter().filter(|a| (start..end).contains(a));
+            inside.map(|a| a - start).collect()
+        };
+        let (marks, folds) = (inside(&self.marks), inside(&self.folds));
         self.rope.remove(start..end);
         self.rope.insert(start, text);
         // 북마크·접은 줄: 앞은 그대로, 바뀐 곳 뒤는 늘고 준 만큼, 지운 곳 안이면 그 시작으로. 줄 처음에 넣은
@@ -1220,6 +1284,8 @@ impl Buffer {
             start,
             removed,
             inserted: text.to_owned(),
+            marks,
+            folds,
         }
     }
 
@@ -1363,6 +1429,71 @@ mod tests {
         b.insert("a1\nb2", now);
         assert_eq!(b.text(), " \na1\nb2\n");
         assert_eq!(b.text().matches("a1").count(), 1);
+    }
+
+    #[test]
+    fn 한_단어_안의_여러_커서로_단어를_지워도_그_단어만_지운다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("abcd");
+        b.move_to(3, false);
+        b.toggle_cursor(4);
+        b.delete_word_back(now);
+        assert_eq!((b.text().as_str(), spans(&b)), ("", vec![(0, 0)]));
+        assert!(b.undo());
+        assert_eq!(b.text(), "abcd");
+        assert_eq!(
+            b.selection(),
+            Selection::caret(4),
+            "되돌리면 지우기 전 커서"
+        );
+        let mut b = Buffer::new("foo bar baz");
+        b.move_to(6, false);
+        b.toggle_cursor(7);
+        b.toggle_cursor(11);
+        b.delete_word_back(now);
+        assert_eq!(
+            (b.text().as_str(), spans(&b)),
+            ("foo  ", vec![(4, 4), (5, 5)])
+        );
+    }
+
+    #[test]
+    fn 여러_커서에_붙일_때_끝_줄바꿈은_줄_수에_넣지_않는다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("1\n2\n");
+        b.move_to(0, false);
+        b.toggle_cursor(2);
+        b.insert("x\n", now);
+        assert_eq!(b.text(), "x\n1\nx\n2\n", "한 줄은 커서마다 그대로");
+        let mut b = Buffer::new("1\n2\n");
+        b.move_to(0, false);
+        b.toggle_cursor(2);
+        b.insert("a\nb\n", now);
+        assert_eq!(b.text(), "a1\nb2\n", "두 줄은 하나씩");
+    }
+
+    #[test]
+    fn 북마크한_줄을_지웠다_되돌리면_제_줄로_돌아온다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("a\nb\nc\nd\n");
+        b.set_marked_lines(&[1, 2]);
+        b.set_folded_lines(&[1]);
+        b.move_to(b.line_start(1), false);
+        b.delete_lines(now);
+        assert_eq!(b.text(), "a\nc\nd\n");
+        for _ in 0..2 {
+            assert!(b.undo());
+            assert_eq!((b.marked_lines(), b.folded_lines()), (vec![1, 2], vec![1]));
+            assert!(b.redo());
+            assert_eq!(b.marked_lines(), [1]);
+        }
+        // 여러 줄을 골라 다른 글로 바꿨다 되돌려도 같다.
+        let mut b = Buffer::new("a\nb\nc\nd\n");
+        b.set_marked_lines(&[2, 3]);
+        b.set_selection(Selection { anchor: 2, head: 6 });
+        b.insert("새 줄\n", now);
+        assert!(b.undo());
+        assert_eq!(b.marked_lines(), [2, 3]);
     }
 
     #[test]

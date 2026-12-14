@@ -453,6 +453,11 @@ impl CallTree {
         self.nodes[node].children = Some((start..self.nodes.len()).collect());
     }
 
+    /// 노드를 닫는다.
+    pub fn close(&mut self, node: usize) {
+        self.nodes[node].open = false;
+    }
+
     /// 방향을 바꾸고 뿌리만 남긴다.
     pub fn flip(&mut self) {
         self.incoming = !self.incoming;

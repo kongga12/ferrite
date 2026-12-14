@@ -271,6 +271,10 @@ fn bookmarks_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ferrite").join("bookmarks.json"))
 }
 
+fn read_bookmarks(path: &Path) -> Option<BTreeMap<PathBuf, Vec<usize>>> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 fn layout_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -442,9 +446,7 @@ impl Document {
         let head = self.buffer.selection().head;
         let mut buffer = Buffer::new(&content.text);
         buffer.move_to(head.min(buffer.len_chars()), false);
-        // 디스크에서 다시 읽어도 북마크한 줄은 남긴다(줄이 줄었으면 넘친 것은 버린다).
-        buffer.set_marked_lines(&self.buffer.marked_lines());
-        buffer.set_folded_lines(&self.buffer.folded_lines());
+        buffer.continue_from(&self.buffer);
         // EditorConfig가 감지한 것보다 앞선다. 줄바꿈이 파일과 다르면 저장할 때 바꾼다.
         self.editorconfig = editorconfig::properties(&self.path);
         self.indent = self
@@ -875,8 +877,7 @@ impl FerriteApp {
             hover: None,
             references: None,
             bookmarks: bookmarks_path()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|text| serde_json::from_str(&text).ok())
+                .and_then(|p| read_bookmarks(&p))
                 .unwrap_or_default(),
             bookmarks_file: bookmarks_path(),
             calls: None,
@@ -1288,6 +1289,8 @@ impl FerriteApp {
                 let doc = &self.docs[i];
                 doc.is_dirty()
                     && !doc.external_change
+                    // 고치는 사이 밖에서 지운 파일은 되살리지 않는다.
+                    && doc.path.is_file()
                     && (blurred || left.as_ref() == Some(&doc.path))
             })
             .collect();
@@ -1359,7 +1362,7 @@ impl FerriteApp {
                     "뗐습니다"
                 }
             );
-            self.save_bookmarks(Some(i));
+            self.save_bookmarks(i);
             return;
         }
         match doc.buffer.next_mark(line, command == Command::NextBookmark) {
@@ -1373,19 +1376,22 @@ impl FerriteApp {
         }
     }
 
-    /// 열린 문서(하나, 또는 None이면 모두)의 북마크를 적고 파일에 쓴다.
-    fn save_bookmarks(&mut self, doc: Option<usize>) {
-        let docs: Vec<&Document> = match doc {
-            Some(i) => self.docs.get(i).into_iter().collect(),
-            None => self.docs.iter().collect(),
-        };
-        for doc in docs {
-            let lines = doc.buffer.marked_lines();
-            if lines.is_empty() {
-                self.bookmarks.remove(&doc.path);
-            } else {
-                self.bookmarks.insert(doc.path.clone(), lines);
-            }
+    /// 열린 문서의 북마크를 적고 파일에 쓴다.
+    fn save_bookmarks(&mut self, index: usize) {
+        let doc = &self.docs[index];
+        // 그사이 다른 창이 적은 것 위에 이 문서의 것만 고쳐 쓴다.
+        if let Some(saved) = self.bookmarks_file.as_deref().and_then(read_bookmarks) {
+            self.bookmarks = saved;
+        }
+        let lines = doc.buffer.marked_lines();
+        let before = self.bookmarks.get(&doc.path).map_or(&[][..], Vec::as_slice);
+        if before == lines {
+            return;
+        }
+        if lines.is_empty() {
+            self.bookmarks.remove(&doc.path);
+        } else {
+            self.bookmarks.insert(doc.path.clone(), lines);
         }
         let Some(path) = &self.bookmarks_file else {
             return;
@@ -1404,7 +1410,10 @@ impl FerriteApp {
     }
 
     fn close_tab(&mut self, index: usize) {
-        self.save_bookmarks(Some(index));
+        // 저장하지 않고 버리는 편집 기준의 줄은 적지 않는다(앞서 적은 것을 둔다).
+        if !self.docs[index].is_dirty() {
+            self.save_bookmarks(index);
+        }
         let doc = self.docs.remove(index);
         self.history.closed(&doc.path);
         if let Some(lang) = doc.lang {
@@ -2314,7 +2323,11 @@ impl FerriteApp {
         {
             match result {
                 Ok(result) => tree.set_children(node, parse_calls(&result, tree.incoming)),
-                Err(e) => self.status = format!("호출 계층을 받지 못했습니다: {e}"),
+                Err(e) => {
+                    // 닫아 두면 ▶로 다시 물을 수 있다("찾는 중…"에 머물지 않게).
+                    tree.close(node);
+                    self.status = format!("호출 계층을 받지 못했습니다: {e}");
+                }
             }
             return;
         }
@@ -4087,8 +4100,9 @@ impl FerriteApp {
         {
             doc.inlay_key = Some(key);
         } else {
+            // 여기서 다시 그리기를 예약하지 않는다(힌트를 주는 서버가 없는 파일에서 쉬는 앱이 계속 깨어난다).
+            // 서버가 준비되면 그 알림이 화면을 깨운다.
             self.inlay_seen = Some((seen, Instant::now()));
-            ctx.request_repaint_after(INLAY_DEBOUNCE);
         }
     }
 
@@ -5104,7 +5118,11 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
 impl eframe::App for FerriteApp {
     fn on_exit(&mut self) {
         self.updater.on_exit();
-        self.save_bookmarks(None);
+        for i in 0..self.docs.len() {
+            if !self.docs[i].is_dirty() {
+                self.save_bookmarks(i);
+            }
+        }
         // 디버그 중이면 대상을 끝낸다(어댑터가 띄운 브라우저 등). 그 뒤 어댑터에서 받아 담아 둔 화면
         // 스크립트와 어댑터 임시 폴더를 지운다. 브라우저가 늦게 끝나 폴더를 쥐고 있으면 잠깐 기다린다.
         self.debugger.shutdown();
@@ -7354,10 +7372,11 @@ mod tests {
         assert_eq!(line(&harness), 1);
         key(&mut harness, Key::J);
         assert_eq!(line(&harness), 3);
-        // 위에 줄을 더하고 닫으면 밀린 줄로 적고, 다시 열면 그 줄에 있다.
+        // 위에 줄을 더해 저장하고 닫으면 밀린 줄로 적고, 다시 열면 그 줄에 있다.
         let doc = &mut harness.state_mut().docs[0];
         doc.buffer.move_to(0, false);
         doc.buffer.insert("새 줄\n", Instant::now());
+        assert!(harness.state_mut().save(0));
         harness.state_mut().close_tab(0);
         assert_eq!(saved()[&file], [2, 4]);
         harness.state_mut().open_file(file.clone());
@@ -7371,12 +7390,26 @@ mod tests {
             "새 줄\n0\n1\n2!\n3\n4\n"
         );
         assert_eq!(harness.state().docs[0].buffer.marked_lines(), [2, 4]);
+        // 그사이 다른 창이 적은 것은 지우지 않는다.
+        let other = dir.join("other.txt");
+        let mut both = saved();
+        both.insert(other.clone(), vec![7]);
+        fs::write(&store, serde_json::to_string(&both).unwrap()).unwrap();
         // 둘 다 떼면 파일에서도 빠진다.
         for at in [2, 4] {
             caret(&mut harness, at);
             key(&mut harness, Key::K);
         }
         assert!(!saved().contains_key(&file));
+        assert_eq!(saved()[&other], [7]);
+        // 고치고 저장하지 않은 채 닫으면, 버린 편집 기준의 줄을 적지 않는다.
+        caret(&mut harness, 1);
+        key(&mut harness, Key::K);
+        let doc = &mut harness.state_mut().docs[0];
+        doc.buffer.move_to(0, false);
+        doc.buffer.insert("버릴 줄\n", Instant::now());
+        harness.state_mut().close_tab(0);
+        assert_eq!(saved()[&file], [1]);
         drop(harness);
         remove_project(&dir);
     }
@@ -7429,6 +7462,13 @@ mod tests {
         assert_eq!(disk(&b), "밖에서\n");
         let app = harness.state();
         assert!(app.docs.iter().all(|d| d.is_dirty() == (d.path == b)));
+        // 고친 채로 밖에서 지운 파일은 되살리지 않는다.
+        edit(&mut harness, &a);
+        harness.run();
+        fs::remove_file(&a).unwrap();
+        harness.event(egui::Event::WindowFocused(false));
+        harness.run();
+        assert!(!a.exists());
         drop(harness);
         remove_project(&dir);
     }
@@ -7832,6 +7872,200 @@ mod tests {
         assert_eq!(text(&harness), "qux!= 1\nqux!= 2\nbar!\n");
         // 다른 곳을 그냥 누르면 커서 하나.
         click_gutter(&mut harness, 0, false);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    /// 그려진 글마다 (글, 자리, 글 배치).
+    fn painted(
+        harness: &Harness<'_, FerriteApp>,
+    ) -> Vec<(String, egui::Pos2, std::sync::Arc<egui::Galley>)> {
+        fn walk(
+            shape: &egui::Shape,
+            out: &mut Vec<(String, egui::Pos2, std::sync::Arc<egui::Galley>)>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.pos, t.galley.clone()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &harness.output().shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 글 하나를 연 앱. 편집기에 포커스를 둔다.
+    fn open_text(name: &str, file: &str, text: &str) -> (Harness<'static, FerriteApp>, PathBuf) {
+        let dir = real_path(&search_project(name));
+        let file = dir.join(file);
+        fs::write(&file, text).unwrap();
+        let root = dir.clone();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |cc| FerriteApp::new(cc, Some(root)));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_ok();
+        (harness, dir)
+    }
+
+    #[test]
+    fn 파일_끝까지_접힌_블록에서_아래로_가거나_아래_빈_곳을_눌러도_그대로다() {
+        // 마지막 줄에 줄바꿈이 없으면 접힌 블록 아래에 보이는 줄이 없다.
+        let (mut harness, dir) = open_text("fold-end", "a.txt", "def f():\n    pass");
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::OpenBracket);
+        harness.run_ok();
+        harness.key_press(Key::ArrowDown);
+        harness.run_ok();
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let buffer = &h.state().docs[0].buffer;
+            (
+                buffer.folded_lines(),
+                buffer.pos_to_line_col(buffer.selection().head).0,
+            )
+        };
+        assert_eq!(state(&harness), (vec![0], 0));
+        let rect = harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .rect();
+        let pos = egui::pos2(rect.min.x + 200.0, rect.min.y + 300.0);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run_ok();
+        }
+        assert_eq!(state(&harness), (vec![0], 0));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 커서가_든_블록도_거터에서_접고_밖에서_바뀐_파일은_새_내용으로_접는다() {
+        let (mut harness, dir) = open_text("fold-click", "a.txt", "a:\n  b\n  c\nd\n");
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(buffer.line_start(2), false);
+        harness.run_ok();
+        let rect = harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .rect();
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
+        let pos = egui::pos2(
+            rect.min.x + editor_view::fold_column_center(&harness.ctx, 5),
+            rect.min.y + row * 0.5,
+        );
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run_ok();
+        }
+        let buffer = &harness.state().docs[0].buffer;
+        assert_eq!(buffer.folded_lines(), [0], "커서가 안에 있어도 접힌 채다");
+        assert_eq!(buffer.pos_to_line_col(buffer.selection().head).0, 0);
+        // 고치지 않은 채 밖에서 바뀌어 다시 읽으면 첫 줄은 더는 블록이 아니다(옛 내용으로 세면 1·2줄이 숨는다).
+        let version = buffer.version();
+        fs::write(dir.join("a.txt"), "x\ny\nz\nw:\n  v\n").unwrap();
+        harness.state_mut().docs[0].on_disk_changed(Indent::Spaces(4));
+        harness.run_ok();
+        let buffer = &harness.state().docs[0].buffer;
+        assert!(buffer.version() > version, "판은 되돌아가지 않는다");
+        assert!(buffer.folded_lines().is_empty());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 접은_곳이_없어도_거터에_마우스를_올리면_지금_블록에_펼친_표시가_보인다() {
+        let (mut harness, dir) = open_text("fold-marks", "a.txt", "a:\n  b\nc\n");
+        let rect = harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .rect();
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let row = harness.ctx.fonts_mut(|f| f.row_height(&font));
+        harness.hover_at(egui::pos2(rect.min.x + 4.0, rect.min.y + row * 0.5));
+        harness.run_ok();
+        let marks = |h: &Harness<'_, FerriteApp>| -> Vec<usize> {
+            painted(h)
+                .into_iter()
+                .filter(|(text, ..)| text == "▼")
+                .map(|(_, pos, _)| ((pos.y - rect.min.y) / row) as usize)
+                .collect()
+        };
+        assert_eq!(marks(&harness), [0]);
+        // 위에 줄을 더하면 표시도 그 줄로 내려간다(옛 줄에 남지 않는다).
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(0, false);
+        buffer.insert("x\n", Instant::now());
+        harness.run_ok();
+        assert_eq!(marks(&harness), [1]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 힌트를_주는_서버가_없는_파일을_열어_두어도_쉬는_앱을_깨우지_않는다() {
+        let (mut harness, dir) = open_text("idle", "a.xml", "<a/>\n");
+        // 앱이 예약한 때에만 그린다(쉬는 앱). 여는 일이 끝나면 1초 안의 예약이 더 없어야 한다.
+        let wake = |h: &Harness<'_, FerriteApp>| {
+            h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        let started = Instant::now();
+        while wake(&harness) < Duration::from_secs(1) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                wake(&harness)
+            );
+            std::thread::sleep(wake(&harness).max(Duration::from_millis(5)));
+            harness.step();
+        }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 조합_중인_글자가_있어도_힌트는_제_글자_바로_앞에_그린다() {
+        let (mut harness, dir) = open_text("preedit-hint", "a.txt", "ab cd\n");
+        let doc = &mut harness.state_mut().docs[0];
+        doc.buffer.move_to(1, false);
+        let hint = ferrite_lsp::features::InlayHint {
+            pos: 3,
+            label: "힌트".into(),
+        };
+        doc.inlay_hints = Some(editor_view::InlayHints::new(&doc.buffer, vec![hint]));
+        harness.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "한글".into(),
+            active_range_chars: None,
+        }));
+        harness.run_ok();
+        let shapes = painted(&harness);
+        let (_, line, galley) = shapes.iter().find(|(t, ..)| t == "a한글b cd").unwrap();
+        let (_, at, hint) = shapes.iter().find(|(t, ..)| t == "힌트").unwrap();
+        // `c`는 조합 중인 두 글자만큼 밀려 다섯째 글자다.
+        let c = line.x + galley.pos_from_cursor(egui::text::CCursor::new(5)).min.x;
+        assert!(
+            (at.x + hint.size().x - c).abs() < 0.5,
+            "{} / {c}",
+            at.x + hint.size().x
+        );
         drop(harness);
         remove_project(&dir);
     }
@@ -10008,6 +10242,22 @@ third"
         );
         harness.state_mut().settings.git_blame = true;
         wait(&mut harness, 1, "작성자, 방금 · 회원 화면");
+        // 바뀐 것이 없으면 상태를 다시 읽어도 blame을 다시 묻지 않고, 커밋 제목만 바뀌어도 다시 묻는다.
+        let generation = harness.state().git.generation();
+        let refreshes = harness.state().git.refreshes();
+        harness.state_mut().git.request_refresh();
+        for _ in 0..400 {
+            harness.run_ok();
+            if harness.state().git.refreshes() > refreshes {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(harness.state().git.refreshes() > refreshes);
+        assert_eq!(harness.state().git.generation(), generation);
+        git(&dir, &["commit", "-q", "--amend", "-m", "새 제목"]);
+        harness.state_mut().git.request_refresh();
+        wait(&mut harness, 1, "새 제목");
         drop(harness);
         remove_project(&dir);
     }
