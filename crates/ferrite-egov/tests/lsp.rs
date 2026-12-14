@@ -1128,3 +1128,110 @@ fn 화면의_요청_주소와_redirect에서_그_요청을_처리하는_컨트�
     drop(lsp);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_보인다() {
+    use ferrite_lsp::features::{parse_call_items, parse_calls};
+    use serde_json::json;
+
+    let root = project("pagecalls");
+    let java_dir = root.join("src/main/java/egov/member");
+    fs::create_dir_all(&java_dir).unwrap();
+    let controller = java_dir.join("MemberController.java");
+    let controller_text = "package egov.member;\n\n@Controller\npublic class MemberController {\n    @RequestMapping(\"/member/list.do\")\n    public String list() {\n        return helper();\n    }\n\n    @RequestMapping(\"/member/{id}.do\")\n    public String view() {\n        return \"member/view\";\n    }\n\n    private String helper() {\n        return \"member/list\";\n    }\n}\n";
+    fs::write(&controller, controller_text).unwrap();
+    fs::write(
+        java_dir.join("BoardController.java"),
+        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public String list() {\n        return \"board/list\";\n    }\n}\n",
+    )
+    .unwrap();
+    let web = root.join("src/main/webapp/WEB-INF/jsp");
+    let write = |path: &str, text: &str| {
+        let file = web.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        file
+    };
+    // 두 번 쓰는 화면, 주석에만 있는 화면, 어느 컨트롤러인지 모르는 상대 주소, 다른 컨트롤러.
+    write(
+        "main.jsp",
+        "<h1>회원</h1>\n<a href=\"<c:url value='/member/list.do'/>\">목록</a>\n<script>\n$.get('/member/list.do?page=' + p);\n</script>\n",
+    );
+    write("old.jsp", "<%-- <a href=\"/member/list.do\"> --%>\n");
+    write("vague.jsp", "<a href=\"list.do\">목록</a>\n");
+    write("board/list.jsp", "<a href=\"/board/list.do\">게시판</a>\n");
+    let member = write("member/view.jsp", "<a href=\"/member/7.do\">7</a>\n");
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    // jdt.ls가 만든 항목의 모양: `range`는 메서드 전체, `selectionRange`는 이름이 아니라 그 안의 호출 자리.
+    let item = |needle: &str, kind: u8| {
+        let lines: Vec<&str> = controller_text.lines().collect();
+        let name = lines.iter().position(|l| l.contains(needle)).unwrap();
+        let at = |line: usize, character: usize| json!({ "line": line, "character": character });
+        // 클래스(kind 5)의 범위는 파일 끝까지다.
+        let range = match kind {
+            5 => json!({ "start": at(2, 0), "end": at(lines.len() - 1, 1) }),
+            _ => json!({ "start": at(name - 1, 4), "end": at(name + 2, 5) }),
+        };
+        json!({
+            "name": needle, "kind": kind, "range": range,
+            "selectionRange": { "start": at(name + 1, 15), "end": at(name + 1, 21) },
+            "uri": ferrite_lsp::uri::path_to_uri(&controller).unwrap(),
+        })
+    };
+    let ask = |lsp: &mut LanguageServer, item: serde_json::Value| {
+        assert_eq!(parse_call_items(&json!([item])).len(), 1);
+        let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": item }));
+        parse_calls(&response(lsp, id), true)
+    };
+    let callers = |lsp: &mut LanguageServer, needle: &str| ask(lsp, item(needle, 6));
+    let shown = |found: Vec<(
+        ferrite_lsp::features::CallItem,
+        ferrite_lsp::features::Target,
+    )>| {
+        found
+            .into_iter()
+            .map(|(item, jump)| {
+                let line = jump.range.start.line + 1;
+                format!("{}:{line} {}", item.name, item.detail)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shown(callers(&mut lsp, "list()")),
+        ["main.jsp:2 /member/list.do 외 1곳"]
+    );
+    // 똑같은 매핑이 있는 `/member/list.do`는 `/{id}.do`의 것이 아니다.
+    assert_eq!(
+        shown(callers(&mut lsp, "view()")),
+        ["view.jsp:1 /member/7.do"]
+    );
+    assert!(
+        callers(&mut lsp, "String helper()").is_empty(),
+        "매핑 없는 메서드"
+    );
+    assert!(
+        ask(&mut lsp, item("class MemberController", 5)).is_empty(),
+        "필드 초기값에서 부른 클래스"
+    );
+    // 화면을 더 펼치면 끝이다.
+    let page = callers(&mut lsp, "view()").remove(0).0;
+    let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": page.raw }));
+    assert!(parse_calls(&response(&lsp, id), true).is_empty());
+    // 열어서 고치는 중이면 저장하지 않은 내용을 본다.
+    lsp.did_open(&member, "jsp", 1, "<a href=\"/member/list.do\">목록</a>\n");
+    assert!(callers(&mut lsp, "view()").is_empty());
+    assert_eq!(
+        shown(callers(&mut lsp, "list()")),
+        [
+            "main.jsp:2 /member/list.do 외 1곳",
+            "view.jsp:1 /member/list.do"
+        ]
+    );
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}

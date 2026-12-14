@@ -1,5 +1,9 @@
 //! 화면(JSP)과 `redirect:`·`forward:`에 적은 요청 주소를 컨트롤러의 요청 매핑과 맞춘다.
 
+use std::ops::Range;
+
+use ferrite_core::jsp;
+
 /// 주소와 매핑이 맞은 정도. 앞의 것이 더 잘 맞은 것이다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
@@ -21,10 +25,44 @@ pub struct Address {
     absolute: bool,
 }
 
-/// 커서가 든 주소. 따옴표·빈칸·꺾쇠로 끊으므로 속성값, 스크립트 문자열, `<%= … %>` 뒤가 모두 된다.
+/// 주소를 끊는 글자. 그래서 속성값, 스크립트 문자열, `<%= … %>` 뒤가 모두 된다.
+fn ends(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>')
+}
+
+/// 화면에서 쓰는 주소 모두와 그 바이트 범위. 본문의 글과 태그 이름(`</list>`)은 주소가 아니므로 따옴표 안,
+/// `<%= … %>` 뒤, 따옴표 없는 속성값만 본다. JSP 주석은 뺀다(HTML 주석은 옛 스크립트를 감싸는 데 쓰여 본다).
+pub fn addresses(text: &str) -> Vec<(Address, Range<usize>)> {
+    let comments: Vec<Range<usize>> = jsp::regions(text)
+        .into_iter()
+        .filter(|r| r.kind == jsp::Kind::Comment)
+        .map(|r| r.range)
+        .collect();
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut before = ' ';
+    for (end, next) in text.char_indices().chain([(text.len(), ' ')]) {
+        if !ends(next) {
+            continue;
+        }
+        let token = &text[start..end];
+        if (matches!(before, '"' | '\'' | '`')
+            || text[..start].ends_with("%>")
+            || token.contains('='))
+            && !comments.iter().any(|c| c.contains(&start))
+            && let Some(address) = parse(token)
+        {
+            found.push((address, start..end));
+        }
+        start = end + next.len_utf8();
+        before = next;
+    }
+    found
+}
+
+/// 커서가 든 주소.
 pub fn address_at(text: &str, offset: usize) -> Option<Address> {
     let offset = offset.min(text.len());
-    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
     let start = text[..offset].rfind(ends).map_or(0, |i| {
         i + text[i..].chars().next().map_or(0, char::len_utf8)
     });
@@ -193,6 +231,24 @@ mod tests {
             rank("'회원/목|록.do'", "/회원/목록.do"),
             Some(Rank::Relative),
             "한글 주소"
+        );
+    }
+
+    #[test]
+    fn 화면에서_쓰는_주소만_모으고_본문의_글과_jsp_주석은_뺀다() {
+        let text = "<%-- <a href='/old.do'> --%>\n<form action=\"<c:url value='/member/save.do'/>\">\n\
+                    <a href=<%= ctx %>/a/b.do>회원/목록 /plain/text.do</a></form>\n\
+                    <a href=/bare/x.do></a><script>$.get('/member/list.do?page=' + p);</script>";
+        let found = addresses(text);
+        let found: Vec<&str> = found.iter().map(|(_, at)| &text[at.clone()]).collect();
+        assert_eq!(
+            found,
+            [
+                "/member/save.do",
+                "/a/b.do",
+                "href=/bare/x.do",
+                "/member/list.do?page="
+            ]
         );
     }
 }

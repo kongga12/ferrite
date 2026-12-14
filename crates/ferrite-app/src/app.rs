@@ -3191,7 +3191,7 @@ impl FerriteApp {
             self.status = "언어 서버가 준비되지 않았습니다".into();
             return;
         }
-        // egov 서버는 매퍼 문장만 안다. jdt.ls 없이 받은 답을 다인 것처럼 보이지 않는다.
+        // egov 서버는 매퍼 문장과 화면만 안다. jdt.ls 없이 받은 답을 다인 것처럼 보이지 않는다.
         if java && !asked.iter().any(|(server, _)| *server == JDTLS) {
             self.status = "jdt.ls가 준비되지 않아 Java끼리의 호출은 빠졌습니다".into();
         }
@@ -8707,7 +8707,9 @@ third"
         )
         .unwrap();
         for (file, text) in sources {
-            fs::write(src.join(file), text).unwrap();
+            let file = src.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
         }
         let root = project.clone();
         let mut harness = harness_builder()
@@ -8791,9 +8793,10 @@ third"
 
     #[test]
     #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
-    fn jdtls로_주입과_인터페이스를_거친_호출을_controller에서_매퍼_sql까지_잇는다() {
+    fn jdtls로_주입과_인터페이스를_거친_호출을_화면에서_매퍼_sql까지_잇는다() {
         // egov 모양: Controller → Service(인터페이스) → ServiceImpl → Mapper(인터페이스). 필드는 주입이라 값을
-        // 넣는 코드가 없다(어노테이션은 이름만 같은 것으로 둔다). Mapper 아래의 SQL은 내장 egov 서버가 잇는다.
+        // 넣는 코드가 없다(어노테이션은 이름만 같은 것으로 둔다). Mapper 아래의 SQL과 Controller 위의 화면은
+        // 내장 egov 서버가 잇는다.
         // 시험 실행 파일은 그 서버가 되지 못해 단독 실행 파일을 쓴다.
         assert!(
             ferrite_lsp::client::find_program("ferrite-egov-ls").is_some(),
@@ -8809,6 +8812,18 @@ third"
                 (
                     "Autowired.java",
                     "package demo;\n\npublic @interface Autowired {\n}\n",
+                ),
+                (
+                    "Controller.java",
+                    "package demo;\n\npublic @interface Controller {\n}\n",
+                ),
+                (
+                    "RequestMapping.java",
+                    "package demo;\n\npublic @interface RequestMapping {\n    String value();\n}\n",
+                ),
+                (
+                    "../../webapp/WEB-INF/jsp/main.jsp",
+                    "<h1>회원</h1>\n<a href=\"<c:url value='/member/list.do'/>\">목록</a>\n",
                 ),
                 (
                     "MemberMapper.java",
@@ -8828,7 +8843,7 @@ third"
                 ),
                 (
                     "MemberController.java",
-                    "package demo;\n\npublic class MemberController {\n    @Autowired\n    private MemberService memberService;\n\n    public int list() {\n        return memberService.total();\n    }\n}\n",
+                    "package demo;\n\n@Controller\npublic class MemberController {\n    @Autowired\n    private MemberService memberService;\n\n    @RequestMapping(\"/member/list.do\")\n    public int list() {\n        return memberService.total();\n    }\n}\n",
                 ),
             ],
         );
@@ -8846,7 +8861,7 @@ third"
         // 위에서 아래로: 인터페이스의 total 아래에 구현의 total이 이어진다.
         let controller = src.join("MemberController.java");
         let down = ["list", "total", "total", "selectCount", "selectCount"];
-        expect_calls(&mut harness, (&controller, 6, 16), true, &down);
+        expect_calls(&mut harness, (&controller, 8, 16), true, &down);
         // 마지막은 XML 문장이다. SQL이 옆에 보이고, 누르면 그 문장으로 간다.
         harness.get_by_label("SELECT COUNT(*) FROM TB_MEMBER");
         harness.get_by_label("selectCount").click();
@@ -8857,9 +8872,14 @@ third"
         };
         let sql = "Member_SQL.xml".to_owned();
         assert!(run_until_slow(&mut harness, |app| at(app) == (sql.clone(), 1)));
-        // SQL 안에서 열면 거꾸로 Controller까지 올라간다(XML은 egov 서버, 그 위 Java는 jdt.ls).
-        let up = ["selectCount", "selectCount", "total", "list"];
+        // SQL 안에서 열면 거꾸로 화면까지 올라간다(XML과 화면은 egov 서버, 사이의 Java는 jdt.ls).
+        let up = ["selectCount", "selectCount", "total", "list", "main.jsp"];
         expect_calls(&mut harness, (&src.join(&sql), 2, 8), false, &up);
+        // 쓰는 주소가 옆에 보이고, 누르면 그 줄로 간다.
+        harness.get_by_label("/member/list.do");
+        harness.get_by_label("main.jsp").click();
+        let page = "main.jsp".to_owned();
+        assert!(run_until_slow(&mut harness, |app| at(app) == (page.clone(), 1)));
         drop(harness);
         clean();
     }
