@@ -25,6 +25,7 @@ use crate::jsp;
 use crate::mapper::{self, Aliases, Context, Dialect, Finding, Index, Kind, Severity};
 use crate::spring::{self, Config};
 use crate::taglib::{self, Library, Site, Tld};
+use crate::url;
 use crate::web;
 
 const ENCODING: PositionEncoding = PositionEncoding::Utf16;
@@ -467,14 +468,56 @@ impl Server {
             return Value::Null;
         };
         let offset = rope.char_to_byte(from_lsp(rope, position, ENCODING));
+        let text = rope.to_string();
         let targets = if is_jsp(&path) {
-            self.jsp_targets(&path, &rope.to_string(), offset)
+            let included = self.jsp_targets(&path, &text, offset);
+            if included.is_empty() {
+                return self.handlers(url::address_at(&text, offset));
+            }
+            included
         } else if is_java(&path) {
-            self.java_targets(&rope.to_string(), offset)
+            // `return "redirect:/member/list.do";`
+            if let Some(Target::StatementId(value)) = java::target_at(&text, offset)
+                && (value.starts_with("redirect:") || value.starts_with("forward:"))
+            {
+                return self.handlers(url::parse(&value));
+            }
+            self.java_targets(&text, offset)
         } else {
             self.xml_targets(&path, offset)
         };
         self.locations(targets)
+    }
+
+    /// 이 주소의 요청을 처리하는 컨트롤러 메서드들. 가장 잘 맞은 단계의 것만 준다(똑같은 매핑이 있으면 경로
+    /// 변수로 맞는 것은 빼고). 없으면 null.
+    fn handlers(&self, address: Option<url::Address>) -> Value {
+        let Some(address) = address else {
+            return Value::Null;
+        };
+        let mut found: Vec<(url::Rank, &PathBuf, lsp_types::Range)> = Vec::new();
+        for (path, file) in &self.java {
+            for endpoint in file.types.iter().flat_map(|t| &t.endpoints) {
+                if let Some(rank) = address.matches(&endpoint.path) {
+                    found.push((rank, path, endpoint.location));
+                }
+            }
+        }
+        found.sort_by_key(|(rank, path, at)| (*rank, *path, at.start.line));
+        // 한 메서드에 경로가 여럿이면 자리가 같다.
+        found.dedup();
+        let best = found.first().map(|(rank, ..)| *rank);
+        let locations: Vec<Value> = found
+            .into_iter()
+            .take_while(|(rank, ..)| Some(*rank) == best)
+            .filter_map(|(_, path, range)| {
+                Some(json!({ "uri": path_to_uri(path).ok()?, "range": range }))
+            })
+            .collect();
+        match locations.is_empty() {
+            true => Value::Null,
+            false => Value::Array(locations),
+        }
     }
 
     /// Mapper 인터페이스 메서드(선언이나 부르는 자리)의 XML 문장. 그 밖(DAO 문자열 id, 뷰 이름)은 정의 이동이다.
