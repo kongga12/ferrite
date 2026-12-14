@@ -1488,6 +1488,22 @@ impl FerriteApp {
             Command::FindNext => self.run_find_action(FindAction::Next),
             Command::FindPrevious => self.run_find_action(FindAction::Prev),
             Command::GotoLine => self.open_goto_line(),
+            Command::AddNextOccurrence | Command::AddCursorBelow | Command::AddCursorAbove => {
+                let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+                    return;
+                };
+                let added = match command {
+                    Command::AddNextOccurrence => doc.buffer.add_next_occurrence(),
+                    _ => doc
+                        .buffer
+                        .add_cursor_vertical(command == Command::AddCursorBelow),
+                };
+                if added {
+                    doc.view.reveal_cursor();
+                } else {
+                    self.status = "커서를 더할 곳이 없습니다".into();
+                }
+            }
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
                 self.bookmark_command(command);
             }
@@ -3412,6 +3428,9 @@ impl FerriteApp {
                         Command::Unfold,
                         Command::FoldAll,
                         Command::UnfoldAll,
+                        Command::AddNextOccurrence,
+                        Command::AddCursorBelow,
+                        Command::AddCursorAbove,
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
@@ -4435,8 +4454,14 @@ impl FerriteApp {
                 Some((_, ServerState::Ready))
             ) || (l == Lang::Xml && !self.schema.tables().is_empty())
         });
+        // 커서가 여럿이면 자동 완성을 띄우지 않는다(고른 것은 주 커서에만 들어간다).
+        let single = self.docs[i].buffer.extra_selections().is_empty();
+        if !single {
+            self.completion = None;
+        }
         if frame.focused
             && server_ready
+            && single
             && let (Some(lang), Some(last)) = (lang, frame.typed.chars().last())
         {
             let pos = self.docs[i].buffer.selection().head;
@@ -7660,6 +7685,12 @@ mod tests {
         caret(&mut harness, 5);
         fold(&mut harness, false);
         assert_eq!((folds(&harness), line(&harness)), (vec![1, 7], 1));
+        // 더 둔 커서가 숨은 줄(f 안, class 안)에 있어도 그것을 품은 class를 편다. g는 그대로 접혀 있다.
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.toggle_cursor(buffer.line_start(3));
+        buffer.toggle_cursor(0);
+        harness.run_ok();
+        assert_eq!(folds(&harness), [7]);
         drop(harness);
         remove_project(&dir);
     }
@@ -7714,6 +7745,93 @@ mod tests {
         assert!(folds(&harness).is_empty());
         press(&mut harness, ctrl_alt, Key::CloseBracket);
         assert_eq!(harness.state().status, "접힌 블록이 없습니다");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 같은_단어를_고르고_alt_클릭으로_커서를_더해_한꺼번에_고친다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("multi-cursor"));
+        let file = dir.join("a.txt");
+        fs::write(&file, "foo = 1\nfoo = 2\nbar\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file.clone());
+        harness.run_ok();
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_ok();
+        let text = |h: &Harness<'_, FerriteApp>| h.state().docs[0].buffer.text();
+        let cursors = |h: &Harness<'_, FerriteApp>| {
+            let mut spans: Vec<_> = h.state().docs[0]
+                .buffer
+                .selections()
+                .map(|s| (s.range().start, s.range().end))
+                .collect();
+            spans.sort_unstable();
+            spans
+        };
+        let press = |h: &mut Harness<'_, FerriteApp>, modifiers: Modifiers, key: Key| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_ok();
+        };
+        // Ctrl+D로 foo 둘을 고르고(셋째는 없다고 알린다) 한꺼번에 바꾼다.
+        press(&mut harness, Modifiers::COMMAND, Key::D);
+        press(&mut harness, Modifiers::COMMAND, Key::D);
+        assert_eq!(cursors(&harness), [(0, 3), (8, 11)]);
+        press(&mut harness, Modifiers::COMMAND, Key::D);
+        assert_eq!(harness.state().status, "커서를 더할 곳이 없습니다");
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("qux");
+        harness.run_ok();
+        assert_eq!(text(&harness), "qux = 1\nqux = 2\nbar\n");
+        assert_eq!(cursors(&harness), [(3, 3), (11, 11)]);
+        // Alt+클릭으로 셋째 줄 끝(bar 뒤)에 하나 더 두고 함께 친다.
+        let rect = harness.get_by_role(Role::MultilineTextInput).rect();
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let (row, char_width) = harness
+            .ctx
+            .fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, ' ')));
+        let left = rect.min.x + editor_view::text_left(&harness.ctx, 4);
+        let pos = egui::pos2(left + char_width * 3.1, rect.min.y + row * 2.5);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::ALT,
+            });
+            harness.run_ok();
+        }
+        assert_eq!(cursors(&harness), [(3, 3), (11, 11), (19, 19)]);
+        harness.get_by_role(Role::MultilineTextInput).type_text("!");
+        harness.run_ok();
+        assert_eq!(text(&harness), "qux! = 1\nqux! = 2\nbar!\n");
+        // Esc로 주 커서(마지막에 더한 것) 하나로 돌아간다.
+        press(&mut harness, Modifiers::NONE, Key::Escape);
+        assert_eq!(cursors(&harness), [(22, 22)]);
+        harness.get_by_role(Role::MultilineTextInput).type_text("?");
+        harness.run_ok();
+        assert_eq!(text(&harness), "qux! = 1\nqux! = 2\nbar!?\n");
+        // 위 줄에 커서를 하나씩 더해 함께 지운다.
+        press(
+            &mut harness,
+            Modifiers::COMMAND.plus(Modifiers::ALT),
+            Key::ArrowUp,
+        );
+        press(
+            &mut harness,
+            Modifiers::COMMAND.plus(Modifiers::ALT),
+            Key::ArrowUp,
+        );
+        assert_eq!(cursors(&harness).len(), 3);
+        press(&mut harness, Modifiers::NONE, Key::Backspace);
+        assert_eq!(text(&harness), "qux!= 1\nqux!= 2\nbar!\n");
+        // 다른 곳을 그냥 누르면 커서 하나.
+        click_gutter(&mut harness, 0, false);
         drop(harness);
         remove_project(&dir);
     }

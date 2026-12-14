@@ -89,6 +89,13 @@ enum EditKind {
 pub struct Buffer {
     rope: Rope,
     selection: Selection,
+    /// 주 커서 말고 더 둔 커서들(겹치지 않음). 여러 커서를 다루는 명령([`Buffer::each`])만 남기고,
+    /// 다른 이동·편집은 비운다.
+    extra: Vec<Selection>,
+    /// [`Buffer::each`]가 이미 처리한 커서의 자리. 남은 커서의 편집을 따라 옮긴다.
+    track: Vec<usize>,
+    /// 여러 커서가 한 편집이 끝난 되돌리기 목록의 길이(이어 치면 한 단위로 묶는다).
+    multi_undo: Option<usize>,
     /// 위·아래 이동 중 유지할 열. 짧은 줄을 지나도 원래 열로 돌아오게 한다.
     preferred_col: Option<usize>,
     undo: Vec<Transaction>,
@@ -110,6 +117,9 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             selection: Selection::default(),
+            extra: Vec::new(),
+            track: Vec::new(),
+            multi_undo: None,
             preferred_col: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -319,8 +329,241 @@ impl Buffer {
         None
     }
 
+    /// 고른 글. 커서가 여럿이면 고른 곳마다의 글을 문서 순서대로 줄로 나눠 잇는다.
     pub fn selected_text(&self) -> String {
-        self.rope.slice(self.selection.range()).to_string()
+        if self.extra.is_empty() {
+            return self.rope.slice(self.selection.range()).to_string();
+        }
+        let mut all: Vec<Range<usize>> = self.selections().map(Selection::range).collect();
+        all.sort_by_key(|r| r.start);
+        let texts: Vec<String> = all
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| self.rope.slice(r).to_string())
+            .collect();
+        texts.join("\n")
+    }
+
+    // ---------------------------------------------------------------- 여러 커서
+
+    /// 주 커서와 더 둔 커서 모두(주 커서가 먼저).
+    pub fn selections(&self) -> impl Iterator<Item = Selection> + '_ {
+        std::iter::once(self.selection).chain(self.extra.iter().copied())
+    }
+
+    /// 주 커서 말고 더 둔 커서들.
+    pub fn extra_selections(&self) -> &[Selection] {
+        &self.extra
+    }
+
+    /// 커서를 주 커서 하나로 줄인다.
+    pub fn clear_extra(&mut self) {
+        self.extra.clear();
+    }
+
+    /// 그 자리에 커서를 더하고 주 커서로 삼는다. 이미 그 자리에 커서(고른 글 없음)가 있으면 뺀다(하나뿐이면 둔다).
+    pub fn toggle_cursor(&mut self, pos: usize) {
+        let caret = Selection::caret(pos.min(self.len_chars()));
+        if let Some(i) = self.extra.iter().position(|s| *s == caret) {
+            self.extra.remove(i);
+        } else if self.selection == caret {
+            if let Some(other) = self.extra.pop() {
+                self.selection = other;
+            }
+        } else {
+            self.extra.push(self.selection);
+            self.selection = caret;
+            self.merge_cursors();
+        }
+        self.preferred_col = None;
+        self.last_edit = None;
+    }
+
+    /// 가장 아래(`down`)나 위 커서의 다음 줄 같은 열에 커서를 더해 주 커서로 삼는다. 줄이 없으면 false.
+    pub fn add_cursor_vertical(&mut self, down: bool) -> bool {
+        let edge = self
+            .selections()
+            .map(|s| self.pos_to_line_col(s.head))
+            .max_by_key(|&(line, _)| {
+                if down {
+                    line as isize
+                } else {
+                    -(line as isize)
+                }
+            });
+        let Some((line, col)) = edge else {
+            return false;
+        };
+        let next = if down {
+            Some(line + 1).filter(|&l| l < self.line_count())
+        } else {
+            line.checked_sub(1)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        let pos = self.line_col_to_pos(next, col);
+        self.extra.push(self.selection);
+        self.selection = Selection::caret(pos);
+        self.merge_cursors();
+        self.preferred_col = None;
+        self.last_edit = None;
+        true
+    }
+
+    /// 고른 글과 같은 다음 곳을 골라 커서를 더한다(끝에 닿으면 처음부터, 대소문자 구분). 고른 글이 없으면
+    /// 커서의 단어를 고른다. 더 없으면 false.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        if self.selection.is_empty() {
+            let head = self.selection.head;
+            // 단어 바로 뒤의 커서는 그 앞 단어로 본다.
+            let on_word = |pos: usize| self.rope.get_char(pos).is_some_and(|c| char_class(c) == 1);
+            let at = if !on_word(head) && head > 0 && on_word(head - 1) {
+                head - 1
+            } else {
+                head
+            };
+            let extra = std::mem::take(&mut self.extra);
+            self.select_word_at(at);
+            self.extra = extra;
+            self.merge_cursors();
+            return !self.selection.is_empty();
+        }
+        let range = self.selection.range();
+        let needle = self.rope.slice(range.clone()).to_string();
+        let text = self.text();
+        let taken: Vec<usize> = self.selections().map(|s| s.range().start).collect();
+        let from = self.rope.char_to_byte(range.end);
+        let found = text[from..]
+            .match_indices(&needle)
+            .map(|(i, _)| from + i)
+            .chain(text[..from].match_indices(&needle).map(|(i, _)| i))
+            .map(|byte| self.rope.byte_to_char(byte))
+            .find(|start| !taken.contains(start));
+        let Some(start) = found else {
+            return false;
+        };
+        self.extra.push(self.selection);
+        self.selection = Selection {
+            anchor: start,
+            head: start + needle.chars().count(),
+        };
+        self.merge_cursors();
+        self.preferred_col = None;
+        self.last_edit = None;
+        true
+    }
+
+    /// 겹치거나 맞닿은(하나가 빈 선택이면) 커서를 합친다. 합친 것에 주 커서가 들었으면 주 커서가 된다.
+    fn merge_cursors(&mut self) {
+        if self.extra.is_empty() {
+            return;
+        }
+        let mut all: Vec<(Selection, bool)> = std::iter::once((self.selection, true))
+            .chain(self.extra.drain(..).map(|s| (s, false)))
+            .collect();
+        all.sort_by_key(|(s, _)| (s.range().start, s.range().end));
+        let mut merged: Vec<(Selection, bool)> = Vec::new();
+        for (sel, primary) in all {
+            let touches = |last: Selection| {
+                let (a, b) = (last.range(), sel.range());
+                b.start < a.end || (b.start == a.end && (a.is_empty() || b.is_empty()))
+            };
+            match merged.last_mut() {
+                Some((last, flag)) if touches(*last) => {
+                    let (start, end) = (last.range().start, last.range().end.max(sel.range().end));
+                    let kept = if primary { sel } else { *last };
+                    *last = if kept.head < kept.anchor {
+                        Selection {
+                            anchor: end,
+                            head: start,
+                        }
+                    } else {
+                        Selection {
+                            anchor: start,
+                            head: end,
+                        }
+                    };
+                    *flag |= primary;
+                }
+                _ => merged.push((sel, primary)),
+            }
+        }
+        for (sel, primary) in merged {
+            if primary {
+                self.selection = sel;
+            } else {
+                self.extra.push(sel);
+            }
+        }
+    }
+
+    /// 커서마다 한 번씩 `f`(커서 하나를 다루는 명령과 문서 순서의 번호)를 돌린다. 아래 커서부터 돌려 위
+    /// 커서의 자리가 바뀌지 않게 하고, 먼저 끝난 커서의 자리는 위쪽 편집을 따라 옮긴다. 편집은 한 번에
+    /// 되돌리고, 이어 치면 커서 하나처럼 묶는다.
+    fn each(&mut self, mut f: impl FnMut(&mut Self, usize)) {
+        let undo_before = self.undo.len();
+        let prior = self.last_edit;
+        let before = self.selection;
+        let mut order: Vec<(Selection, bool)> = std::iter::once((self.selection, true))
+            .chain(
+                std::mem::take(&mut self.extra)
+                    .into_iter()
+                    .map(|s| (s, false)),
+            )
+            .collect();
+        order.sort_by_key(|(s, _)| std::cmp::Reverse(s.range().start));
+        let count = order.len();
+        let mut last = None;
+        self.track.clear();
+        for (i, (sel, _)) in order.iter().enumerate() {
+            self.selection = *sel;
+            self.preferred_col = None;
+            self.last_edit = None;
+            f(self, count - 1 - i);
+            last = self.last_edit;
+            self.track.push(self.selection.anchor);
+            self.track.push(self.selection.head);
+        }
+        let track = std::mem::take(&mut self.track);
+        for (i, (_, primary)) in order.iter().enumerate() {
+            let sel = Selection {
+                anchor: track[2 * i],
+                head: track[2 * i + 1],
+            };
+            if *primary {
+                self.selection = sel;
+            } else {
+                self.extra.push(sel);
+            }
+        }
+        self.merge_cursors();
+        self.preferred_col = None;
+        self.last_edit = last;
+
+        let parts = self.undo.split_off(undo_before);
+        let Some(revision) = parts.last().map(|t| t.revision) else {
+            return;
+        };
+        let changes: Vec<Change> = parts.into_iter().flat_map(|t| t.changes).collect();
+        let joins = match (prior, last) {
+            (Some((a, at)), Some((b, now))) => a == b && now.duration_since(at) <= MERGE_WINDOW,
+            _ => false,
+        } && self.multi_undo == Some(undo_before);
+        match self.undo.last_mut() {
+            Some(prev) if joins => {
+                prev.changes.extend(changes);
+                prev.after = self.selection;
+                prev.revision = revision;
+            }
+            _ => self.undo.push(Transaction {
+                changes,
+                before,
+                after: self.selection,
+                revision,
+            }),
+        }
+        self.multi_undo = Some(self.undo.len());
     }
 
     // ---------------------------------------------------------------- 이동
@@ -331,6 +574,7 @@ impl Buffer {
             anchor: selection.anchor.min(len),
             head: selection.head.min(len),
         };
+        self.extra.clear();
         self.preferred_col = None;
         self.last_edit = None;
     }
@@ -375,6 +619,9 @@ impl Buffer {
     }
 
     pub fn move_left(&mut self, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_left(extend));
+        }
         let sel = self.selection;
         if !extend && !sel.is_empty() {
             self.move_to(sel.range().start, false);
@@ -384,6 +631,9 @@ impl Buffer {
     }
 
     pub fn move_right(&mut self, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_right(extend));
+        }
         let sel = self.selection;
         if !extend && !sel.is_empty() {
             self.move_to(sel.range().end, false);
@@ -394,6 +644,9 @@ impl Buffer {
 
     /// `lines`만큼 위(음수)·아래(양수)로 이동한다. 첫 줄 위는 문서 처음, 마지막 줄 아래는 문서 끝이다.
     pub fn move_vertical(&mut self, lines: isize, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_vertical(lines, extend));
+        }
         let (line, col) = self.pos_to_line_col(self.selection.head);
         let col = self.preferred_col.unwrap_or(col);
         let target = line as isize + lines;
@@ -410,6 +663,9 @@ impl Buffer {
 
     /// 스마트 Home: 첫 비공백 문자로, 이미 거기 있으면 줄 처음으로.
     pub fn move_line_start(&mut self, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_line_start(extend));
+        }
         let (line, col) = self.pos_to_line_col(self.selection.head);
         let first = self
             .rope
@@ -423,11 +679,17 @@ impl Buffer {
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_line_end(extend));
+        }
         let line = self.rope.char_to_line(self.selection.head);
         self.move_to(self.line_start(line) + self.line_len(line), extend);
     }
 
     pub fn move_word(&mut self, forward: bool, extend: bool) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.move_word(forward, extend));
+        }
         let head = self.selection.head;
         let pos = if forward {
             self.word_end_after(head)
@@ -481,8 +743,14 @@ impl Buffer {
 
     // ---------------------------------------------------------------- 편집
 
-    /// 선택 영역을 `text`로 바꾼다(타이핑, 붙여넣기).
+    /// 선택 영역을 `text`로 바꾼다(타이핑, 붙여넣기). 커서가 여럿이고 줄 수가 커서 수와 같으면(여러 커서로
+    /// 복사한 것 등) 문서 순서대로 한 줄씩 나눠 넣는다.
     pub fn insert(&mut self, text: &str, now: Instant) {
+        if !self.extra.is_empty() {
+            let parts: Vec<&str> = text.split('\n').collect();
+            let split = parts.len() == self.extra.len() + 1;
+            return self.each(|b, i| b.insert(if split { parts[i] } else { text }, now));
+        }
         let range = self.selection.range();
         let typed_char = range.is_empty() && text.chars().count() == 1 && text != "\n";
         let kind = if typed_char {
@@ -496,6 +764,9 @@ impl Buffer {
 
     /// 줄바꿈과 함께 현재 줄의 들여쓰기(커서 앞부분까지)를 이어 쓴다.
     pub fn newline(&mut self, now: Instant) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.newline(now));
+        }
         let (line, col) = self.pos_to_line_col(self.selection.range().start);
         let indent: String = self
             .rope
@@ -508,6 +779,9 @@ impl Buffer {
     }
 
     pub fn backspace(&mut self, now: Instant) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.backspace(now));
+        }
         let sel = self.selection;
         if !sel.is_empty() {
             self.delete_selection(now);
@@ -523,6 +797,9 @@ impl Buffer {
     }
 
     pub fn delete_forward(&mut self, now: Instant) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.delete_forward(now));
+        }
         let sel = self.selection;
         if !sel.is_empty() {
             self.delete_selection(now);
@@ -537,6 +814,9 @@ impl Buffer {
     }
 
     pub fn delete_word_back(&mut self, now: Instant) {
+        if !self.extra.is_empty() {
+            return self.each(|b, _| b.delete_word_back(now));
+        }
         let sel = self.selection;
         if !sel.is_empty() {
             self.delete_selection(now);
@@ -557,7 +837,13 @@ impl Buffer {
     /// 선택 영역을 잘라낸 텍스트를 돌려준다. 선택이 없으면 빈 문자열.
     pub fn cut(&mut self, now: Instant) -> String {
         let text = self.selected_text();
-        if !text.is_empty() {
+        if !self.extra.is_empty() && !text.is_empty() {
+            self.each(|b, _| {
+                if !b.selection.is_empty() {
+                    b.delete_selection(now);
+                }
+            });
+        } else if !text.is_empty() {
             self.delete_selection(now);
         }
         text
@@ -806,6 +1092,7 @@ impl Buffer {
             self.apply_change(c.start, c.start + c.inserted.chars().count(), &c.removed);
         }
         self.selection = tx.before;
+        self.extra.clear();
         self.preferred_col = None;
         self.last_edit = None;
         self.redo.push(tx);
@@ -820,6 +1107,7 @@ impl Buffer {
             self.apply_change(c.start, c.start + c.removed.chars().count(), &c.inserted);
         }
         self.selection = tx.after;
+        self.extra.clear();
         self.preferred_col = None;
         self.last_edit = None;
         self.undo.push(tx);
@@ -865,6 +1153,7 @@ impl Buffer {
             .map(|(r, text)| self.apply_change(r.start, r.end, text))
             .collect();
         self.selection = after;
+        self.extra.clear();
         self.preferred_col = None;
         self.redo.clear();
 
@@ -903,7 +1192,12 @@ impl Buffer {
         // 북마크·접은 줄: 앞은 그대로, 바뀐 곳 뒤는 늘고 준 만큼, 지운 곳 안이면 그 시작으로. 줄 처음에 넣은
         // 글(위에 새 줄)은 그 앞으로 들어가 원래 내용과 함께 내려간다.
         let inserted = text.chars().count();
-        for mark in self.marks.iter_mut().chain(&mut self.folds) {
+        for mark in self
+            .marks
+            .iter_mut()
+            .chain(&mut self.folds)
+            .chain(&mut self.track)
+        {
             if *mark >= end {
                 *mark = *mark + inserted - (end - start);
             } else if *mark > start {
@@ -1001,6 +1295,105 @@ const MAX_BRACKET_SCAN: usize = 20_000;
 
 #[cfg(test)]
 mod tests {
+    /// 주 커서와 더 둔 커서를 문서 순서대로 (시작, 끝).
+    fn spans(b: &Buffer) -> Vec<(usize, usize)> {
+        let mut spans: Vec<_> = b
+            .selections()
+            .map(|s| (s.range().start, s.range().end))
+            .collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    #[test]
+    fn 여러_커서로_한꺼번에_치고_지우고_한_번에_되돌린다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("ab\nab\nab\n");
+        b.move_to(1, false);
+        b.toggle_cursor(4);
+        b.toggle_cursor(7);
+        assert_eq!(spans(&b), [(1, 1), (4, 4), (7, 7)]);
+        assert_eq!(
+            b.selection(),
+            Selection::caret(7),
+            "마지막에 더한 것이 주 커서"
+        );
+        b.insert("x", now);
+        b.insert("y", now);
+        assert_eq!(b.text(), "axyb\naxyb\naxyb\n");
+        assert_eq!(spans(&b), [(3, 3), (8, 8), (13, 13)]);
+        b.backspace(now);
+        b.newline(now);
+        assert_eq!(b.text(), "ax\nb\nax\nb\nax\nb\n");
+        assert!(b.undo());
+        assert_eq!(b.text(), "axb\naxb\naxb\n", "줄바꿈은 따로");
+        assert!(b.undo());
+        assert_eq!(b.text(), "axyb\naxyb\naxyb\n", "지우기도 따로");
+        assert!(b.undo());
+        assert_eq!(b.text(), "ab\nab\nab\n", "이어 친 x·y는 한 번에");
+        assert!(b.extra_selections().is_empty(), "되돌리면 커서 하나");
+        assert!(b.redo());
+        assert_eq!(b.text(), "axyb\naxyb\naxyb\n");
+    }
+
+    #[test]
+    fn 같은_단어를_차례로_고르고_복사한_줄을_커서마다_나눠_붙인다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("foo = 1; foo2 = foo;\n");
+        b.move_to(3, false);
+        assert!(b.add_next_occurrence(), "단어 뒤의 커서는 그 단어");
+        assert_eq!(spans(&b), [(0, 3)]);
+        assert!(b.add_next_occurrence());
+        assert!(b.add_next_occurrence());
+        assert_eq!(spans(&b), [(0, 3), (9, 12), (16, 19)]);
+        assert!(!b.add_next_occurrence(), "더 없다");
+        b.insert("bar", now);
+        assert_eq!(b.text(), "bar = 1; bar2 = bar;\n");
+        // 커서마다 다른 글을 골라 복사하고, 같은 수의 커서에 한 줄씩 붙인다.
+        let mut b = Buffer::new("a1 b2\n\n\n");
+        b.move_to(0, false);
+        b.toggle_cursor(3);
+        b.move_right(true);
+        b.move_right(true);
+        assert_eq!(b.selected_text(), "a1\nb2");
+        assert_eq!(b.cut(now), "a1\nb2");
+        assert_eq!(b.text(), " \n\n\n");
+        b.move_to(b.line_start(1), false);
+        assert!(b.add_cursor_vertical(true));
+        b.insert("a1\nb2", now);
+        assert_eq!(b.text(), " \na1\nb2\n");
+        assert_eq!(b.text().matches("a1").count(), 1);
+    }
+
+    #[test]
+    fn 겹친_커서는_합치고_다른_명령과_이동은_커서_하나로_돌아간다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("abc\nde\n");
+        b.move_to(1, false);
+        b.toggle_cursor(2);
+        b.move_line_start(false);
+        assert_eq!(spans(&b), [(0, 0)], "같은 자리로 모이면 하나");
+        b.toggle_cursor(5);
+        b.move_line_end(true);
+        assert_eq!(spans(&b), [(0, 3), (5, 6)]);
+        assert!(b.add_cursor_vertical(true));
+        assert_eq!(spans(&b), [(0, 3), (5, 6), (7, 7)]);
+        assert!(!b.add_cursor_vertical(true), "마지막 줄 아래는 없다");
+        // 이미 있는 자리를 다시 누르면 뺀다.
+        b.toggle_cursor(7);
+        assert_eq!(spans(&b), [(0, 3), (5, 6)]);
+        // 한 줄 들여쓰기는 커서마다 넣고, 줄 복제 같은 다른 편집은 커서 하나로 돌아간다.
+        b.move_line_end(false);
+        b.indent("  ", now);
+        assert_eq!(b.text(), "abc  \nde  \n");
+        assert_eq!(b.selections().count(), 2);
+        b.duplicate_lines(true, now);
+        assert!(b.extra_selections().is_empty());
+        let mut b = Buffer::new("ab\n");
+        b.toggle_cursor(1);
+        b.move_to(0, false);
+        assert!(b.extra_selections().is_empty());
+    }
     #[test]
     fn 북마크는_편집과_되돌리기를_따라가고_지운_줄이면_다음_줄로_간다() {
         let now = Instant::now();

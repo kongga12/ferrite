@@ -37,6 +37,14 @@ pub fn fold_column_center(ctx: &egui::Context, line_count: usize) -> f32 {
     row * MARK_COLUMN + gutter_width(line_count, char_width) + char_width * FOLD_COLUMN / 2.0
 }
 
+/// 편집기 왼쪽 끝에서 글자가 시작하는 곳까지의 거리(시험이 글자를 누른다).
+#[cfg(test)]
+pub fn text_left(ctx: &egui::Context, line_count: usize) -> f32 {
+    let font = egui::TextStyle::Monospace.resolve(&ctx.global_style());
+    let char_width = ctx.fonts_mut(|f| f.glyph_width(&font, ' '));
+    fold_column_center(ctx, line_count) + char_width * FOLD_COLUMN / 2.0
+}
+
 /// 줄마다 (줄 안 바이트 범위, 색) 목록.
 pub type LineStyles = Vec<Vec<(Range<usize>, Color32)>>;
 
@@ -67,6 +75,8 @@ pub struct EditorState {
     center: bool,
     /// 줄마다 접을 곳의 끝 줄과, 그것을 센 (버퍼 판, 탭 폭).
     fold_ends: Option<FoldEnds>,
+    /// 지금(또는 마지막) 누른 것이 Alt+클릭(커서 더하기)이다.
+    alt_press: bool,
 }
 
 /// (버퍼 판, 탭 폭)과 그때 센 줄마다 접을 곳의 끝 줄.
@@ -88,12 +98,15 @@ fn current_folds(buffer: &mut Buffer, state: &mut EditorState, tab_size: usize) 
     if starts.is_empty() {
         return Folded::default();
     }
-    let cursor = buffer.pos_to_line_col(buffer.selection().head).0;
+    let cursors: Vec<usize> = buffer
+        .selections()
+        .map(|s| buffer.pos_to_line_col(s.head).0)
+        .collect();
     let ends = ends(state, buffer, tab_size);
     let keep: Vec<(usize, usize)> = starts
         .iter()
         .filter_map(|&start| Some((start, ends.get(start).copied().flatten()?)))
-        .filter(|&(start, end)| !(start < cursor && cursor <= end))
+        .filter(|&(start, end)| !cursors.iter().any(|&c| start < c && c <= end))
         .collect();
     if keep.len() != starts.len() {
         let lines: Vec<usize> = keep.iter().map(|(start, _)| *start).collect();
@@ -677,6 +690,16 @@ fn handle_pointer(
         return;
     }
     let pos = hit_test(ui, buffer, geom, hints, pointer);
+    // Alt+클릭: 커서를 더하거나 뺀다. Alt를 먼저 떼도 단추를 뗄 때까지 드래그로 보지 않는다.
+    if ui.input(|i| i.pointer.any_pressed()) {
+        state.alt_press = click_modifiers(ui).alt;
+        if state.alt_press {
+            buffer.toggle_cursor(pos);
+        }
+    }
+    if state.alt_press {
+        return;
+    }
     if response.double_clicked() {
         buffer.select_word_at(pos);
         return;
@@ -735,7 +758,8 @@ fn handle_keys(
         tab: true,
         horizontal_arrows: true,
         vertical_arrows: true,
-        escape: false,
+        // 커서가 여럿이면 Esc로 하나로 줄인다. 하나면 egui가 포커스를 떼게 둔다.
+        escape: !buffer.extra_selections().is_empty(),
     };
     ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
     let events = ui.input(|i| i.filtered_events(&filter));
@@ -765,7 +789,7 @@ fn handle_keys(
                 true
             }
             Event::Copy => {
-                if !buffer.selection().is_empty() {
+                if buffer.selections().any(|s| !s.is_empty()) {
                     ui.copy_text(buffer.selected_text());
                 }
                 false
@@ -863,6 +887,7 @@ fn handle_key(
                 buffer.toggle_line_comment(token, now);
             }
         }
+        Key::Escape if !buffer.extra_selections().is_empty() => buffer.clear_extra(),
         Key::Escape => {
             let head = buffer.selection().head;
             buffer.move_to(head, false);
@@ -881,7 +906,7 @@ fn move_visible(buffer: &mut Buffer, lines: isize, extend: bool, folded: &Folded
     }
 }
 
-/// 커서의 화면 좌표 사각형(얇은 세로 막대).
+/// 주 커서의 화면 좌표 사각형(얇은 세로 막대).
 fn cursor_rect(
     ui: &egui::Ui,
     buffer: &Buffer,
@@ -889,12 +914,25 @@ fn cursor_rect(
     geom: &Geometry,
     hints: Option<&InlayHints>,
 ) -> Rect {
-    let (line, col) = buffer.pos_to_line_col(buffer.selection().head);
-    let preedit = state.preedit.as_deref().map(|p| (col, p));
+    let preedit = state.preedit.as_deref();
+    caret_rect(ui, buffer, buffer.selection().head, preedit, geom, hints)
+}
+
+/// 그 자리(조합 중인 글자가 있으면 그 뒤)의 커서 사각형.
+fn caret_rect(
+    ui: &egui::Ui,
+    buffer: &Buffer,
+    pos: usize,
+    preedit: Option<&str>,
+    geom: &Geometry,
+    hints: Option<&InlayHints>,
+) -> Rect {
+    let (line, col) = buffer.pos_to_line_col(pos);
+    let preedit_len = preedit.map_or(0, |p| p.chars().count());
+    let preedit = preedit.map(|p| (col, p));
     let text = rendered_text(buffer, line);
     let gaps = gaps(&line_hints(ui, hints, line, &text, geom));
     let galley = layout_line(ui, &text, &[], preedit, &gaps, geom);
-    let preedit_len = state.preedit.as_ref().map_or(0, |p| p.chars().count());
     let x = galley
         .pos_from_cursor(CCursor::new(col + preedit_len))
         .min
@@ -969,6 +1007,11 @@ fn paint(
     ));
     let selection = buffer.selection();
     let sel = selection.range();
+    let extra: Vec<Range<usize>> = buffer
+        .extra_selections()
+        .iter()
+        .map(|s| s.range())
+        .collect();
     let (cursor_line, cursor_col) = buffer.pos_to_line_col(selection.head);
     let bracket_fill = Color32::from_rgba_unmultiplied(128, 128, 128, 80);
     let brackets: Vec<Range<usize>> = buffer
@@ -1045,6 +1088,9 @@ fn paint(
             fill(b, bracket_fill);
         }
         fill(&sel, visuals.selection.bg_fill);
+        for range in &extra {
+            fill(range, visuals.selection.bg_fill);
+        }
         let x = |pos: usize| {
             galley
                 .pos_from_cursor(CCursor::new(pos.clamp(start, end) - start))
@@ -1238,6 +1284,10 @@ fn paint(
     if focused {
         let cursor = cursor_rect(ui, buffer, state, geom, opts.inlay_hints);
         text_painter.rect_filled(cursor, 0.0, visuals.text_cursor.stroke.color);
+        for sel in buffer.extra_selections() {
+            let caret = caret_rect(ui, buffer, sel.head, None, geom, opts.inlay_hints);
+            text_painter.rect_filled(caret, 0.0, visuals.text_cursor.stroke.color);
+        }
     }
 }
 

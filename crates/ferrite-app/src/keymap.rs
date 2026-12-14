@@ -26,6 +26,9 @@ pub enum Command {
     Unfold,
     FoldAll,
     UnfoldAll,
+    AddNextOccurrence,
+    AddCursorBelow,
+    AddCursorAbove,
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
@@ -188,6 +191,27 @@ const TABLE: &[Row] = &[
         "모두 펴기",
         &["Ctrl+Alt+]"],
         &["Ctrl+Alt+]"],
+    ),
+    (
+        Command::AddNextOccurrence,
+        "edit.addNextOccurrence",
+        "같은 단어 다음 것도 고르기",
+        &["Ctrl+D"],
+        &["Ctrl+Alt+Shift+D"],
+    ),
+    (
+        Command::AddCursorBelow,
+        "edit.addCursorBelow",
+        "아래 줄에 커서 더하기",
+        &["Ctrl+Alt+Down"],
+        &["Ctrl+Alt+Shift+Down"],
+    ),
+    (
+        Command::AddCursorAbove,
+        "edit.addCursorAbove",
+        "위 줄에 커서 더하기",
+        &["Ctrl+Alt+Up"],
+        &["Ctrl+Alt+Shift+Up"],
     ),
     (
         Command::DeleteLine,
@@ -431,6 +455,9 @@ impl Command {
                 | Command::Unfold
                 | Command::FoldAll
                 | Command::UnfoldAll
+                | Command::AddNextOccurrence
+                | Command::AddCursorBelow
+                | Command::AddCursorAbove
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp
