@@ -9,6 +9,7 @@ pub mod mapper;
 pub mod server;
 pub mod spring;
 pub mod taglib;
+pub mod url;
 pub mod web;
 
 pub use server::run_stdio;

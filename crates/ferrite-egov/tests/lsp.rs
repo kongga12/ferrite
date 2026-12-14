@@ -1041,3 +1041,90 @@ fn 매퍼_문장과_그것을_부르는_java_메서드를_호출_계층으로_�
     drop(lsp);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn 화면의_요청_주소와_redirect에서_그_요청을_처리하는_컨트롤러로_이동한다() {
+    use ferrite_lsp::features::{parse_locations, position_params};
+
+    let root = project("jspurl");
+    let java_dir = root.join("src/main/java/egov/member");
+    fs::create_dir_all(&java_dir).unwrap();
+    let controller = java_dir.join("MemberController.java");
+    let controller_text = "package egov.member;\n\n@Controller\n@RequestMapping(\"/member\")\npublic class MemberController {\n    @RequestMapping(value = {\"/list.do\", \"/main.do\"})\n    public String list() {\n        return \"member/list\";\n    }\n\n    @RequestMapping(value = \"/save.do\", method = RequestMethod.POST)\n    public String save(MemberVO vo) {\n        return \"redirect:/member/list.do\";\n    }\n\n    @GetMapping(\"/{id}.do\")\n    public String view() {\n        return \"forward:/board/list.do\";\n    }\n}\n";
+    fs::write(&controller, controller_text).unwrap();
+    // 아직 열지 않은 다른 컨트롤러.
+    fs::write(
+        java_dir.join("BoardController.java"),
+        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public String list() {\n        return \"board/list\";\n    }\n}\n",
+    )
+    .unwrap();
+    let web = root.join("src/main/webapp/WEB-INF/jsp");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("header.jsp"), "<h1>회원</h1>\n").unwrap();
+    let jsp = web.join("member.jsp");
+    let jsp_text = "<%@ include file=\"/WEB-INF/jsp/header.jsp\" %>\n<form action=\"<c:url value='/member/save.do'/>\" method=\"post\"></form>\n<a href=\"${pageContext.request.contextPath}/member/7.do\">7</a>\n<script>\n$.post(\"/member/main.do?page=\" + page, done);\nlocation.href = 'list.do';\n$.get('/none/at.do');\n</script>\n";
+    fs::write(&jsp, jsp_text).unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&jsp, "jsp", 1, jsp_text);
+    lsp.did_open(&controller, "java", 1, controller_text);
+    let mut definition = |path: &std::path::Path, text: &str, needle: &str| -> Vec<String> {
+        let rope = Rope::from_str(text);
+        let char_idx = rope.byte_to_char(text.find(needle).unwrap() + 2);
+        let params = position_params(path, &rope, char_idx, encoding).unwrap();
+        let id = lsp.request("textDocument/definition", params);
+        let place = |t: ferrite_lsp::features::Target| {
+            let name = t.path.file_name().unwrap().to_string_lossy().into_owned();
+            format!("{name}:{}", t.range.start.line + 1)
+        };
+        parse_locations(&response(&lsp, id))
+            .into_iter()
+            .map(place)
+            .collect()
+    };
+    let in_jsp = |d: &mut dyn FnMut(&std::path::Path, &str, &str) -> Vec<String>, n: &str| {
+        d(&jsp, jsp_text, n)
+    };
+    assert_eq!(
+        in_jsp(&mut definition, "/member/save.do"),
+        ["MemberController.java:12"],
+        "<c:url>"
+    );
+    assert_eq!(
+        in_jsp(&mut definition, "/member/7.do"),
+        ["MemberController.java:17"],
+        "경로 변수"
+    );
+    assert_eq!(
+        in_jsp(&mut definition, "/member/main.do"),
+        ["MemberController.java:7"],
+        "똑같은 매핑이 있으면 `/{{id}}.do`는 뺀다"
+    );
+    assert_eq!(
+        in_jsp(&mut definition, "list.do"),
+        ["BoardController.java:6", "MemberController.java:7"],
+        "상대 주소는 어느 화면에서 왔는지 몰라 모두"
+    );
+    assert!(in_jsp(&mut definition, "/none/at.do").is_empty());
+    assert_eq!(
+        in_jsp(&mut definition, "/WEB-INF/jsp/header"),
+        ["header.jsp:1"],
+        "include는 그대로"
+    );
+    let mut in_java = |n: &str| definition(&controller, controller_text, n);
+    assert_eq!(
+        in_java("redirect:/member/list.do"),
+        ["MemberController.java:7"]
+    );
+    assert_eq!(
+        in_java("forward:/board/list.do"),
+        ["BoardController.java:6"]
+    );
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}
