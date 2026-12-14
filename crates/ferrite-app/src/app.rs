@@ -99,6 +99,8 @@ const INLAY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// java-debug를 싣는 언어 서버.
 const JDTLS: &str = "jdtls";
+/// Ferrite에 든 egov 언어 서버.
+const EGOV: &str = "ferrite-egov";
 
 /// 에디터를 그린 프레임에서 언어 서버 기능에 넘길 정보.
 struct EditorFrame {
@@ -2053,7 +2055,62 @@ impl FerriteApp {
 
     /// 활성 문서의 `pos` 위치로 언어 서버 요청을 보낸다. 응답은 `on_lsp_response`에서 처리한다.
     fn lsp_request(&mut self, kind: LspRequest, pos: usize) {
+        if matches!(kind, LspRequest::Definition) && self.ask_handlers(pos) {
+            return;
+        }
         self.send_lsp_request(kind, pos, 0);
+    }
+
+    /// `.js`의 요청 주소(`$.post("/member/list.do")`) 위면 그것을 처리하는 컨트롤러를 egov 서버에 묻고 true.
+    /// 그 서버에 JS 문서를 열지는 않는다(모든 JS 프로젝트에서 뜨고, 자동완성 여는 글자와 위치 단위가 TypeScript
+    /// 서버와 얽힌다).
+    fn ask_handlers(&mut self, pos: usize) -> bool {
+        use ferrite_egov::url;
+
+        let Some(i) = self.active.filter(|_| self.tree.is_some()) else {
+            return false;
+        };
+        let doc = &self.docs[i];
+        if doc.lang != Some(Lang::JavaScript) {
+            return false;
+        }
+        let (text, offset) = (doc.buffer.text(), doc.buffer.rope().char_to_byte(pos));
+        let Some((address, range)) = url::addresses(&text)
+            .into_iter()
+            .find(|(_, range)| range.start <= offset && offset <= range.end)
+        else {
+            return false;
+        };
+        let name = text[range].to_owned();
+        self.hub.ensure_builtin();
+        // 요청 번호는 서버마다 센다. TypeScript 서버의 것과 겹치지 않게 egov 서버만 맡는 JSP의 것으로 적는다.
+        let lang = Lang::Jsp;
+        let params = |_| Some(serde_json::json!({ "address": name }));
+        let id = self
+            .hub
+            .request_to(EGOV, lang, ferrite_egov::server::HANDLERS, params);
+        let Some(id) = id else {
+            // `import`의 모듈 경로일 수 있는 상대 주소는 언어 서버에 묻는다.
+            if address.absolute {
+                self.status =
+                    "요청 주소를 찾는 서버를 띄우고 있습니다. 잠시 뒤 다시 해 보세요".into();
+            }
+            return address.absolute;
+        };
+        let pending = Pending::Definition {
+            name,
+            params: Value::Null,
+            method: ferrite_egov::server::HANDLERS,
+        };
+        let retry = Retry {
+            kind: LspRequest::Definition,
+            pos,
+            path: doc.path.clone(),
+            attempts: 0,
+            version: doc.buffer.version(),
+        };
+        self.pending.insert((lang, id), (pending, retry));
+        true
     }
 
     /// 매퍼 XML SQL의 DB 표·열 항목(스키마 브라우저가 읽은 스키마). 범위는 문서 글자 자리다.
@@ -2426,6 +2483,20 @@ impl FerriteApp {
                             shown: None,
                             asked: (self.hub.finished_tasks(JDTLS), 0),
                         }),
+                        [] if method == ferrite_egov::server::HANDLERS => {
+                            let absolute =
+                                ferrite_egov::url::parse(&name).is_some_and(|a| a.absolute);
+                            if absolute {
+                                self.status = format!(
+                                    "요청 주소를 처리하는 컨트롤러를 찾지 못했습니다: {name}"
+                                );
+                            } else if self.request_still_current(&retry)
+                                && self.active.is_some_and(|i| self.docs[i].path == retry.path)
+                            {
+                                // `import "./util.js"` 같은 모듈 경로는 언어 서버가 안다.
+                                self.send_lsp_request(retry.kind, retry.pos, 0);
+                            }
+                        }
                         [] => self.status = format!("{object} 찾지 못했습니다"),
                         many => {
                             self.status = format!(
@@ -8826,6 +8897,10 @@ third"
                     "<h1>회원</h1>\n<a href=\"<c:url value='/member/list.do'/>\">목록</a>\n",
                 ),
                 (
+                    "../../webapp/js/member.js",
+                    "function reload(page) {\n    $.get(ctx + '/member/list.do?page=' + page);\n    $.get('/member/none.do');\n}\nimport u from './util.js';\n",
+                ),
+                (
                     "MemberMapper.java",
                     "package demo;\n\npublic interface MemberMapper {\n    int selectCount();\n}\n",
                 ),
@@ -8873,13 +8948,40 @@ third"
         let sql = "Member_SQL.xml".to_owned();
         assert!(run_until_slow(&mut harness, |app| at(app) == (sql.clone(), 1)));
         // SQL 안에서 열면 거꾸로 화면까지 올라간다(XML과 화면은 egov 서버, 사이의 Java는 jdt.ls).
-        let up = ["selectCount", "selectCount", "total", "list", "main.jsp"];
+        let up = ["selectCount", "selectCount", "total", "list"];
         expect_calls(&mut harness, (&src.join(&sql), 2, 8), false, &up);
+        harness.query_all_by_label("▶").last().unwrap().click();
+        let ends = [(4, "main.jsp".to_owned()), (4, "member.js".to_owned())];
+        assert!(run_until_slow(&mut harness, |app| {
+            let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+            rows.ends_with(&ends)
+        }));
+        // 화면과 스크립트는 함수가 아니라 트리의 끝이다.
+        assert_eq!(harness.query_all_by_label("▶").count(), 0);
         // 쓰는 주소가 옆에 보이고, 누르면 그 줄로 간다.
         harness.get_by_label("/member/list.do");
         harness.get_by_label("main.jsp").click();
         let page = "main.jsp".to_owned();
         assert!(run_until_slow(&mut harness, |app| at(app) == (page.clone(), 1)));
+        // 따로 둔 스크립트의 주소에서는 정의로 이동하면 컨트롤러다(TypeScript 서버가 없어도).
+        let script = src.join("../../webapp/js/member.js");
+        let definition = |harness: &mut Harness<'_, FerriteApp>, line: usize| {
+            let app = harness.state_mut();
+            app.open_file(script.clone());
+            let buffer = &mut app.docs[app.active.unwrap()].buffer;
+            buffer.move_to(buffer.line_start(line) + 20, false);
+            app.request_at_cursor(LspRequest::Definition);
+        };
+        definition(&mut harness, 1);
+        let handler = "MemberController.java".to_owned();
+        assert!(run_until_slow(&mut harness, |app| at(app) == (handler.clone(), 8)));
+        definition(&mut harness, 2);
+        assert!(run_until_slow(&mut harness, |app| app.status
+            == "요청 주소를 처리하는 컨트롤러를 찾지 못했습니다: /member/none.do"));
+        // 모듈 경로는 맞는 컨트롤러가 없으면 TypeScript 서버에 넘긴다(여기서는 설치하지 않았다).
+        definition(&mut harness, 4);
+        assert!(run_until_slow(&mut harness, |app| app.status
+            == "언어 서버가 준비되지 않았습니다"));
         drop(harness);
         clean();
     }

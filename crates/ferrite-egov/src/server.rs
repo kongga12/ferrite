@@ -75,6 +75,10 @@ const SKIP_DIRS: [&str; 10] = [
     "target",
 ];
 
+/// 요청 주소(`{"address": "/member/list.do"}`)를 처리하는 컨트롤러 메서드의 위치들을 묻는 Ferrite의 요청.
+/// 이 서버가 맡지 않는 문서(`.js`)의 주소에 쓴다.
+pub const HANDLERS: &str = "ferrite/handlers";
+
 /// 표준 입출력으로 LSP 서버를 돌린다. `exit` 알림이나 입력이 끝나면 돌아온다.
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
@@ -136,6 +140,14 @@ fn call_item(
 fn is_java(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("java"))
+}
+
+/// 요청 주소를 쓰는 파일(화면과 따로 둔 스크립트)인가.
+fn is_page(path: &Path) -> bool {
+    is_jsp(path)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("js"))
 }
 
 fn is_jsp(path: &Path) -> bool {
@@ -221,6 +233,10 @@ impl Server {
             }
             "textDocument/completion" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.completion(params) })
+            }
+            HANDLERS => {
+                let address = params["address"].as_str().and_then(url::parse);
+                json!({ "jsonrpc": "2.0", "id": id, "result": self.handler_locations(address) })
             }
             "workspace/symbol" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.endpoint_symbols(params) })
@@ -581,7 +597,9 @@ impl Server {
             };
             let name = file.file_name()?.to_string_lossy();
             let rope = Rope::from_str(&text);
-            let item = call_item(file, &rope, &name, &detail, first)?;
+            let mut item = call_item(file, &rope, &name, &detail, first)?;
+            // SymbolKind::File. 메서드가 아니라서 부르는 곳이 더 없다.
+            item["kind"] = json!(1);
             let from: Vec<_> = used.iter().map(|r| lsp_range(&rope, r)).collect();
             Some(json!({ "from": item, "fromRanges": from }))
         };
@@ -600,10 +618,11 @@ impl Server {
         })
     }
 
-    /// 웹 루트 아래의 JSP 파일(경로 순).
+    /// 웹 루트와 Spring Boot의 정적 파일 폴더 아래의 화면과 스크립트(경로 순).
     fn pages(&self) -> Vec<PathBuf> {
         let mut pages = Vec::new();
-        let mut stack = self.web_roots.clone();
+        let boot = self.resource_roots.iter().map(|r| r.join("static"));
+        let mut stack: Vec<PathBuf> = self.web_roots.iter().cloned().chain(boot).collect();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -613,7 +632,7 @@ impl Server {
                             stack.push(path);
                         }
                     }
-                    _ if is_jsp(&path) => pages.push(path),
+                    _ if is_page(&path) => pages.push(path),
                     _ => {}
                 }
             }
