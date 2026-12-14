@@ -57,6 +57,8 @@ const BUILTIN_ALIASES: [&str; 10] = [
 
 /// taglib 선언을 따라 읽는 정적 include의 깊이(공통 taglib 파일이 또 다른 파일을 include하는 경우).
 const MAX_INCLUDE_DEPTH: usize = 3;
+/// 호출 계층에서 문장 옆에 보일 SQL의 최대 글자 수.
+const MAX_SQL_DETAIL: usize = 80;
 
 /// 색인할 때 건너뛰는 폴더(빌드 결과물·도구 폴더). 빌드 결과물에는 같은 매퍼의 사본이 있다.
 const SKIP_DIRS: [&str; 10] = [
@@ -102,6 +104,32 @@ pub fn run(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> 
         output.flush()?;
     }
     Ok(())
+}
+
+/// 매퍼 문장을 부르는 Java 메서드 하나.
+struct Caller {
+    file: PathBuf,
+    owner: String,
+    name: String,
+    /// 메서드 이름의 바이트 범위.
+    range: Range<usize>,
+    /// 문자열 id로 부르는 자리들.
+    from: Vec<Range<usize>>,
+}
+
+/// `CallHierarchyItem`. `range`는 이름의 바이트 범위다.
+fn call_item(
+    path: &Path,
+    rope: &Rope,
+    name: &str,
+    detail: &str,
+    range: &Range<usize>,
+) -> Option<Value> {
+    let uri = path_to_uri(path).ok()?;
+    let range = lsp_range(rope, range);
+    Some(
+        json!({ "name": name, "kind": 6, "detail": detail, "uri": uri, "range": range, "selectionRange": range }),
+    )
 }
 
 fn is_java(path: &Path) -> bool {
@@ -166,6 +194,8 @@ impl Server {
                         "definitionProvider": true,
                         // Mapper 인터페이스 메서드의 "구현"은 XML 문장이다(Java 구현 클래스가 없다).
                         "implementationProvider": true,
+                        // 매퍼 XML 문장과 그것을 부르는 Java 메서드 사이만 안다. Java끼리는 jdt.ls가 잇는다.
+                        "callHierarchyProvider": true,
                         "completionProvider": { "triggerCharacters": ["{", "#", "\"", "."] },
                         // 컨트롤러의 요청 매핑(엔드포인트). Spring Boot LS가 없는 egov 3.x 프로젝트용이다.
                         "workspaceSymbolProvider": true,
@@ -178,6 +208,15 @@ impl Server {
             }
             "textDocument/implementation" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.implementation(params) })
+            }
+            "textDocument/prepareCallHierarchy" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": self.prepare_calls(params) })
+            }
+            "callHierarchy/incomingCalls" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": self.incoming_calls(params) })
+            }
+            "callHierarchy/outgoingCalls" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": self.outgoing_calls(params) })
             }
             "textDocument/completion" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.completion(params) })
@@ -455,6 +494,180 @@ impl Server {
             return Value::Null;
         };
         self.locations(self.statements(Some(target)))
+    }
+
+    /// 파일의 지금 내용(열려 있으면 편집 중인 것).
+    fn rope(&self, path: &Path) -> Rope {
+        self.open
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| Rope::from_str(&read_text(path).unwrap_or_default()))
+    }
+
+    /// 커서를 품은 매퍼 XML 문장(`<select>` 등의 안 어디든). Java는 jdt.ls가 답한다.
+    fn prepare_calls(&self, params: &Value) -> Value {
+        let (Some(path), Ok(position)) = (
+            document_path(params),
+            serde_json::from_value::<Position>(params["position"].clone()),
+        ) else {
+            return Value::Null;
+        };
+        let Some(mapper) = self.index.mappers.get(&path) else {
+            return Value::Null;
+        };
+        let rope = self.rope(&path);
+        let offset = rope.char_to_byte(from_lsp(&rope, position, ENCODING));
+        mapper::statement_sql(&rope.to_string())
+            .into_iter()
+            .filter(|s| s.element.contains(&offset))
+            .find_map(|s| {
+                let inside = |d: &&mapper::Def| s.element.contains(&d.range.start);
+                let def = mapper.defs.iter().find(inside)?;
+                (def.kind == Kind::Statement).then(|| self.statement_item(&path, &def.range))?
+            })
+            .map_or(Value::Null, |item| json!([item]))
+    }
+
+    /// 이 문장을 부르는 Java 메서드: Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO 메서드.
+    fn incoming_calls(&self, params: &Value) -> Value {
+        let Some((path, offset)) = self.item_at(params) else {
+            return Value::Null;
+        };
+        let Some(def) = self.index.mappers.get(&path).and_then(|m| {
+            let at = |d: &&mapper::Def| d.kind == Kind::Statement && d.range.start == offset;
+            m.defs.iter().find(at)
+        }) else {
+            return Value::Null;
+        };
+        let mut callers: Vec<Caller> = self
+            .xml_targets(&path, offset)
+            .into_iter()
+            .map(|(file, range)| Caller {
+                owner: self.type_at(&file, &range),
+                name: def.id.clone(),
+                file,
+                range,
+                from: Vec::new(),
+            })
+            .collect();
+        let here = (path.clone(), def.range.clone());
+        // Mapper 인터페이스가 없으면 DAO 방식이다. id로 끝나는 문자열이 든 Java 파일만 분석한다.
+        let dao = callers.is_empty();
+        let quoted = format!("{}\"", def.id);
+        for file in self.java.keys().filter(|_| dao) {
+            let text = self.rope(file).to_string();
+            if !text.contains(&quoted) {
+                continue;
+            }
+            for arg in java::string_args(&text) {
+                let id = Target::StatementId(arg.value.clone());
+                if !self.statements(Some(id)).contains(&here) {
+                    continue;
+                }
+                let same = |c: &&mut Caller| c.file == *file && c.range == arg.method_range;
+                match callers.iter_mut().find(same) {
+                    Some(caller) => caller.from.push(arg.range.clone()),
+                    None => callers.push(Caller {
+                        owner: arg.owner.clone(),
+                        name: arg.method.clone(),
+                        file: file.clone(),
+                        range: arg.method_range.clone(),
+                        from: vec![arg.range.clone()],
+                    }),
+                }
+            }
+        }
+        callers.sort_by(|a, b| (&a.file, a.range.start).cmp(&(&b.file, b.range.start)));
+        let calls = callers.iter().filter_map(|c| {
+            let rope = self.rope(&c.file);
+            let item = call_item(&c.file, &rope, &format!("{}()", c.name), &c.owner, &c.range)?;
+            let from: Vec<_> = c.from.iter().map(|r| lsp_range(&rope, r)).collect();
+            Some(json!({ "from": item, "fromRanges": from }))
+        });
+        Value::Array(calls.collect())
+    }
+
+    /// 이 Java 메서드가 부르는 매퍼 문장: Mapper 인터페이스 메서드면 그 문장, 아니면 안에서 문자열 id로
+    /// 부르는 문장들.
+    fn outgoing_calls(&self, params: &Value) -> Value {
+        let Some((path, offset)) = self.item_at(params).filter(|(path, _)| is_java(path)) else {
+            return Value::Null;
+        };
+        let rope = self.rope(&path);
+        let mut calls: Vec<Value> = Vec::new();
+        let mut push = |target: (PathBuf, Range<usize>), from: Option<&Range<usize>>| {
+            let item = self.statement_item(&target.0, &target.1);
+            let from = from.map(|r| lsp_range(&rope, r));
+            let Some(item) = item else {
+                return;
+            };
+            match (calls.iter_mut().find(|c| c["to"] == item), from) {
+                (Some(call), Some(from)) => {
+                    if let Some(ranges) = call["fromRanges"].as_array_mut() {
+                        ranges.push(json!(from));
+                    }
+                }
+                (Some(_), None) => {}
+                (None, from) => {
+                    let from: Vec<_> = from.into_iter().collect();
+                    calls.push(json!({ "to": item, "fromRanges": from }));
+                }
+            }
+        };
+        let target = java::target_at(&rope.to_string(), offset);
+        if let Some(target @ Target::Method { .. }) = target {
+            self.statements(Some(target))
+                .into_iter()
+                .for_each(|t| push(t, None));
+        }
+        let args = java::string_args(&rope.to_string());
+        for arg in args.iter().filter(|a| a.method_range.contains(&offset)) {
+            let id = Target::StatementId(arg.value.clone());
+            for target in self.statements(Some(id)) {
+                push(target, Some(&arg.range));
+            }
+        }
+        Value::Array(calls)
+    }
+
+    /// 호출 계층 항목(다른 서버가 만든 것일 수 있다)의 파일과 이름 시작 바이트.
+    fn item_at(&self, params: &Value) -> Option<(PathBuf, usize)> {
+        let item = params.get("item")?;
+        let uri = serde_json::from_value::<Uri>(item.get("uri")?.clone()).ok()?;
+        let path = uri_to_path(&uri)?;
+        let start = item.pointer("/selectionRange/start")?.clone();
+        let position = serde_json::from_value::<Position>(start).ok()?;
+        let rope = self.rope(&path);
+        let offset = rope.char_to_byte(from_lsp(&rope, position, ENCODING));
+        Some((path, offset))
+    }
+
+    /// 매퍼 문장(id의 바이트 범위)의 호출 계층 항목. 설명은 SQL 첫 부분이다.
+    fn statement_item(&self, path: &Path, id: &Range<usize>) -> Option<Value> {
+        let rope = self.rope(path);
+        let text = rope.to_string();
+        let sql = mapper::statement_sql(&text)
+            .into_iter()
+            .find(|s| s.element.contains(&id.start))
+            .map(|s| s.sql.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let mut detail: String = sql.chars().take(MAX_SQL_DETAIL).collect();
+        if detail.len() < sql.len() {
+            detail.push('…');
+        }
+        call_item(path, &rope, text.get(id.clone())?, &detail, id)
+    }
+
+    /// 이 이름 자리의 메서드가 든 타입의 FQN.
+    fn type_at(&self, file: &Path, method: &Range<usize>) -> String {
+        self.java
+            .get(file)
+            .and_then(|j| {
+                let owns = |t: &&TypeDecl| t.methods.iter().any(|m| m.range == *method);
+                j.types.iter().find(owns)
+            })
+            .map(|t| t.fqn.clone())
+            .unwrap_or_default()
     }
 
     /// 대상들을 LSP 위치 목록으로. 없으면 null.

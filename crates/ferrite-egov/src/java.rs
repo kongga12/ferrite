@@ -256,6 +256,19 @@ pub struct JavaFile {
     pub types: Vec<TypeDecl>,
 }
 
+/// 메서드 안에서 호출의 인자로 쓴 문자열(`selectList("ns.id", vo)`)과 그 메서드. 빈칸이 든 글은 id가 아니라 뺀다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringArg {
+    pub value: String,
+    /// 따옴표를 뺀 바이트 범위.
+    pub range: Range<usize>,
+    pub method: String,
+    /// 메서드 이름의 바이트 범위.
+    pub method_range: Range<usize>,
+    /// 메서드가 든 타입의 FQN.
+    pub owner: String,
+}
+
 impl JavaFile {
     /// 이 파일에서 쓴 타입 이름을 FQN으로: 점이 있으면 그대로, import(정확히 일치), 같은 패키지 순.
     pub fn resolve(&self, name: &str) -> String {
@@ -527,6 +540,66 @@ fn collect_types(node: Node<'_>, text: &str, package: Option<&str>, found: &mut 
     }
     for child in children(node) {
         collect_types(child, text, package, found);
+    }
+}
+
+/// 메서드 안에서 호출의 인자로 쓴 문자열들(DAO 방식의 문장 id를 찾는 데 쓴다). 색인에 넣지 않고 물을 때 찾는다
+/// (모든 파일에서 모으면 색인이 4분의 1쯤 느려진다).
+pub fn string_args(text: &str) -> Vec<StringArg> {
+    let mut found = Vec::new();
+    if let Some(tree) = parse(text) {
+        let root = tree.root_node();
+        let package = package(root, text);
+        collect_string_args(root, text, package.as_deref(), None, &mut found);
+    }
+    found
+}
+
+/// `owner`는 지금 안에 있는 (타입 FQN, 메서드 이름 노드).
+fn collect_string_args<'a>(
+    node: Node<'a>,
+    text: &str,
+    package: Option<&str>,
+    owner: Option<(&str, Option<Node<'a>>)>,
+    found: &mut Vec<StringArg>,
+) {
+    let declared;
+    let mut owner = owner;
+    match node.kind() {
+        "class_declaration" | "interface_declaration" => {
+            if let Some(simple) = field_text(node, "name", text) {
+                declared = qualify(package, simple);
+                owner = Some((&declared, None));
+            }
+        }
+        // 익명 클래스의 메서드는 바깥 메서드로 본다.
+        "method_declaration" => {
+            if let Some((ty, None)) = owner {
+                owner = Some((ty, node.child_by_field_name("name")));
+            }
+        }
+        "string_literal" if node.parent().is_some_and(|p| p.kind() == "argument_list") => {
+            let fragment = children(node).find(|n| n.kind() == "string_fragment");
+            if let (Some(fragment), Some((ty, Some(method)))) = (fragment, owner)
+                && let (Ok(value), Ok(name)) = (
+                    fragment.utf8_text(text.as_bytes()),
+                    method.utf8_text(text.as_bytes()),
+                )
+                && !value.contains(char::is_whitespace)
+            {
+                found.push(StringArg {
+                    value: value.to_owned(),
+                    range: fragment.byte_range(),
+                    method: name.to_owned(),
+                    method_range: method.byte_range(),
+                    owner: ty.to_owned(),
+                });
+            }
+        }
+        _ => {}
+    }
+    for child in children(node) {
+        collect_string_args(child, text, package, owner, found);
     }
 }
 

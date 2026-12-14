@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ferrite_core::buffer::Buffer;
-use ferrite_core::syntax::Lang;
 use ferrite_lsp::edits::CodeActionItem;
 use ferrite_lsp::features::{CallItem, Completion, Target};
 use ferrite_lsp::position::PositionEncoding;
@@ -396,27 +395,24 @@ struct CallNode {
 pub struct CallTree {
     /// 부르는 곳(들어오는 호출)을 보는가, 이 함수가 부르는 함수(나가는 호출)를 보는가.
     pub incoming: bool,
-    /// 처음 물은 서버. 펼칠 때 같은 서버에 묻는다(항목은 그 서버만 안다).
-    pub server: &'static str,
-    pub lang: Lang,
     pub encoding: PositionEncoding,
     nodes: Vec<CallNode>,
-    /// 기다리는 요청 ID → 채울 노드.
-    pub waiting: HashMap<i64, usize>,
+    /// 답을 기다리는 (서버, 요청 ID) → (채울 노드, 물은 차례). 노드 하나를 그 파일을 맡은 서버 모두에 묻는다
+    /// (Java는 jdt.ls와, 매퍼 XML 문장을 아는 egov 서버).
+    waiting: HashMap<CallAsk, (usize, usize)>,
+    /// 다른 서버의 답을 더 기다리는 노드가 이미 받은 것: 노드 → (물은 차례, 호출들. 실패면 None).
+    answers: HashMap<usize, Vec<CallAnswer>>,
 }
 
+/// (서버, 요청 ID).
+type CallAsk = (&'static str, i64);
+type CallAnswer = (usize, Option<Vec<(CallItem, Target)>>);
+
 impl CallTree {
-    pub fn new(
-        root: CallItem,
-        server: &'static str,
-        lang: Lang,
-        encoding: PositionEncoding,
-    ) -> Self {
+    pub fn new(root: CallItem, encoding: PositionEncoding) -> Self {
         let jump = root.target.clone();
         Self {
             incoming: true,
-            server,
-            lang,
             encoding,
             nodes: vec![CallNode {
                 item: root,
@@ -426,20 +422,56 @@ impl CallTree {
                 open: true,
             }],
             waiting: HashMap::new(),
+            answers: HashMap::new(),
         }
     }
 
-    /// 서버에 그대로 보낼 노드의 항목.
-    pub fn raw(&self, node: usize) -> &serde_json::Value {
-        &self.nodes[node].item.raw
+    /// 물을 노드의 항목.
+    pub fn item(&self, node: usize) -> &CallItem {
+        &self.nodes[node].item
+    }
+
+    /// 이 서버들에 노드의 자식을 물었다(보일 차례대로).
+    pub fn asked(&mut self, node: usize, asks: Vec<CallAsk>) {
+        let asks = asks.into_iter().enumerate();
+        self.waiting.extend(asks.map(|(i, ask)| (ask, (node, i))));
+    }
+
+    /// 이 요청이 이 트리의 것이면 답(실패면 None)을 받는다. 물은 서버가 모두 답하면 물은 차례로 합쳐 자식을
+    /// 채운다. 하나라도 실패했고 찾은 것이 없으면 노드를 닫아 ▶로 다시 물을 수 있게 한다.
+    pub fn answer(&mut self, ask: CallAsk, calls: Option<Vec<(CallItem, Target)>>) {
+        let Some((node, order)) = self.waiting.remove(&ask) else {
+            return;
+        };
+        self.answers.entry(node).or_default().push((order, calls));
+        if self.waiting.values().any(|(n, _)| *n == node) {
+            return;
+        }
+        let mut answers = self.answers.remove(&node).unwrap_or_default();
+        answers.sort_by_key(|(order, _)| *order);
+        let failed = answers.iter().any(|(_, calls)| calls.is_none());
+        let calls: Vec<_> = answers
+            .into_iter()
+            .filter_map(|(_, c)| c)
+            .flatten()
+            .collect();
+        if failed && calls.is_empty() {
+            self.close(node);
+        } else {
+            self.set_children(node, calls);
+        }
+    }
+
+    pub fn waits_for(&self, ask: CallAsk) -> bool {
+        self.waiting.contains_key(&ask)
     }
 
     /// 자식을 아직 모르고 묻는 중도 아닌가.
     pub fn unknown(&self, node: usize) -> bool {
-        self.nodes[node].children.is_none() && !self.waiting.values().any(|n| *n == node)
+        self.nodes[node].children.is_none() && !self.waiting.values().any(|(n, _)| *n == node)
     }
 
-    pub fn set_children(&mut self, node: usize, calls: Vec<(CallItem, Target)>) {
+    fn set_children(&mut self, node: usize, calls: Vec<(CallItem, Target)>) {
         let depth = self.nodes[node].depth + 1;
         let start = self.nodes.len();
         self.nodes
@@ -465,6 +497,7 @@ impl CallTree {
         self.nodes[0].children = None;
         self.nodes[0].open = true;
         self.waiting.clear();
+        self.answers.clear();
     }
 
     /// 펼쳐 보이는 (깊이, 이름) 차례.
@@ -562,6 +595,43 @@ mod tests {
     use ferrite_core::buffer::Selection;
 
     use super::*;
+
+    #[test]
+    fn 여러_서버의_호출은_물은_차례로_합치고_실패만_있으면_다시_물을_수_있다() {
+        let call = |name: &str| {
+            let target = Target {
+                path: PathBuf::from("a.java"),
+                range: Default::default(),
+            };
+            let item = CallItem {
+                name: name.to_owned(),
+                detail: String::new(),
+                target: target.clone(),
+                raw: serde_json::Value::Null,
+            };
+            (item, target)
+        };
+        let names = |tree: &CallTree| tree.rows().into_iter().map(|r| r.1).collect::<Vec<_>>();
+        let mut tree = CallTree::new(call("뿌리").0, PositionEncoding::Utf16);
+        tree.asked(0, vec![("a", 1), ("b", 1)]);
+        assert!(!tree.unknown(0) && tree.waits_for(("b", 1)) && !tree.waits_for(("b", 2)));
+        // 늦게 물은 서버가 먼저 답해도 물은 차례다. 모두 답하기 전에는 채우지 않는다.
+        tree.answer(("b", 1), Some(vec![call("XML")]));
+        assert_eq!(names(&tree), ["뿌리"]);
+        tree.answer(("a", 1), Some(vec![call("Java")]));
+        assert_eq!(names(&tree), ["뿌리", "Java", "XML"]);
+        // 하나가 실패해도 찾은 것은 보이고, 찾은 것 없이 실패하면 닫아 다시 묻게 한다.
+        tree.flip();
+        tree.asked(0, vec![("a", 2), ("b", 2)]);
+        tree.answer(("a", 2), None);
+        tree.answer(("b", 2), Some(vec![call("XML")]));
+        assert_eq!(names(&tree), ["뿌리", "XML"]);
+        tree.flip();
+        tree.asked(0, vec![("a", 3), ("b", 3)]);
+        tree.answer(("a", 3), Some(Vec::new()));
+        tree.answer(("b", 3), None);
+        assert!(tree.unknown(0) && !tree.nodes[0].open);
+    }
 
     #[test]
     fn 선언_전체에서_이름의_자리를_찾는다() {

@@ -3444,7 +3444,16 @@
   - 까닭: egov 코드는 Controller → Service(인터페이스) → ServiceImpl → Mapper(인터페이스)이고 필드는 주입이다. 전의 jdt.ls 시험은 구체 클래스를 `new`로 이은 것만 보았다.
   - 잰 것(로컬 Windows, jdt.ls 1.61, Temurin 21): Mapper의 메서드에서 부르는 곳을 펼치면 ServiceImpl → Controller로 이어진다. ServiceImpl의 메서드에서 열어도 인터페이스로 부른 Controller가 나온다. Controller에서 부르는 함수를 펼치면 인터페이스의 메서드 → 구현의 메서드 → Mapper로 이어진다. 준비 직후에 물어도 비지 않았다(첫 답 약 1.5초, 그 뒤 0.1초, 세 번). 고칠 코드는 없었다.
   - 검증: `--ignored` 앱 시험 `jdtls로_주입과_인터페이스를_거친_호출을_controller에서_mapper까지_잇는다`를 더하고 `adapters.yml` 앱 시험 목록에 넣었다. jdt.ls 프로젝트를 띄우고 지우는 준비는 앞 시험과 함께 쓰는 `java_project`로 뺐다.
-  - 한계: 어노테이션은 이름만 같은 것으로 두었다(Spring jar 없이). Maven 프로젝트, 구현이 여럿인 인터페이스, 매퍼 XML 문장까지 잇기(Mapper 메서드가 끝)는 보지 않았다.
+  - 한계: 어노테이션은 이름만 같은 것으로 두었다(Spring jar 없이). Maven 프로젝트, 구현이 여럿인 인터페이스, 매퍼 XML 문장까지 잇기(Mapper 메서드가 끝. 뒤에 백로그 "호출 계층을 매퍼 SQL까지"에서 이음)는 보지 않았다.
+  - CI: PR의 `adapters.yml`(49199968884) "app + 디버거" 3개 OS에서 jdt.ls 시험 2개 ok(8~19초).
+- [x] 호출 계층을 매퍼 SQL까지(2026-12-14) — 중간
+  - 까닭: 호출 계층이 Mapper 메서드에서 끝나, 화면 요청이 어떤 SQL을 도는지 보려면 거기서 다시 구현으로 이동해야 했다. SQL에서 거꾸로 어느 Controller가 쓰는지 볼 길은 없었다.
+  - 고침
+    - egov 서버: 호출 계층(`callHierarchyProvider`)을 답한다. Java 메서드에서 나가는 쪽은 Mapper 인터페이스 메서드의 문장과 안에서 문자열 id로 부르는 문장(DAO 방식, `java::string_args`)이고, 매퍼 XML 문장에서 들어오는 쪽은 그 Mapper 메서드, 없으면 문자열 id로 부르는 DAO 메서드다. XML에서는 문장 안 어디서든 고른다. 이름 옆에 SQL 첫 80자를 한 줄로 보인다. Java끼리는 모르므로 답하지 않는다.
+    - 앱: 노드를 펼칠 때 처음 답한 서버가 아니라 그 파일을 맡고 호출 계층을 아는 서버 모두에 묻고(`LspHub::call_hierarchy`), 모두 답하면 물은 차례로 합친다(`CallTree::answer`). 항목은 다른 서버가 만든 것도 그대로 보낸다(jdt.ls와 egov 서버 모두 파일과 이름 자리로 찾는다). jdt.ls가 준비되지 않았으면 Java끼리의 호출이 빠졌다고 알린다.
+  - 잰 것: 문자열 인자를 색인할 때 모으면 4천 줄 파일 분석이 22ms에서 29ms로 늘어, 색인에 넣지 않고 물을 때 찾는다.
+  - 검증: 서버 통신 시험 `매퍼_문장과_그것을_부르는_java_메서드를_호출_계층으로_잇는다`(Mapper 방식·iBatis DAO 방식, 두 번 부르는 메서드, 열지 않은 파일), 앱 단위 시험 `여러_서버의_호출은_물은_차례로_합치고…`. jdt.ls 앱 시험은 `…controller에서_매퍼_sql까지_잇는다`로 넓혀 Controller → SQL과 SQL → Controller를 끝까지 펼친다(단독 실행 파일 `ferrite-egov-ls`가 PATH에 있어야 한다). 변이 일곱 개(Mapper 메서드 → 문장·문자열 id 견주기·문장 고르기·같은 메서드 하나로·물은 차례·모두 답할 때까지·서버 모두에 묻기)에서 모두 깨진다.
+  - 한계: 문자열 id를 이어 붙여 만들거나(`NS + ".select"`) 상수로 둔 것은 찾지 못한다. Mapper 인터페이스와 문자열 id로 함께 부르는 문장은 위로 Mapper 쪽만 보인다. 문장이 쓰는 `<sql>` 조각은 잇지 않는다. 실제 앱 창은 확인하지 않았다.
 - [x] 하위 폴더의 Go·Maven 프로젝트(2026-12-01) — 작음
   - 까닭: 위 "하위 폴더의 Python 프로젝트"는 Python만 보았다. 화면과 나눈 egov 백엔드(`backend/pom.xml`)나 Go 서버(`server/go.mod`)는 여전히 `.ferrite/run.toml`에 적어야 했다.
   - 고침(`run.rs`)

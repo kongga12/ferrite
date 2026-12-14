@@ -2318,17 +2318,15 @@ impl FerriteApp {
             self.continue_library_jump(jump, result.ok(), encoding);
             return;
         }
-        if let Some(tree) = self.calls.as_mut().filter(|t| t.server == server)
-            && let Some(node) = tree.waiting.remove(&id)
-        {
-            match result {
-                Ok(result) => tree.set_children(node, parse_calls(&result, tree.incoming)),
+        if let Some(tree) = self.calls.as_mut().filter(|t| t.waits_for((server, id))) {
+            let calls = match result {
+                Ok(result) => Some(parse_calls(&result, tree.incoming)),
                 Err(e) => {
-                    // 닫아 두면 ▶로 다시 물을 수 있다("찾는 중…"에 머물지 않게).
-                    tree.close(node);
                     self.status = format!("호출 계층을 받지 못했습니다: {e}");
+                    None
                 }
-            }
+            };
+            tree.answer((server, id), calls);
             return;
         }
         let Some((pending, retry)) = self.pending.remove(&(lang, id)) else {
@@ -2449,11 +2447,17 @@ impl FerriteApp {
             }
             Pending::CallHierarchy => match parse_call_items(&result).into_iter().next() {
                 Some(root) => {
-                    self.calls = Some(CallTree::new(root, server, lang, encoding));
+                    self.calls = Some(CallTree::new(root, encoding));
                     self.expand_call(0);
                     dock::show(&mut self.layout, Pane::Calls);
                 }
-                None => self.status = "커서 자리에 호출 계층을 볼 함수가 없습니다".into(),
+                // Java 메서드는 jdt.ls만 안다(egov 서버는 매퍼 XML의 문장을 안다).
+                None if lang == Lang::Java && server != JDTLS => {
+                    self.status = "언어 서버(jdt.ls)가 준비되지 않았습니다".into();
+                }
+                None => {
+                    self.status = "커서 자리에 호출 계층을 볼 함수나 SQL 문장이 없습니다".into();
+                }
             },
             Pending::References { name } => {
                 let targets = parse_locations(&result);
@@ -3167,7 +3171,7 @@ impl FerriteApp {
         self.focus_editor = true;
     }
 
-    /// 호출 계층 노드의 자식(부르는 곳이나 부르는 함수)을 아직 모르면 처음 물은 서버에 묻는다.
+    /// 호출 계층 노드의 자식(부르는 곳이나 부르는 함수)을 아직 모르면 그 파일을 맡은 서버들에 묻는다.
     fn expand_call(&mut self, node: usize) {
         let Some(tree) = self.calls.as_mut().filter(|t| t.unknown(node)) else {
             return;
@@ -3177,22 +3181,28 @@ impl FerriteApp {
         } else {
             "callHierarchy/outgoingCalls"
         };
-        let item = tree.raw(node).clone();
-        match self.hub.request_to(tree.server, tree.lang, method, |_| {
-            Some(serde_json::json!({ "item": item }))
-        }) {
-            Some(id) => {
-                tree.waiting.insert(id, node);
-            }
-            None => self.status = "언어 서버가 준비되지 않았습니다".into(),
+        let item = tree.item(node);
+        let java = Lang::from_path(&item.target.path) == Some(Lang::Java);
+        let asked = self
+            .hub
+            .call_hierarchy(&item.target.path, method, &item.raw);
+        if asked.is_empty() {
+            tree.close(node);
+            self.status = "언어 서버가 준비되지 않았습니다".into();
+            return;
         }
+        // egov 서버는 매퍼 문장만 안다. jdt.ls 없이 받은 답을 다인 것처럼 보이지 않는다.
+        if java && !asked.iter().any(|(server, _)| *server == JDTLS) {
+            self.status = "jdt.ls가 준비되지 않아 Java끼리의 호출은 빠졌습니다".into();
+        }
+        tree.asked(node, asked);
     }
 
     /// "호출 계층" 창. 노드를 펼치면 묻고, 이름을 누르면 그 자리로 간다.
     fn calls_panel(&mut self, ui: &mut egui::Ui) {
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
         let Some(tree) = &mut self.calls else {
-            ui.weak("함수에서 호출 계층(Shift+Alt+H)을 부르면 부르는 곳과 부르는 함수를 보입니다");
+            ui.weak("함수나 매퍼 XML 문장에서 호출 계층(Shift+Alt+H)을 부르면 부르는 곳과 부르는 함수를 보입니다");
             return;
         };
         let encoding = tree.encoding;
@@ -8707,6 +8717,7 @@ third"
         harness.state_mut().open_file(src.join(sources[0].0));
         let classes: Vec<PathBuf> = sources
             .iter()
+            .filter(|(file, _)| file.ends_with(".java"))
             .map(|(file, _)| project.join("bin/demo").join(file).with_extension("class"))
             .collect();
         assert!(
@@ -8780,9 +8791,14 @@ third"
 
     #[test]
     #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
-    fn jdtls로_주입과_인터페이스를_거친_호출을_controller에서_mapper까지_잇는다() {
+    fn jdtls로_주입과_인터페이스를_거친_호출을_controller에서_매퍼_sql까지_잇는다() {
         // egov 모양: Controller → Service(인터페이스) → ServiceImpl → Mapper(인터페이스). 필드는 주입이라 값을
-        // 넣는 코드가 없다(어노테이션은 이름만 같은 것으로 둔다).
+        // 넣는 코드가 없다(어노테이션은 이름만 같은 것으로 둔다). Mapper 아래의 SQL은 내장 egov 서버가 잇는다.
+        // 시험 실행 파일은 그 서버가 되지 못해 단독 실행 파일을 쓴다.
+        assert!(
+            ferrite_lsp::client::find_program("ferrite-egov-ls").is_some(),
+            "`cargo build -p ferrite-egov`로 만든 ferrite-egov-ls가 PATH에 있어야 한다"
+        );
         let JavaProject {
             mut harness,
             src,
@@ -8797,6 +8813,10 @@ third"
                 (
                     "MemberMapper.java",
                     "package demo;\n\npublic interface MemberMapper {\n    int selectCount();\n}\n",
+                ),
+                (
+                    "Member_SQL.xml",
+                    "<mapper namespace=\"demo.MemberMapper\">\n  <select id=\"selectCount\" resultType=\"int\">\n    SELECT COUNT(*) FROM TB_MEMBER\n  </select>\n</mapper>\n",
                 ),
                 (
                     "MemberService.java",
@@ -8825,8 +8845,21 @@ third"
         expect_calls(&mut harness, (&service, 7, 16), false, &["total", "list"]);
         // 위에서 아래로: 인터페이스의 total 아래에 구현의 total이 이어진다.
         let controller = src.join("MemberController.java");
-        let down = ["list", "total", "total", "selectCount"];
+        let down = ["list", "total", "total", "selectCount", "selectCount"];
         expect_calls(&mut harness, (&controller, 6, 16), true, &down);
+        // 마지막은 XML 문장이다. SQL이 옆에 보이고, 누르면 그 문장으로 간다.
+        harness.get_by_label("SELECT COUNT(*) FROM TB_MEMBER");
+        harness.get_by_label("selectCount").click();
+        let at = |app: &FerriteApp| {
+            let doc = &app.docs[app.active.unwrap()];
+            let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
+            (doc.name(), line)
+        };
+        let sql = "Member_SQL.xml".to_owned();
+        assert!(run_until_slow(&mut harness, |app| at(app) == (sql.clone(), 1)));
+        // SQL 안에서 열면 거꾸로 Controller까지 올라간다(XML은 egov 서버, 그 위 Java는 jdt.ls).
+        let up = ["selectCount", "selectCount", "total", "list"];
+        expect_calls(&mut harness, (&src.join(&sql), 2, 8), false, &up);
         drop(harness);
         clean();
     }
