@@ -1019,6 +1019,31 @@ impl LspHub {
         Some(id)
     }
 
+    /// 호출 계층 항목의 호출들을 그 파일을 맡고 호출 계층을 아는 준비된 서버 모두에 묻는다. (서버, 요청 ID)들.
+    pub fn call_hierarchy(
+        &mut self,
+        path: &Path,
+        method: &str,
+        item: &Value,
+    ) -> Vec<(&'static str, i64)> {
+        let Some(lang) = Lang::from_path(path) else {
+            return Vec::new();
+        };
+        let mut asked = Vec::new();
+        for spec in catalog::servers_for(language_id(lang, path)) {
+            let lsp = self.servers.get_mut(spec.name).and_then(|s| s.lsp.as_mut());
+            let knows = |l: &&mut LanguageServer| {
+                l.is_ready() && supports(l, "textDocument/prepareCallHierarchy")
+            };
+            if let Some(lsp) = lsp.filter(knows) {
+                let id = lsp.request(method, json!({ "item": item }));
+                self.requests.insert((spec.name, id), lang);
+                asked.push((spec.name, id));
+            }
+        }
+        asked
+    }
+
     /// 입력하면 자동완성을 여는 문자(`.`, `::`의 `:` 등). 자동완성을 맡는 서버들이 알려 준 것을 합친다
     /// (요청도 그 서버들에 함께 간다).
     pub fn trigger_characters(&self, path: &Path, lang: Lang) -> Vec<char> {

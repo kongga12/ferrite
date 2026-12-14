@@ -929,3 +929,115 @@ fn 프로젝트의_요청_매핑을_엔드포인트_기호로_낸다() {
     drop(lsp);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn 매퍼_문장과_그것을_부르는_java_메서드를_호출_계층으로_잇는다() {
+    use ferrite_lsp::features::{CallItem, Target, parse_call_items, parse_calls, position_params};
+    use serde_json::json;
+
+    let root = project("calls");
+    let java_dir = root.join("src/main/java/egov/member");
+    fs::create_dir_all(&java_dir).unwrap();
+    let mappers = root.join("src/main/resources/mapper");
+    fs::write(
+        java_dir.join("MemberMapper.java"),
+        "package egov.member;\n\npublic interface MemberMapper {\n    int selectCount(MemberVO vo);\n}\n",
+    )
+    .unwrap();
+    // DAO 방식: 한 메서드가 같은 문장을 두 번 부르고, 다른 문자열(빈칸 든 글·없는 id)도 넘긴다.
+    fs::write(
+        java_dir.join("MemberDAO.java"),
+        "package egov.member;\n\npublic class MemberDAO extends EgovAbstractDAO {\n    public List<?> selectList(MemberVO vo) {\n        log.debug(\"회원 목록\");\n        if (vo == null) {\n            return list(\"Member.selectList\", null);\n        }\n        return list(\"Member.selectList\", vo);\n    }\n\n    public void remove(MemberVO vo) {\n        delete(\"Member.none\", vo);\n    }\n}\n",
+    )
+    .unwrap();
+    let mapper_xml = mappers.join("Member_SQL.xml");
+    let mapper_text = "<mapper namespace=\"egov.member.MemberMapper\">\n  <select id=\"selectCount\" resultType=\"int\">\n    SELECT COUNT(*)\n      FROM TB_MEMBER\n     WHERE NAME = #{name}\n  </select>\n</mapper>\n";
+    fs::write(&mapper_xml, mapper_text).unwrap();
+    let dao_xml = mappers.join("MemberDao_SQL.xml");
+    let dao_text = "<sqlMap namespace=\"Member\">\n  <select id=\"Member.selectList\">SELECT ID FROM TB_MEMBER</select>\n</sqlMap>\n";
+    fs::write(&dao_xml, dao_text).unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    let prepare = |lsp: &mut LanguageServer, path: &std::path::Path, text: &str, needle: &str| {
+        let rope = Rope::from_str(text);
+        let char_idx = rope.byte_to_char(text.find(needle).unwrap() + 1);
+        let params = position_params(path, &rope, char_idx, encoding).unwrap();
+        let id = lsp.request("textDocument/prepareCallHierarchy", params);
+        parse_call_items(&response(lsp, id))
+    };
+    let calls = |lsp: &mut LanguageServer, item: &CallItem, incoming: bool| {
+        let method = match incoming {
+            true => "callHierarchy/incomingCalls",
+            false => "callHierarchy/outgoingCalls",
+        };
+        let id = lsp.request(method, json!({ "item": item.raw }));
+        parse_calls(&response(lsp, id), incoming)
+    };
+    let place = |target: &Target| {
+        let name = target.path.file_name().unwrap().to_string_lossy();
+        format!("{name}:{}", target.range.start.line + 1)
+    };
+    let shown = |found: &[(CallItem, Target)]| -> Vec<(String, String, String)> {
+        let row = |(item, jump): &(CallItem, Target)| {
+            (item.name.clone(), item.detail.clone(), place(jump))
+        };
+        found.iter().map(row).collect()
+    };
+    let row = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+
+    // SQL 안 어디서든 그 문장을 고르고, 위로는 Mapper 인터페이스의 메서드다.
+    lsp.did_open(&mapper_xml, "xml", 1, mapper_text);
+    let count = prepare(&mut lsp, &mapper_xml, mapper_text, "FROM TB_MEMBER");
+    assert_eq!(count.len(), 1);
+    assert_eq!(count[0].name, "selectCount");
+    assert_eq!(
+        count[0].detail, "SELECT COUNT(*) FROM TB_MEMBER WHERE NAME = ?",
+        "한 줄로 편 SQL"
+    );
+    let callers = calls(&mut lsp, &count[0], true);
+    assert_eq!(
+        shown(&callers),
+        [row(
+            "selectCount()",
+            "egov.member.MemberMapper",
+            "MemberMapper.java:4"
+        )]
+    );
+    // 열지 않은 Java 파일의 메서드에서 아래로는 다시 그 문장이다.
+    let down = calls(&mut lsp, &callers[0].0, false);
+    assert_eq!(
+        shown(&down),
+        [row("selectCount", &count[0].detail, "Member_SQL.xml:2")]
+    );
+
+    // DAO 방식: 문자열 id로 부르는 메서드 하나(두 번 불러도), 누르면 첫 호출 자리다.
+    lsp.did_open(&dao_xml, "xml", 1, dao_text);
+    let list = prepare(&mut lsp, &dao_xml, dao_text, "SELECT ID");
+    let callers = calls(&mut lsp, &list[0], true);
+    assert_eq!(
+        shown(&callers),
+        [row(
+            "selectList()",
+            "egov.member.MemberDAO",
+            "MemberDAO.java:7"
+        )]
+    );
+    let down = calls(&mut lsp, &callers[0].0, false);
+    assert_eq!(
+        shown(&down),
+        [row(
+            "Member.selectList",
+            "SELECT ID FROM TB_MEMBER",
+            "MemberDao_SQL.xml:2"
+        )]
+    );
+    // 문장 밖(namespace)은 고를 것이 없다.
+    assert!(prepare(&mut lsp, &mapper_xml, mapper_text, "egov.member").is_empty());
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}
