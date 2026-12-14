@@ -22,7 +22,7 @@ pub enum Rank {
 pub struct Address {
     segments: Vec<String>,
     /// `/`로 시작하거나 앞에 호스트·컨텍스트 경로 EL이 있었다.
-    absolute: bool,
+    pub absolute: bool,
 }
 
 /// 주소를 끊는 글자. 그래서 속성값, 스크립트 문자열, `<%= … %>` 뒤가 모두 된다.
@@ -30,7 +30,7 @@ fn ends(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>')
 }
 
-/// 화면에서 쓰는 주소 모두와 그 바이트 범위. 본문의 글과 태그 이름(`</list>`)은 주소가 아니므로 따옴표 안,
+/// 화면(JSP)과 스크립트(`.js`)에서 쓰는 주소 모두와 그 바이트 범위. 본문의 글과 태그 이름(`</list>`)은 주소가 아니므로 따옴표 안,
 /// `<%= … %>` 뒤, 따옴표 없는 속성값만 본다. JSP 주석은 뺀다(HTML 주석은 옛 스크립트를 감싸는 데 쓰여 본다).
 pub fn addresses(text: &str) -> Vec<(Address, Range<usize>)> {
     let comments: Vec<Range<usize>> = jsp::regions(text)

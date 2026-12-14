@@ -1161,6 +1161,14 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     write("vague.jsp", "<a href=\"list.do\">목록</a>\n");
     write("board/list.jsp", "<a href=\"/board/list.do\">게시판</a>\n");
     let member = write("member/view.jsp", "<a href=\"/member/7.do\">7</a>\n");
+    // 따로 둔 스크립트: 웹 루트와 Spring Boot의 정적 파일 폴더.
+    write(
+        "../../js/board.js",
+        "function load() {\n  $.post(ctx + \"/member/5.do\");\n}\n",
+    );
+    let boot = root.join("src/main/resources/static/js");
+    fs::create_dir_all(&boot).unwrap();
+    fs::write(boot.join("app.js"), "fetch(`${ctx}/member/9.do`);\n").unwrap();
 
     let command = ServerCommand {
         program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
@@ -1208,8 +1216,30 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     // 똑같은 매핑이 있는 `/member/list.do`는 `/{id}.do`의 것이 아니다.
     assert_eq!(
         shown(callers(&mut lsp, "view()")),
-        ["view.jsp:1 /member/7.do"]
+        [
+            "app.js:1 ${ctx}/member/9.do",
+            "view.jsp:1 /member/7.do",
+            "board.js:2 /member/5.do"
+        ]
     );
+    // 이 서버에 열지 않는 `.js`의 주소는 글로 묻는다.
+    let handlers = |lsp: &mut LanguageServer, address: &str| {
+        let id = lsp.request(
+            ferrite_egov::server::HANDLERS,
+            json!({ "address": address }),
+        );
+        let found = ferrite_lsp::features::parse_locations(&response(lsp, id));
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        found
+            .into_iter()
+            .map(|t| format!("{}:{}", name(t.path), t.range.start.line + 1))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        handlers(&mut lsp, "/board/list.do"),
+        ["BoardController.java:6"]
+    );
+    assert!(handlers(&mut lsp, "./util.js").is_empty());
     assert!(
         callers(&mut lsp, "String helper()").is_empty(),
         "매핑 없는 메서드"
@@ -1218,13 +1248,17 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         ask(&mut lsp, item("class MemberController", 5)).is_empty(),
         "필드 초기값에서 부른 클래스"
     );
-    // 화면을 더 펼치면 끝이다.
+    // 화면은 파일(SymbolKind 1)이고, 더 물어도 끝이다.
     let page = callers(&mut lsp, "view()").remove(0).0;
+    assert_eq!(page.raw["kind"], 1);
     let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": page.raw }));
     assert!(parse_calls(&response(&lsp, id), true).is_empty());
     // 열어서 고치는 중이면 저장하지 않은 내용을 본다.
     lsp.did_open(&member, "jsp", 1, "<a href=\"/member/list.do\">목록</a>\n");
-    assert!(callers(&mut lsp, "view()").is_empty());
+    assert_eq!(
+        shown(callers(&mut lsp, "view()")),
+        ["app.js:1 ${ctx}/member/9.do", "board.js:2 /member/5.do"]
+    );
     assert_eq!(
         shown(callers(&mut lsp, "list()")),
         [

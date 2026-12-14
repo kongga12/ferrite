@@ -476,10 +476,11 @@ impl CallTree {
         let start = self.nodes.len();
         self.nodes
             .extend(calls.into_iter().map(|(item, jump)| CallNode {
+                // 파일(요청 주소를 쓰는 화면·스크립트)은 함수가 아니라 트리의 끝이다.
+                children: (item.raw["kind"] == 1).then(Vec::new),
                 item,
                 jump,
                 depth,
-                children: None,
                 open: false,
             }));
         self.nodes[node].children = Some((start..self.nodes.len()).collect());
@@ -631,6 +632,12 @@ mod tests {
         tree.answer(("a", 3), Some(Vec::new()));
         tree.answer(("b", 3), None);
         assert!(tree.unknown(0) && !tree.nodes[0].open);
+        // 파일(요청 주소를 쓰는 화면)은 더 묻지 않는 끝이다.
+        let mut page = call("list.jsp");
+        page.0.raw = serde_json::json!({ "kind": 1 });
+        tree.asked(0, vec![("a", 4)]);
+        tree.answer(("a", 4), Some(vec![call("함수"), page]));
+        assert!(tree.unknown(1) && !tree.unknown(2));
     }
 
     #[test]
