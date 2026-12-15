@@ -19,7 +19,7 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Uri};
 use ropey::Rope;
 use serde_json::{Value, json};
 
-use crate::java::{self, JavaFile, Target, TypeDecl};
+use crate::java::{self, Endpoint, JavaFile, Target, TypeDecl};
 use crate::jpa::{self, Word};
 use crate::jsp;
 use crate::mapper::{self, Aliases, Context, Dialect, Finding, Index, Kind, Severity};
@@ -340,6 +340,26 @@ impl Server {
             .any(|c| SKIP_DIRS.iter().any(|s| c.as_os_str() == *s))
     }
 
+    /// 프로젝트의 요청 매핑. 상수로 쓴 경로는 풀고, 풀지 못하면(라이브러리의 상수 등) 뺀다.
+    fn endpoints(&self) -> Vec<(&PathBuf, &TypeDecl, Endpoint)> {
+        let constants = java::Constants::collect(self.java.values());
+        let mut found = Vec::new();
+        for (path, file) in &self.java {
+            for ty in &file.types {
+                for endpoint in &ty.endpoints {
+                    if let Some(resolved) = constants.resolve(&endpoint.path) {
+                        let endpoint = Endpoint {
+                            path: resolved,
+                            ..endpoint.clone()
+                        };
+                        found.push((path, ty, endpoint));
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// 요청 매핑을 `workspace/symbol` 결과(`SymbolInformation[]`)로. 이름에 질의가 들어 있는 것만
     /// (대소문자 무시, 빈 질의는 모두). 파일 경로 순이다.
     fn endpoint_symbols(&self, params: &Value) -> Value {
@@ -348,29 +368,25 @@ impl Server {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_lowercase();
-        let mut files: Vec<_> = self.java.iter().collect();
-        files.sort_by(|a, b| a.0.cmp(b.0));
+        let mut endpoints = self.endpoints();
+        endpoints.sort_by_key(|(path, ..)| *path);
         let mut symbols = Vec::new();
-        for (path, file) in files {
+        for (path, ty, endpoint) in endpoints {
             let Ok(uri) = path_to_uri(path) else {
                 continue;
             };
-            for ty in &file.types {
-                let container = ty.fqn.rsplit('.').next().unwrap_or(&ty.fqn);
-                for endpoint in &ty.endpoints {
-                    let name = endpoint.label();
-                    if !name.to_lowercase().contains(&query) {
-                        continue;
-                    }
-                    symbols.push(json!({
-                        "name": name,
-                        // SymbolKind::Method
-                        "kind": 6,
-                        "containerName": container,
-                        "location": { "uri": uri, "range": endpoint.location },
-                    }));
-                }
+            let container = ty.fqn.rsplit('.').next().unwrap_or(&ty.fqn);
+            let name = endpoint.label();
+            if !name.to_lowercase().contains(&query) {
+                continue;
             }
+            symbols.push(json!({
+                "name": name,
+                // SymbolKind::Method
+                "kind": 6,
+                "containerName": container,
+                "location": { "uri": uri, "range": endpoint.location },
+            }));
         }
         Value::Array(symbols)
     }
@@ -524,11 +540,9 @@ impl Server {
     /// 변수로 맞는 것은 빼고).
     fn handlers(&self, address: &url::Address) -> Vec<(url::Rank, &PathBuf, lsp_types::Range)> {
         let mut found: Vec<(url::Rank, &PathBuf, lsp_types::Range)> = Vec::new();
-        for (path, file) in &self.java {
-            for endpoint in file.types.iter().flat_map(|t| &t.endpoints) {
-                if let Some(rank) = address.matches(&endpoint.path) {
-                    found.push((rank, path, endpoint.location));
-                }
+        for (path, _, endpoint) in self.endpoints() {
+            if let Some(rank) = address.matches(&endpoint.path) {
+                found.push((rank, path, endpoint.location));
             }
         }
         found.sort_by_key(|(rank, path, at)| (*rank, *path, at.start.line));
@@ -552,13 +566,11 @@ impl Server {
         let here = |at: &lsp_types::Range| {
             item["kind"] == 6 && method.start <= at.start && at.start < method.end
         };
-        let mappings: Vec<&str> = self
-            .java
-            .get(path)
+        let mappings: Vec<String> = self
+            .endpoints()
             .into_iter()
-            .flat_map(|file| file.types.iter().flat_map(|t| &t.endpoints))
-            .filter(|e| here(&e.location))
-            .map(|e| e.path.as_str())
+            .filter(|(file, _, e)| *file == path && here(&e.location))
+            .map(|(_, _, e)| e.path)
             .collect();
         if mappings.is_empty() {
             return Vec::new();
