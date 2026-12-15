@@ -71,7 +71,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
     - Mapper 인터페이스·DAO 문자열 id ↔ XML 문장을 정의로 이동(F12)하고, XML 문장이 없는 Mapper 메서드를 경고한다.
     - 자동완성: `#{}`(iBatis `#…#`) 안의 VO 필드·`@Param` 이름, resultType·parameterType 클래스 이름(별칭 포함), resultMap의 property.
     - JSP 자동완성: taglib의 태그 이름(`<c:`), 사용자 정의 태그의 속성(필수 먼저, 이미 쓴 것 제외), EL 함수(`${fn:`). TLD는 프로젝트, `WEB-INF/lib`, 로컬 Maven 저장소(JSTL·Spring·egov `ui:`·Tiles)에서 읽는다.
-    - JSP 이동(F12): include 경로(`<%@ include file>`, `<jsp:include page>`, `<c:import url>`) → 그 파일, 컨트롤러의 뷰 이름(`return "sample/list"`) → 뷰 리졸버 접두사·접미사로 찾은 JSP(Tiles 정의 이름이면 `tiles.xml`의 그 정의가 적은 JSP, `*/*.tiles` 같은 와일드카드 포함). 화면의 요청 주소(`form action`, `<c:url>`, JSP 안 스크립트나 따로 둔 `.js`의 `"/member/list.do"`)와 컨트롤러의 `"redirect:/…"`·`"forward:/…"` → 그 요청을 처리하는 컨트롤러 메서드.
+    - JSP 이동(F12): include 경로(`<%@ include file>`, `<jsp:include page>`, `<c:import url>`) → 그 파일, 컨트롤러의 뷰 이름(`return "sample/list"`, `void` 처리 메서드는 메서드 이름에서, 요청 경로로 만든 뷰 이름) → 뷰 리졸버 접두사·접미사로 찾은 JSP(Tiles 정의 이름이면 `tiles.xml`의 그 정의가 적은 JSP, `*/*.tiles` 같은 와일드카드 포함). 화면의 요청 주소(`form action`, `<c:url>`, JSP 안 스크립트나 따로 둔 `.js`의 `"/member/list.do"`)와 컨트롤러의 `"redirect:/…"`·`"forward:/…"` → 그 요청을 처리하는 컨트롤러 메서드.
     - JSP: 이스케이프 없이 출력하는 EL(`${…}`)·`<%= %>`를 알린다.
     - Spring XML 설정: 없는 빈 참조·프로젝트 클래스·property를 경고하고, 빈·class·property·`${키}`(→ `.properties`)·import로 이동하며, class·빈 이름·property·프로퍼티 키를 완성한다.
     - JPA: `@Query` JPQL 안의 엔티티·필드 완성, IDENTITY를 지원하지 않는 Oracle 방언에서 `@GeneratedValue(IDENTITY)` 경고. 요청 값(`param`·`header`·`cookie`, `request.getParameter`)은 경고, 그 밖의 값은 정보다. `<c:out>`·`fn:escapeXml`로 감싸면 사라진다.

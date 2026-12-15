@@ -548,7 +548,9 @@ impl Server {
             {
                 return self.handler_locations(url::parse(&value));
             }
-            self.java_targets(&text, offset)
+            let mut targets = self.java_targets(&text, offset);
+            targets.extend(self.default_views(&path, offset));
+            targets
         } else {
             self.xml_targets(&path, offset)
         };
@@ -1054,13 +1056,52 @@ impl Server {
         views
     }
 
-    /// 이 JSP를 뷰 이름으로 돌려주는 컨트롤러 메서드(`return "member/list"`, `new ModelAndView("…")`).
-    /// 뷰 이름에는 파일 이름이 든다고 보고, 그 글자가 없는 Java 파일은 풀지 않는다.
+    /// 커서가 `void` 처리 메서드의 이름이면 요청 경로로 만든 뷰 이름의 JSP.
+    fn default_views(&self, path: &Path, offset: usize) -> Vec<(PathBuf, Range<usize>)> {
+        let mut found = Vec::new();
+        for (file, _, endpoint) in self.endpoints() {
+            let here = endpoint.name_range.start <= offset && offset <= endpoint.name_range.end;
+            if file != path || !endpoint.void || !here {
+                continue;
+            }
+            for view in
+                web::default_view(&endpoint.path).map_or_else(Vec::new, |v| self.view_files(&v))
+            {
+                if !found.iter().any(|(f, _)| *f == view) {
+                    found.push((view, 0..0));
+                }
+            }
+        }
+        found
+    }
+
+    /// 이 JSP를 뷰 이름으로 돌려주는 컨트롤러 메서드(`return "member/list"`, `new ModelAndView("…")`, 요청
+    /// 경로로 뷰를 고르는 `void` 메서드). 뷰 이름에는 파일 이름이 든다고 보고, 그 글자가 없는 Java 파일은
+    /// 풀지 않는다.
     fn controllers_rendering(&self, page: &Path) -> Vec<Caller> {
         let Some(stem) = page.file_stem().map(|s| s.to_string_lossy()) else {
             return Vec::new();
         };
         let mut callers: Vec<Caller> = Vec::new();
+        for (file, ty, endpoint) in self.endpoints() {
+            let shows = |view: String| self.view_files(&view).iter().any(|v| v == page);
+            if !endpoint.void
+                || !endpoint.path.contains(stem.as_ref())
+                || !web::default_view(&endpoint.path).is_some_and(shows)
+            {
+                continue;
+            }
+            let same = |c: &Caller| c.file == *file && c.range == endpoint.name_range;
+            if !callers.iter().any(same) {
+                callers.push(Caller {
+                    owner: ty.fqn.clone(),
+                    name: endpoint.method.clone(),
+                    file: file.clone(),
+                    range: endpoint.name_range.clone(),
+                    from: vec![endpoint.name_range.clone()],
+                });
+            }
+        }
         for file in self.java.keys() {
             let text = self.rope(file).to_string();
             if !text.contains(stem.as_ref()) {

@@ -126,6 +126,11 @@ pub struct Endpoint {
     pub methods: Vec<String>,
     /// 처리 메서드 이름의 위치(UTF-16 LSP 위치). 기호를 찾을 때 파일을 다시 읽지 않게 미리 센다.
     pub location: lsp_types::Range,
+    /// 처리 메서드 이름과 그 바이트 범위.
+    pub method: String,
+    pub name_range: Range<usize>,
+    /// 처리 메서드가 `void`인가(뷰 이름을 요청 주소에서 만든다).
+    pub void: bool,
 }
 
 impl Endpoint {
@@ -351,12 +356,21 @@ fn endpoints_of(
             utf16_position(text, name.start_byte()),
             utf16_position(text, name.end_byte()),
         );
+        let void = method
+            .child_by_field_name("type")
+            .is_some_and(|t| t.kind() == "void_type");
         for prefix in &prefixes {
             for path in &paths {
                 found.push(Endpoint {
                     path: join_path(prefix, path),
                     methods: methods.clone(),
                     location,
+                    method: name
+                        .utf8_text(text.as_bytes())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    name_range: name.byte_range(),
+                    void,
                 });
             }
         }
@@ -946,7 +960,7 @@ public class BoardController {
     public String view() { return "x"; }
 
     @PostMapping(path = "save.do")
-    public String save() { return "x"; }
+    public void save() {}
 
     @RequestMapping(value = "/del.do", method = {RequestMethod.POST, RequestMethod.DELETE})
     public String 삭제() { return "x"; }
@@ -990,6 +1004,13 @@ public class NotController {
                 "@/api/items -- GET",
             ]
         );
+        let voids: Vec<&str> = file.types[0]
+            .endpoints
+            .iter()
+            .filter(|e| e.void)
+            .map(|e| e.method.as_str())
+            .collect();
+        assert_eq!(voids, ["save"]);
         // 위치는 처리 메서드 이름(UTF-16): `삭제`는 두 글자다.
         let delete = &file.types[0].endpoints[4];
         assert_eq!(delete.location.start.line, 15);
