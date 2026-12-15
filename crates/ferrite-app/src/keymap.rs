@@ -38,6 +38,7 @@ pub enum Command {
     SymbolSearch,
     Outline,
     Terminal,
+    SplitEditor,
     SourceControl,
     Keys,
     Complete,
@@ -270,6 +271,13 @@ const TABLE: &[Row] = &[
         "터미널",
         &["Control+`"],
         &["Ctrl+Alt+Shift+T"],
+    ),
+    (
+        Command::SplitEditor,
+        "view.splitEditor",
+        "에디터 나누기/합치기",
+        &["Ctrl+\\"],
+        &["Ctrl+\\"],
     ),
     (
         Command::SourceControl,

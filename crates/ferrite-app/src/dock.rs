@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum Pane {
     Project,
     Editor,
+    /// 나눈 에디터의 오른쪽. 무엇을 보이는지는 저장하지 않아 다음 실행 때는 뺀다.
+    Editor2,
     Terminal,
     Problems,
     Search,
@@ -48,9 +50,10 @@ const TOOLS: [Pane; 15] = [
     Pane::Calls,
 ];
 
-const ALL: [Pane; 17] = [
+const ALL: [Pane; 18] = [
     Pane::Project,
     Pane::Editor,
+    Pane::Editor2,
     Pane::Terminal,
     Pane::Problems,
     Pane::Search,
@@ -73,6 +76,7 @@ impl Pane {
         match self {
             Pane::Project => "프로젝트",
             Pane::Editor => "에디터",
+            Pane::Editor2 => "에디터 2",
             Pane::Terminal => "터미널",
             Pane::Problems => "문제",
             Pane::Search => "검색",
@@ -92,7 +96,7 @@ impl Pane {
     }
 
     pub fn closable(self) -> bool {
-        TOOLS.contains(&self)
+        self == Pane::Editor2 || TOOLS.contains(&self)
     }
 }
 
@@ -170,10 +174,30 @@ pub fn show(layout: &mut Layout, pane: Pane) {
         return;
     }
     // 에디터는 늘 있다(불러올 때 확인하고, 닫지 못한다).
-    let Some(editor) = layout.tiles.find_pane(&Pane::Editor) else {
+    if let Some(editor) = layout.tiles.find_pane(&Pane::Editor) {
+        insert_beside(layout, editor, pane, LinearDir::Vertical, 0.7);
+    }
+}
+
+/// 에디터 오른쪽에 둘째 에디터를 반씩 나눠 둔다. 이미 있으면 그대로.
+pub fn split_editor(layout: &mut Layout) {
+    if layout.tiles.find_pane(&Pane::Editor2).is_some() {
         return;
-    };
-    let anchor = layout.tiles.parent_of(editor).unwrap_or(editor);
+    }
+    if let Some(editor) = layout.tiles.find_pane(&Pane::Editor) {
+        insert_beside(layout, editor, Pane::Editor2, LinearDir::Horizontal, 0.5);
+    }
+}
+
+/// `beside`가 든 묶음을 `dir`로 나눠 뒤쪽에 `pane`의 새 묶음을 둔다(앞쪽 몫 `share`).
+fn insert_beside(
+    layout: &mut Layout,
+    beside: egui_tiles::TileId,
+    pane: Pane,
+    dir: LinearDir,
+    share: f32,
+) {
+    let anchor = layout.tiles.parent_of(beside).unwrap_or(beside);
     // 새 나눔도 anchor를 자식으로 가지므로, 원래 부모는 나눔을 넣기 전에 찾아 둔다.
     let parent = layout.tiles.parent_of(anchor);
     let id = layout.tiles.insert_pane(pane);
@@ -181,9 +205,9 @@ pub fn show(layout: &mut Layout, pane: Pane) {
     let split = layout
         .tiles
         .insert_new(Tile::Container(Container::Linear(Linear::new_binary(
-            LinearDir::Vertical,
+            dir,
             [anchor, tabs],
-            0.7,
+            share,
         ))));
     match parent.and_then(|p| layout.tiles.get_mut(p)) {
         Some(Tile::Container(container)) => {
@@ -218,6 +242,7 @@ pub fn load(path: Option<&Path>) -> Layout {
     // 참조·호출 계층 결과는 저장하지 않으므로, 빈 창이 남지 않게 뺀다.
     hide(&mut layout, Pane::References);
     hide(&mut layout, Pane::Calls);
+    hide(&mut layout, Pane::Editor2);
     layout
 }
 
@@ -292,12 +317,36 @@ mod tests {
     }
 
     #[test]
+    fn 에디터를_오른쪽으로_반씩_나눈다() {
+        let mut layout = default_layout();
+        split_editor(&mut layout);
+        split_editor(&mut layout);
+        assert!(is_valid(&layout), "둘째 에디터는 하나만");
+        let split = layout
+            .tiles
+            .parent_of(parent(&layout, Pane::Editor2))
+            .unwrap();
+        assert!(matches!(
+            layout.tiles.get(split),
+            Some(Tile::Container(Container::Linear(l))) if l.dir == LinearDir::Horizontal
+        ));
+        assert_eq!(
+            layout.tiles.parent_of(parent(&layout, Pane::Editor)),
+            Some(split)
+        );
+        // 도구 창은 여전히 에디터 아래에 붙는다.
+        show(&mut layout, Pane::Terminal);
+        assert!(is_shown(&layout, Pane::Editor2) && is_shown(&layout, Pane::Terminal));
+    }
+
+    #[test]
     fn 저장한_배치를_되살리고_깨졌으면_기본_배치로() {
         let dir = std::env::temp_dir().join(format!("ferrite-dock-{}", std::process::id()));
         let path = dir.join("layout.json");
         let mut layout = default_layout();
         show(&mut layout, Pane::Terminal);
         show(&mut layout, Pane::References);
+        split_editor(&mut layout);
         save(&path, &layout).unwrap();
 
         let loaded = load(Some(&path));
@@ -305,6 +354,10 @@ mod tests {
         assert!(
             loaded.tiles.find_pane(&Pane::References).is_none(),
             "참조 결과는 저장하지 않으므로 창도 뺀다"
+        );
+        assert!(
+            loaded.tiles.find_pane(&Pane::Editor2).is_none(),
+            "나눈 쪽이 보이던 문서는 저장하지 않으므로 창도 뺀다"
         );
 
         std::fs::write(&path, "{").unwrap();
