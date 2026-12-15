@@ -198,6 +198,110 @@ pub fn view_files(name: &str, views: &[(String, String)], roots: &[PathBuf]) -> 
     found
 }
 
+/// Tiles 정의 하나: 이름과 그 정의가 직접 적은 화면 경로(속성 값, 템플릿 순).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TilesDef {
+    pub name: String,
+    pub pages: Vec<String>,
+}
+
+/// Tiles 설정(`<tiles-definitions>`)의 정의들. Tiles 설정이 아니면 빈 목록.
+pub fn tiles_definitions(xml: &str) -> Vec<TilesDef> {
+    if !xml.contains("<tiles-definitions") {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("<definition") {
+        let def = &rest[at..];
+        rest = &def["<definition".len()..];
+        let Some(tag_end) = def.find('>') else {
+            break;
+        };
+        let start_tag = &def[..tag_end];
+        let Some(name) = attribute(start_tag, "name") else {
+            continue;
+        };
+        let body = if start_tag.ends_with('/') {
+            ""
+        } else {
+            def.find("</definition>")
+                .map_or("", |end| &def[tag_end..end])
+        };
+        let values = body.match_indices("<put-attribute").filter_map(|(p, _)| {
+            attribute(
+                &body[p..body[p..].find('>').map_or(body.len(), |e| p + e)],
+                "value",
+            )
+        });
+        let pages = values
+            .chain(attribute(start_tag, "template"))
+            .map(str::trim)
+            .filter(|v| v.ends_with(".jsp"))
+            .map(str::to_owned)
+            .collect();
+        found.push(TilesDef {
+            name: name.trim().to_owned(),
+            pages,
+        });
+    }
+    found
+}
+
+/// 뷰 이름이 가리키는 Tiles 화면 파일. 이름이 똑같은 정의를 먼저 보고, 없으면 처음 맞는 와일드카드 정의
+/// (`*`는 `/`를 넘지 않고 `**`는 넘는다)의 경로에 `{1}`…을 채운다. 웹 루트 아래에 있는 파일만 낸다.
+pub fn tiles_files(name: &str, defs: &[&TilesDef], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let pages = match defs.iter().find(|d| d.name == name) {
+        Some(def) => def.pages.clone(),
+        None => defs
+            .iter()
+            .find_map(|d| {
+                let pattern = d.name.strip_prefix("WILDCARD:").unwrap_or(&d.name);
+                let groups = wildcard(pattern, name).filter(|g| !g.is_empty())?;
+                let fill = |page: &String| {
+                    let mut page = page.clone();
+                    for (i, group) in groups.iter().enumerate() {
+                        page = page.replace(&format!("{{{}}}", i + 1), group);
+                    }
+                    page
+                };
+                Some(d.pages.iter().map(fill).collect::<Vec<_>>())
+            })
+            .unwrap_or_default(),
+    };
+    let mut found = Vec::new();
+    for page in pages {
+        for root in roots {
+            let path = join(root, &page);
+            if path.is_file() && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// 와일드카드 이름에 맞으면 별마다 잡은 글. 왼쪽 별을 짧게 잡는다.
+fn wildcard<'a>(pattern: &str, name: &'a str) -> Option<Vec<&'a str>> {
+    let Some(star) = pattern.find('*') else {
+        return (pattern == name).then(Vec::new);
+    };
+    let rest = name.strip_prefix(&pattern[..star])?;
+    let deep = pattern[star..].starts_with("**");
+    let tail = &pattern[star + if deep { 2 } else { 1 }..];
+    for end in (0..=rest.len()).filter(|&e| rest.is_char_boundary(e)) {
+        let group = &rest[..end];
+        if !deep && group.contains('/') {
+            break;
+        }
+        if let Some(mut groups) = wildcard(tail, &rest[end..]) {
+            groups.insert(0, group);
+            return Some(groups);
+        }
+    }
+    None
+}
+
 /// `web.xml`의 `<taglib><taglib-uri>…</taglib-uri><taglib-location>…</taglib-location>` 매핑.
 pub fn taglib_locations(xml: &str) -> Vec<(String, String)> {
     let text_of = |block: &str, name: &str| {
@@ -293,6 +397,68 @@ mod tests {
             taglib_locations(web),
             vec![("/customs".into(), "/WEB-INF/tlds/customs.tld".into())]
         );
+    }
+
+    #[test]
+    fn tiles_정의로_뷰_이름을_화면에_잇는다() {
+        let xml = r#"<?xml version="1.0"?>
+<tiles-definitions>
+  <definition name="layout" template="/WEB-INF/tiles/layout.jsp">
+    <put-attribute name="header" value="/WEB-INF/tiles/header.jsp"/>
+    <put-attribute name="title" value="회원"/>
+  </definition>
+  <definition name="*/*.tiles" extends="layout">
+    <put-attribute name="body" value="/WEB-INF/jsp/{1}/{2}.jsp" />
+  </definition>
+  <definition name="member/list.tiles" extends="layout">
+    <put-attribute name="body" value="/WEB-INF/jsp/member/special.jsp"/>
+  </definition>
+  <definition name="WILDCARD:admin/**" extends="layout">
+    <put-attribute name="body" value="/WEB-INF/jsp/admin/{1}.jsp"/>
+  </definition>
+  <definition name="blank" template="/WEB-INF/tiles/blank.jsp"/>
+</tiles-definitions>"#;
+        let defs = tiles_definitions(xml);
+        assert_eq!(
+            defs[0],
+            TilesDef {
+                name: "layout".into(),
+                pages: vec![
+                    "/WEB-INF/tiles/header.jsp".into(),
+                    "/WEB-INF/tiles/layout.jsp".into()
+                ],
+            },
+            "속성 값 다음 템플릿, JSP가 아닌 값은 뺀다"
+        );
+        assert_eq!(defs[4].pages, ["/WEB-INF/tiles/blank.jsp"]);
+        assert!(tiles_definitions("<beans><definition name=\"a\"/></beans>").is_empty());
+
+        let root = std::env::temp_dir().join(format!("ferrite-egov-tiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = |path: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            file
+        };
+        let board = file("WEB-INF/jsp/board/list.jsp");
+        let special = file("WEB-INF/jsp/member/special.jsp");
+        file("WEB-INF/jsp/member/list.jsp");
+        file("WEB-INF/jsp/a/b/list.jsp");
+        let code = file("WEB-INF/jsp/admin/code/list.jsp");
+        let roots = vec![root.clone()];
+        let defs: Vec<&TilesDef> = defs.iter().collect();
+        let files = |name: &str| tiles_files(name, &defs, &roots);
+        assert_eq!(files("board/list.tiles"), [board]);
+        assert_eq!(
+            files("member/list.tiles"),
+            [special],
+            "이름이 똑같은 정의가 먼저"
+        );
+        assert!(files("a/b/list.tiles").is_empty(), "*는 /를 넘지 않는다");
+        assert_eq!(files("admin/code/list"), [code], "**는 /를 넘는다");
+        assert!(files("board/none.tiles").is_empty(), "없는 파일");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
