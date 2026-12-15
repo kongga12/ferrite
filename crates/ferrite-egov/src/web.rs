@@ -198,6 +198,22 @@ pub fn view_files(name: &str, views: &[(String, String)], roots: &[PathBuf]) -> 
     found
 }
 
+/// 뷰 이름을 돌려주지 않는(`void`) 처리 메서드의 뷰 이름. Spring의 `DefaultRequestToViewNameTranslator`처럼
+/// 요청 경로에서 앞뒤 `/`와 확장자를 뺀다(`/member/list.do` → `member/list`). 경로 변수가 든 경로는 실제
+/// 요청마다 달라 None.
+pub fn default_view(path: &str) -> Option<String> {
+    if path.contains(['{', '*']) {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let last = path.rfind('/').map_or(0, |slash| slash + 1);
+    let view = match path[last..].rfind('.') {
+        Some(dot) => &path[..last + dot],
+        None => path,
+    };
+    (!view.is_empty()).then(|| view.to_owned())
+}
+
 /// Tiles 정의 하나: 이름과 그 정의가 직접 적은 화면 경로(속성 값, 템플릿 순).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TilesDef {
@@ -397,6 +413,22 @@ mod tests {
             taglib_locations(web),
             vec![("/customs".into(), "/WEB-INF/tlds/customs.tld".into())]
         );
+    }
+
+    #[test]
+    fn void_처리_메서드의_뷰_이름을_요청_경로로_만든다() {
+        assert_eq!(
+            default_view("/member/list.do").as_deref(),
+            Some("member/list")
+        );
+        assert_eq!(default_view("/member/list").as_deref(), Some("member/list"));
+        assert_eq!(
+            default_view("/v1.0/list/").as_deref(),
+            Some("v1.0/list"),
+            "확장자는 끝 조각에서만"
+        );
+        assert_eq!(default_view("/member/{id}.do"), None, "경로 변수");
+        assert_eq!(default_view("/"), None);
     }
 
     #[test]
