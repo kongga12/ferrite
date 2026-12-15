@@ -3254,8 +3254,8 @@ impl FerriteApp {
         };
         let item = tree.item(node);
         let java = Lang::from_path(&item.target.path) == Some(Lang::Java);
-        let asked = if tree.incoming && crate::lsp_ui::is_script_file(item) {
-            // 스크립트 파일(맨 위 코드)을 부르는 것은 그것을 싣는 화면이다. egov 서버만 안다.
+        let asked = if tree.incoming && crate::lsp_ui::is_page_file(item) {
+            // 화면 파일을 부르는 것은 그것을 싣는(스크립트)·넣는(JSP) 화면이다. egov 서버만 안다.
             self.hub.ensure_builtin();
             // 요청 번호는 서버마다 센다. 답은 (서버, 번호)로 맞추니 JSP로 적어도 된다.
             let params = |_| Some(serde_json::json!({ "item": item.raw }));
@@ -8908,7 +8908,7 @@ third"
                 ),
                 (
                     "../../webapp/WEB-INF/jsp/layout.jsp",
-                    "<script src=\"${ctx}/js/member.js\"></script>\n",
+                    "<script src=\"${ctx}/js/member.js\"></script>\n<%@ include file=\"/WEB-INF/jsp/main.jsp\" %>\n",
                 ),
                 (
                     "../../webapp/js/member.js",
@@ -8970,15 +8970,25 @@ third"
             let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
             rows.ends_with(&ends)
         }));
-        // 화면은 함수가 아니라 트리의 끝이다. 스크립트는 그것을 싣는 화면이 부른다(TypeScript 서버가 없어도).
-        assert_eq!(harness.query_all_by_label("▶").count(), 1);
+        // 스크립트를 부르는 것은 그것을 싣는 화면, JSP는 넣는 화면이다(TypeScript 서버가 없어도).
+        assert_eq!(harness.query_all_by_label("▶").count(), 2);
         harness.query_all_by_label("▶").last().unwrap().click();
         let loader = (5, "layout.jsp".to_owned());
         assert!(run_until_slow(&mut harness, |app| {
             let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
             rows.last() == Some(&loader)
         }));
-        assert_eq!(harness.query_all_by_label("▶").count(), 0);
+        harness.query_all_by_label("▶").next().unwrap().click();
+        let ends = [
+            (4, "main.jsp".to_owned()),
+            loader.clone(),
+            (4, "member.js".to_owned()),
+            loader.clone(),
+        ];
+        assert!(run_until_slow(&mut harness, |app| {
+            let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+            rows.ends_with(&ends)
+        }));
         // 쓰는 주소가 옆에 보이고, 누르면 그 줄로 간다.
         harness.get_by_label("/member/list.do");
         harness.get_by_label("main.jsp").click();
