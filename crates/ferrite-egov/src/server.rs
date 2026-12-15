@@ -122,6 +122,21 @@ struct Caller {
     from: Vec<Range<usize>>,
 }
 
+/// 문자열 `arg`를 쓰는 메서드를 부르는 쪽 목록에 넣는다. 같은 메서드면 자리만 더한다.
+fn add_caller(callers: &mut Vec<Caller>, file: &Path, arg: &java::StringArg) {
+    let same = |c: &&mut Caller| c.file == file && c.range == arg.method_range;
+    match callers.iter_mut().find(same) {
+        Some(caller) => caller.from.push(arg.range.clone()),
+        None => callers.push(Caller {
+            owner: arg.owner.clone(),
+            name: arg.method.clone(),
+            file: file.to_path_buf(),
+            range: arg.method_range.clone(),
+            from: vec![arg.range.clone()],
+        }),
+    }
+}
+
 /// `CallHierarchyItem`. `range`는 이름의 바이트 범위다.
 fn call_item(
     path: &Path,
@@ -792,7 +807,8 @@ impl Server {
 
     /// 매퍼 문장이면 그것을 부르는 Java 메서드(Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO
     /// 메서드), 컨트롤러 메서드면 그 요청 주소를 쓰는 화면,
-    /// 스크립트면 그것을 싣는 화면, JSP면 그것을 넣는 화면. Java끼리의 호출은 jdt.ls가 답한다.
+    /// 스크립트면 그것을 싣는 화면, JSP면 그것을 뷰로 돌려주는 컨트롤러 메서드와 넣는 화면. Java끼리의 호출은
+    /// jdt.ls가 답한다.
     fn incoming_calls(&self, params: &Value) -> Value {
         let Some((path, offset)) = self.item_at(params) else {
             return Value::Null;
@@ -801,7 +817,9 @@ impl Server {
             return Value::Array(self.pages_calling(&path, params));
         }
         if is_jsp(&path) {
-            return Value::Array(self.pages_including(&path));
+            let mut calls = self.caller_calls(self.controllers_rendering(&path));
+            calls.extend(self.pages_including(&path));
+            return Value::Array(calls);
         }
         if is_page(&path) {
             return Value::Array(self.pages_loading(&path));
@@ -837,27 +855,10 @@ impl Server {
                 if !self.statements(Some(id)).contains(&here) {
                     continue;
                 }
-                let same = |c: &&mut Caller| c.file == *file && c.range == arg.method_range;
-                match callers.iter_mut().find(same) {
-                    Some(caller) => caller.from.push(arg.range.clone()),
-                    None => callers.push(Caller {
-                        owner: arg.owner.clone(),
-                        name: arg.method.clone(),
-                        file: file.clone(),
-                        range: arg.method_range.clone(),
-                        from: vec![arg.range.clone()],
-                    }),
-                }
+                add_caller(&mut callers, file, &arg);
             }
         }
-        callers.sort_by(|a, b| (&a.file, a.range.start).cmp(&(&b.file, b.range.start)));
-        let calls = callers.iter().filter_map(|c| {
-            let rope = self.rope(&c.file);
-            let item = call_item(&c.file, &rope, &format!("{}()", c.name), &c.owner, &c.range)?;
-            let from: Vec<_> = c.from.iter().map(|r| lsp_range(&rope, r)).collect();
-            Some(json!({ "from": item, "fromRanges": from }))
-        });
-        Value::Array(calls.collect())
+        Value::Array(self.caller_calls(callers))
     }
 
     /// 이 Java 메서드가 부르는 매퍼 문장: Mapper 인터페이스 메서드면 그 문장, 아니면 안에서 문자열 id로
@@ -1029,24 +1030,66 @@ impl Server {
         // 컨트롤러가 돌려주는 뷰 이름(`return "sample/list";`, `new ModelAndView("…")`). 파일이
         // 있을 때만 대상이라 다른 문자열에 잘못 붙지 않는다.
         let views = match &target {
-            Some(Target::StatementId(name)) => {
-                // 설정 파일 순으로 본다(정의가 겹치면 먼저 읽힌 것이 이긴다).
-                let mut files: Vec<_> = self.tiles.iter().collect();
-                files.sort_by_key(|(path, _)| *path);
-                let defs: Vec<&web::TilesDef> = files.into_iter().flat_map(|(_, d)| d).collect();
-                let mut views = web::tiles_files(name, &defs, &self.web_roots);
-                for view in web::view_files(name, &self.views, &self.web_roots) {
-                    if !views.contains(&view) {
-                        views.push(view);
-                    }
-                }
-                views
-            }
+            Some(Target::StatementId(name)) => self.view_files(name),
             _ => Vec::new(),
         };
         self.statements(target)
             .into_iter()
             .chain(views.into_iter().map(|view| (view, 0..0)))
+            .collect()
+    }
+
+    /// 뷰 이름이 가리키는 JSP: Tiles 정의가 적은 것, 그다음 뷰 리졸버의 접두사·접미사로 찾은 것.
+    fn view_files(&self, name: &str) -> Vec<PathBuf> {
+        // 설정 파일 순으로 본다(정의가 겹치면 먼저 읽힌 것이 이긴다).
+        let mut files: Vec<_> = self.tiles.iter().collect();
+        files.sort_by_key(|(path, _)| *path);
+        let defs: Vec<&web::TilesDef> = files.into_iter().flat_map(|(_, d)| d).collect();
+        let mut views = web::tiles_files(name, &defs, &self.web_roots);
+        for view in web::view_files(name, &self.views, &self.web_roots) {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        }
+        views
+    }
+
+    /// 이 JSP를 뷰 이름으로 돌려주는 컨트롤러 메서드(`return "member/list"`, `new ModelAndView("…")`).
+    /// 뷰 이름에는 파일 이름이 든다고 보고, 그 글자가 없는 Java 파일은 풀지 않는다.
+    fn controllers_rendering(&self, page: &Path) -> Vec<Caller> {
+        let Some(stem) = page.file_stem().map(|s| s.to_string_lossy()) else {
+            return Vec::new();
+        };
+        let mut callers: Vec<Caller> = Vec::new();
+        for file in self.java.keys() {
+            let text = self.rope(file).to_string();
+            if !text.contains(stem.as_ref()) {
+                continue;
+            }
+            for arg in java::string_args(&text) {
+                if !arg.value.contains(stem.as_ref())
+                    || !self.view_files(&arg.value).iter().any(|v| v == page)
+                {
+                    continue;
+                }
+                add_caller(&mut callers, file, &arg);
+            }
+        }
+        callers
+    }
+
+    /// 부르는 메서드들을 들어오는 호출로(파일, 자리 순).
+    fn caller_calls(&self, mut callers: Vec<Caller>) -> Vec<Value> {
+        callers.sort_by(|a, b| (&a.file, a.range.start).cmp(&(&b.file, b.range.start)));
+        callers
+            .iter()
+            .filter_map(|c| {
+                let rope = self.rope(&c.file);
+                let name = format!("{}()", c.name);
+                let item = call_item(&c.file, &rope, &name, &c.owner, &c.range)?;
+                let from: Vec<_> = c.from.iter().map(|r| lsp_range(&rope, r)).collect();
+                Some(json!({ "from": item, "fromRanges": from }))
+            })
             .collect()
     }
 

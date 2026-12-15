@@ -1180,7 +1180,7 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     fs::write(&controller, controller_text).unwrap();
     fs::write(
         java_dir.join("BoardController.java"),
-        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public String list() {\n        return \"board/list\";\n    }\n}\n",
+        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public ModelAndView list() {\n        return new ModelAndView(\"board/list\");\n    }\n}\n",
     )
     .unwrap();
     let web = root.join("src/main/webapp/WEB-INF/jsp");
@@ -1228,6 +1228,11 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     );
     write("board/view.jsp", "게시판\n");
     write("board/show.jsp", "<%@ include file=\"view.jsp\" %>\n");
+    // 뷰 이름 → JSP(컨트롤러가 돌려주는 화면).
+    write(
+        "../config/dispatcher-servlet.xml",
+        "<beans><bean class=\"org.springframework.web.servlet.view.UrlBasedViewResolver\" p:prefix=\"/WEB-INF/jsp/\" p:suffix=\".jsp\"/></beans>\n",
+    );
 
     let command = ServerCommand {
         program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
@@ -1307,7 +1312,8 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         ask(&mut lsp, item("class MemberController", 5)).is_empty(),
         "필드 초기값에서 부른 클래스"
     );
-    // 화면과 스크립트는 파일(SymbolKind 1)이다. 스크립트를 부르는 것은 그것을 싣는 화면, JSP는 넣는 화면이다.
+    // 화면과 스크립트는 파일(SymbolKind 1)이다. 스크립트를 부르는 것은 그것을 싣는 화면, JSP는 그것을 뷰로
+    // 돌려주는 컨트롤러 메서드와 넣는 화면이다.
     let pages = callers(&mut lsp, "view()");
     let file = |name: &str| {
         let found = pages.iter().find(|(item, _)| item.name == name).unwrap();
@@ -1333,9 +1339,27 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     assert_eq!(
         shown(loaders(&mut lsp, file("view.jsp"))),
         [
+            "view():12 egov.member.MemberController",
             "frame.jsp:2 /WEB-INF/jsp/member/view.jsp",
             "detail.jsp:1 view.jsp"
         ]
+    );
+    // 직접 만든 파일 항목(이름이 같은 다른 폴더의 화면, `new ModelAndView`로 돌려주는 화면).
+    let page = |path: &str| {
+        let at = json!({ "line": 0, "character": 0 });
+        json!({
+            "name": path, "kind": 1,
+            "range": { "start": at, "end": at }, "selectionRange": { "start": at, "end": at },
+            "uri": ferrite_lsp::uri::path_to_uri(&web.join(path)).unwrap(),
+        })
+    };
+    assert_eq!(
+        shown(loaders(&mut lsp, page("board/view.jsp"))),
+        ["show.jsp:1 view.jsp"]
+    );
+    assert_eq!(
+        shown(loaders(&mut lsp, page("board/list.jsp"))),
+        ["list():7 egov.member.BoardController"]
     );
     // 이름이 같은 스크립트가 여럿이면 상대 주소로는 어느 것인지 모른다.
     let common = json!({

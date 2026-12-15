@@ -393,7 +393,8 @@ pub struct JavaFile {
     pub types: Vec<TypeDecl>,
 }
 
-/// 메서드 안에서 호출의 인자로 쓴 문자열(`selectList("ns.id", vo)`)과 그 메서드. 빈칸이 든 글은 id가 아니라 뺀다.
+/// 메서드 안에서 호출의 인자로 쓰거나(`selectList("ns.id", vo)`) 돌려준(`return "member/list"`) 문자열과 그
+/// 메서드. 빈칸이 든 글은 id·뷰 이름이 아니라 뺀다.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StringArg {
     pub value: String,
@@ -683,7 +684,8 @@ fn collect_types(node: Node<'_>, text: &str, package: Option<&str>, found: &mut 
     }
 }
 
-/// 메서드 안에서 호출의 인자로 쓴 문자열들(DAO 방식의 문장 id를 찾는 데 쓴다). 색인에 넣지 않고 물을 때 찾는다
+/// 메서드 안에서 호출의 인자로 쓰거나 돌려준 문자열들(DAO 방식의 문장 id, 컨트롤러의 뷰 이름을 찾는 데 쓴다).
+/// 색인에 넣지 않고 물을 때 찾는다
 /// (모든 파일에서 모으면 색인이 4분의 1쯤 느려진다).
 pub fn string_args(text: &str) -> Vec<StringArg> {
     let mut found = Vec::new();
@@ -718,7 +720,11 @@ fn collect_string_args<'a>(
                 owner = Some((ty, node.child_by_field_name("name")));
             }
         }
-        "string_literal" if node.parent().is_some_and(|p| p.kind() == "argument_list") => {
+        "string_literal"
+            if node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "argument_list" | "return_statement")) =>
+        {
             let fragment = children(node).find(|n| n.kind() == "string_fragment");
             if let (Some(fragment), Some((ty, Some(method)))) = (fragment, owner)
                 && let (Ok(value), Ok(name)) = (
