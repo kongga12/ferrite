@@ -1208,6 +1208,14 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     write("../../js/loader.js", "$.getScript('/js/board.js');\n");
     write("../../js/common.js", "var a;\n");
     write("../../lib/common.js", "var b;\n");
+    // JSP를 넣는 화면: 상대 경로, 웹 루트 기준 경로(EL이 섞인 경로는 못 푼다), 이름이 같은 다른 JSP.
+    write("member/detail.jsp", "<%@ include file=\"view.jsp\" %>\n");
+    write(
+        "frame.jsp",
+        "<c:import url=\"${base}/member/view.jsp\"/>\n<jsp:include page=\"/WEB-INF/jsp/member/view.jsp\" flush=\"true\"/>\n",
+    );
+    write("board/view.jsp", "게시판\n");
+    write("board/show.jsp", "<%@ include file=\"view.jsp\" %>\n");
 
     let command = ServerCommand {
         program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
@@ -1287,7 +1295,7 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         ask(&mut lsp, item("class MemberController", 5)).is_empty(),
         "필드 초기값에서 부른 클래스"
     );
-    // 화면과 스크립트는 파일(SymbolKind 1)이다. 스크립트를 부르는 것은 그것을 싣는 화면이고, 화면은 끝이다.
+    // 화면과 스크립트는 파일(SymbolKind 1)이다. 스크립트를 부르는 것은 그것을 싣는 화면, JSP는 넣는 화면이다.
     let pages = callers(&mut lsp, "view()");
     let file = |name: &str| {
         let found = pages.iter().find(|(item, _)| item.name == name).unwrap();
@@ -1310,7 +1318,13 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         shown(loaders(&mut lsp, file("app.js"))),
         ["layout.jsp:2 /js/app.js"]
     );
-    assert!(loaders(&mut lsp, file("view.jsp")).is_empty());
+    assert_eq!(
+        shown(loaders(&mut lsp, file("view.jsp"))),
+        [
+            "frame.jsp:2 /WEB-INF/jsp/member/view.jsp",
+            "detail.jsp:1 view.jsp"
+        ]
+    );
     // 이름이 같은 스크립트가 여럿이면 상대 주소로는 어느 것인지 모른다.
     let common = json!({
         "name": "common.js", "kind": 1,

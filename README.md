@@ -83,7 +83,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
   - 자동완성 팝업, 호버 정보
   - 인레이 힌트: 서버가 주는 타입·매개변수 이름을 글자 사이에 흐리게 보인다(고치기를 멈추면 다시 묻는다. 고친 줄의 힌트만 그때까지 사라진다). settings.toml의 `inlay_hints = false`로 끈다
   - 정의로 이동, 구현으로 이동, 참조 목록(Java는 라이브러리와 JDK의 소스로도 간다. 소스가 없으면 디컴파일한 것을 보인다)
-  - 호출 계층: 커서의 함수를 부르는 곳(또는 그 함수가 부르는 함수)을 트리로 보이고, 펼칠 때마다 더 묻는다. 부르는 곳을 누르면 그 호출 자리로, 부르는 함수를 누르면 그 정의로 간다. egov 프로젝트는 Mapper·DAO 아래로 매퍼 XML의 SQL까지 이어지고, SQL에서 열면 거꾸로 Controller를 거쳐 그 요청 주소를 쓰는 화면(JSP)과 `.js`, 그 `.js`를 싣는 화면까지 올라간다
+  - 호출 계층: 커서의 함수를 부르는 곳(또는 그 함수가 부르는 함수)을 트리로 보이고, 펼칠 때마다 더 묻는다. 부르는 곳을 누르면 그 호출 자리로, 부르는 함수를 누르면 그 정의로 간다. egov 프로젝트는 Mapper·DAO 아래로 매퍼 XML의 SQL까지 이어지고, SQL에서 열면 거꾸로 Controller를 거쳐 그 요청 주소를 쓰는 화면(JSP)과 `.js`, 그 `.js`를 싣는 화면, 그 화면을 include하는 화면까지 올라간다
   - 문서 포맷, 기호 이름 바꾸기(여러 파일), 코드 액션(빠른 수정·리팩터링)
 - egov CRUD 코드 생성(`도구 > egov CRUD 코드 생성`): DDL을 붙여 넣으면 VO·Mapper(인터페이스·XML)·Service·ServiceImpl·Controller·JSP·테스트를 만든다.
   - egov 3.x·4.x, Oracle·Tibero·PostgreSQL·MariaDB·CUBRID SQL. 매퍼 위치·이름, JSP 폴더, 인코딩(UTF-8·MS949)은 프로젝트에서 찾는다.

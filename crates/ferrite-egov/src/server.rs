@@ -142,6 +142,19 @@ fn is_java(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("java"))
 }
 
+/// 주소 `uses`에 맞는 따옴표 주소의 자리를 찾는다(`pages_using`의 `find`).
+fn addresses_where(
+    uses: impl Fn(&url::Address) -> bool + Sync,
+) -> impl Fn(&Path, &str) -> Vec<Range<usize>> + Sync {
+    move |_, text| {
+        url::addresses(text)
+            .into_iter()
+            .filter(|(address, _)| uses(address))
+            .map(|(_, range)| range)
+            .collect()
+    }
+}
+
 /// 요청 주소를 쓰는 파일(화면과 따로 둔 스크립트)인가.
 fn is_page(path: &Path) -> bool {
     is_jsp(path)
@@ -589,7 +602,7 @@ impl Server {
         };
         // 맞은 주소에는 매핑과 글자가 같은 조각이 하나는 있다. 그런 글자가 없는 화면(거의 모두)은 풀지 않는다.
         let words: Vec<&str> = mappings.iter().flat_map(|m| m.split('/')).collect();
-        self.pages_using(&self.pages(), &words, &calls)
+        self.pages_using(&self.pages(), &words, &addresses_where(calls))
     }
 
     /// 이 스크립트를 싣는 화면들(들어오는 호출). 주소가 스크립트의 웹 경로(웹 루트나 `static` 아래의 자리)와
@@ -617,7 +630,23 @@ impl Server {
             }
             Some(_) => true,
         };
-        self.pages_using(&pages, &[&name.to_string_lossy()], &loads)
+        self.pages_using(&pages, &[&name.to_string_lossy()], &addresses_where(loads))
+    }
+
+    /// 이 JSP를 넣는(`<%@ include %>`·`<jsp:include>`·`<jsp:forward>`·`<c:import>`) 화면들(들어오는 호출).
+    /// 경로는 넣는 쪽 기준으로 풀어 같은 파일인지 본다. EL이 섞인 경로는 풀지 못해 빠진다.
+    fn pages_including(&self, fragment: &Path) -> Vec<Value> {
+        let Some(name) = fragment.file_name() else {
+            return Vec::new();
+        };
+        let includes = |file: &Path, text: &str| {
+            let root = web::web_root_for(&self.web_roots, file).map(PathBuf::as_path);
+            web::includes(text)
+                .into_iter()
+                .filter(|r| web::resolve(&text[r.clone()], file, root).as_deref() == Some(fragment))
+                .collect()
+        };
+        self.pages_using(&self.pages(), &[&name.to_string_lossy()], &includes)
     }
 
     /// 웹 루트나 Spring Boot의 `static` 폴더 아래 파일의 요청 경로(`/js/board.js`). 가장 깊은 루트 기준이다.
@@ -635,13 +664,13 @@ impl Server {
         Some(format!("/{}", segments.join("/")))
     }
 
-    /// 화면들 가운데 `uses`에 맞는 주소를 쓰는 것을 들어오는 호출(파일 항목)로 낸다. 맞은 주소에 들 글자
+    /// 화면들 가운데 `find`가 자리를 찾은 것을 들어오는 호출(파일 항목)로 낸다. 찾을 자리에 들 글자
     /// `words`가 하나도 없는 파일은 풀지 않는다.
     fn pages_using(
         &self,
         pages: &[PathBuf],
         words: &[&str],
-        uses: &(dyn Fn(&url::Address) -> bool + Sync),
+        find: &(dyn Fn(&Path, &str) -> Vec<Range<usize>> + Sync),
     ) -> Vec<Value> {
         let page = &|file: &PathBuf| {
             let text = match self.open.get(file) {
@@ -651,11 +680,7 @@ impl Server {
             if !words.iter().any(|w| !w.is_empty() && text.contains(w)) {
                 return None;
             }
-            let used: Vec<Range<usize>> = url::addresses(&text)
-                .into_iter()
-                .filter(|(address, _)| uses(address))
-                .map(|(_, range)| range)
-                .collect();
+            let used = find(file, &text);
             let first = used.first()?;
             let detail = match used.len() {
                 1 => text[first.clone()].to_owned(),
@@ -664,7 +689,7 @@ impl Server {
             let name = file.file_name()?.to_string_lossy();
             let rope = Rope::from_str(&text);
             let mut item = call_item(file, &rope, &name, &detail, first)?;
-            // SymbolKind::File. 화면은 부르는 곳이 더 없다. 스크립트는 그것을 싣는 화면을 다시 물을 수 있다.
+            // SymbolKind::File. 앱은 이것을 부르는 곳으로 싣는(스크립트)·넣는(JSP) 화면을 다시 물을 수 있다.
             item["kind"] = json!(1);
             let from: Vec<_> = used.iter().map(|r| lsp_range(&rope, r)).collect();
             Some(json!({ "from": item, "fromRanges": from }))
@@ -761,7 +786,7 @@ impl Server {
 
     /// 매퍼 문장이면 그것을 부르는 Java 메서드(Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO
     /// 메서드), 컨트롤러 메서드면 그 요청 주소를 쓰는 화면,
-    /// 스크립트면 그것을 싣는 화면. Java끼리의 호출은 jdt.ls가 답한다.
+    /// 스크립트면 그것을 싣는 화면, JSP면 그것을 넣는 화면. Java끼리의 호출은 jdt.ls가 답한다.
     fn incoming_calls(&self, params: &Value) -> Value {
         let Some((path, offset)) = self.item_at(params) else {
             return Value::Null;
@@ -769,7 +794,10 @@ impl Server {
         if is_java(&path) {
             return Value::Array(self.pages_calling(&path, params));
         }
-        if is_page(&path) && !is_jsp(&path) {
+        if is_jsp(&path) {
+            return Value::Array(self.pages_including(&path));
+        }
+        if is_page(&path) {
             return Value::Array(self.pages_loading(&path));
         }
         let Some(def) = self.index.mappers.get(&path).and_then(|m| {

@@ -1,6 +1,7 @@
 //! 웹 애플리케이션 구조: 웹 루트(`WEB-INF`가 있는 폴더), JSP include 경로, Spring 뷰 리졸버의
 //! 접두사·접미사, `web.xml`의 taglib 매핑. JSP 이동과 taglib 찾기에 쓴다.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ferrite_core::jsp::{self, Kind};
@@ -84,6 +85,30 @@ pub fn include_at(text: &str, offset: usize) -> Option<&str> {
 
 /// 정적 include(`<%@ include file %>`) 경로들. taglib 선언을 공통 파일에 모아 두는 경우를 따라간다.
 pub fn static_includes(text: &str) -> Vec<&str> {
+    directive_includes(text)
+        .into_iter()
+        .map(|range| &text[range])
+        .collect()
+}
+
+/// 이 JSP가 넣는 경로 값의 자리들: 지시자 `file`과 `jsp:include`·`jsp:forward`·`c:import`의 경로(파일 순).
+pub fn includes(text: &str) -> Vec<Range<usize>> {
+    let mut found = directive_includes(text);
+    // ASCII만 바꾸니 바이트 자리가 그대로다.
+    let lower = text.to_ascii_lowercase();
+    for (tag, name) in INCLUDE_TAGS {
+        for (at, _) in lower.match_indices(&format!("<{tag}")) {
+            let end = text[at..].find('>').map_or(text.len(), |e| at + e);
+            if let Some(value) = attribute_range(&text[at..end], name) {
+                found.push(at + value.start..at + value.end);
+            }
+        }
+    }
+    found.sort_by_key(|range| range.start);
+    found
+}
+
+fn directive_includes(text: &str) -> Vec<Range<usize>> {
     jsp::regions(text)
         .into_iter()
         .filter(|r| r.kind == Kind::Directive)
@@ -93,7 +118,7 @@ pub fn static_includes(text: &str) -> Vec<&str> {
             let rest = body.strip_prefix("include")?;
             let value = attribute_range(rest, "file")?;
             let start = inner.end - rest.len();
-            Some(&text[start + value.start..start + value.end])
+            Some(start + value.start..start + value.end)
         })
         .collect()
 }
@@ -200,8 +225,8 @@ mod tests {
     #[test]
     fn 커서_자리의_include_경로를_안다() {
         let page = r#"<%@ include file="/WEB-INF/jsp/include/taglib.jsp" %>
-<jsp:include page="../common/top.jsp?menu=1" flush="true"/>
-<c:import url="${path}/x.jsp"/><c:out value="/no.jsp"/>"#;
+<c:import url="${path}/x.jsp"/><c:out value="/no.jsp"/>
+<jsp:include page="../common/top.jsp?menu=1" flush="true"/>"#;
         let at = |needle: &str| page.find(needle).unwrap() + 3;
         assert_eq!(
             include_at(page, at("WEB-INF")),
@@ -226,6 +251,15 @@ mod tests {
         assert_eq!(
             static_includes(page),
             vec!["/WEB-INF/jsp/include/taglib.jsp"]
+        );
+        let all: Vec<&str> = includes(page).into_iter().map(|r| &page[r]).collect();
+        assert_eq!(
+            all,
+            [
+                "/WEB-INF/jsp/include/taglib.jsp",
+                "${path}/x.jsp",
+                "../common/top.jsp?menu=1"
+            ]
         );
     }
 
