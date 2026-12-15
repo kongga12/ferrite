@@ -512,7 +512,12 @@ fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
     );
     let controller = root.join("src/main/java/egov/sample/SampleController.java");
     fs::create_dir_all(controller.parent().unwrap()).unwrap();
-    let controller_text = "package egov.sample;\n\n@Controller\npublic class SampleController {\n    public String list() {\n        return \"sample/list\";\n    }\n}\n";
+    let controller_text = "package egov.sample;\n\n@Controller\npublic class SampleController {\n    public String list() {\n        return \"sample/list\";\n    }\n\n    public String tiles() {\n        return \"sample/list.tiles\";\n    }\n}\n";
+    // Tiles를 쓰는 프로젝트의 뷰 이름은 정의 이름이다.
+    write(
+        "WEB-INF/tiles/tiles-defs.xml",
+        "<tiles-definitions>\n  <definition name=\"*/*.tiles\" template=\"/WEB-INF/tiles/layout.jsp\">\n    <put-attribute name=\"body\" value=\"/WEB-INF/jsp/{1}/{2}.jsp\"/>\n  </definition>\n</tiles-definitions>\n",
+    );
     fs::write(&controller, controller_text).unwrap();
     let list_text = "<%@ include file=\"/WEB-INF/jsp/include/taglib.jsp\" %>\n<%@ taglib prefix=\"u\" uri=\"/customs\" %>\n<t:o\n";
     let list = write("WEB-INF/jsp/sample/list.jsp", list_text);
@@ -605,6 +610,13 @@ fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
             &list
         ),
         "뷰 이름 → JSP"
+    );
+    assert!(
+        same(
+            definition(&mut lsp, &controller, controller_text, "list.tiles"),
+            &list
+        ),
+        "Tiles 정의 이름 → 정의가 적은 JSP"
     );
 
     drop(lsp);

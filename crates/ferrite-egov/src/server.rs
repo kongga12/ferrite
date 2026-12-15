@@ -189,6 +189,8 @@ struct Server {
     web_roots: Vec<PathBuf>,
     /// 뷰 리졸버의 (접두사, 접미사).
     views: Vec<(String, String)>,
+    /// Tiles 설정 파일의 정의.
+    tiles: HashMap<PathBuf, Vec<web::TilesDef>>,
     /// 태그 라이브러리. `taglib_uris`·`taglib_files`는 이 목록의 번호다.
     libraries: Vec<Library>,
     taglib_uris: HashMap<String, usize>,
@@ -431,6 +433,10 @@ impl Server {
             match text.and_then(spring::parse) {
                 Some(found) => self.spring.insert(path.to_path_buf(), found),
                 None => self.spring.remove(path),
+            };
+            match text.map(web::tiles_definitions).filter(|d| !d.is_empty()) {
+                Some(found) => self.tiles.insert(path.to_path_buf(), found),
+                None => self.tiles.remove(path),
             };
             let aliases = text.map(mapper::aliases).unwrap_or_default();
             if aliases == Aliases::default() {
@@ -1016,13 +1022,26 @@ impl Server {
             .unwrap_or_default()
     }
 
-    /// Java: Mapper 메서드(선언·호출)나 문자열 문장 id → 매퍼 XML 문장, 문자열 뷰 이름 → JSP.
+    /// Java: Mapper 메서드(선언·호출)나 문자열 문장 id → 매퍼 XML 문장, 문자열 뷰 이름 → JSP(Tiles 정의면
+    /// 그 정의가 적은 JSP).
     fn java_targets(&self, text: &str, offset: usize) -> Vec<(PathBuf, Range<usize>)> {
         let target = java::target_at(text, offset);
         // 컨트롤러가 돌려주는 뷰 이름(`return "sample/list";`, `new ModelAndView("…")`). 파일이
         // 있을 때만 대상이라 다른 문자열에 잘못 붙지 않는다.
         let views = match &target {
-            Some(Target::StatementId(name)) => web::view_files(name, &self.views, &self.web_roots),
+            Some(Target::StatementId(name)) => {
+                // 설정 파일 순으로 본다(정의가 겹치면 먼저 읽힌 것이 이긴다).
+                let mut files: Vec<_> = self.tiles.iter().collect();
+                files.sort_by_key(|(path, _)| *path);
+                let defs: Vec<&web::TilesDef> = files.into_iter().flat_map(|(_, d)| d).collect();
+                let mut views = web::tiles_files(name, &defs, &self.web_roots);
+                for view in web::view_files(name, &self.views, &self.web_roots) {
+                    if !views.contains(&view) {
+                        views.push(view);
+                    }
+                }
+                views
+            }
             _ => Vec::new(),
         };
         self.statements(target)
@@ -1809,7 +1828,13 @@ impl Server {
                 }
                 // 대부분의 파일은 대상이 아니므로 내용을 풀기 전에 바이트로 거른다.
                 let wanted: &[&[u8]] = match ext.to_ascii_lowercase().as_str() {
-                    "xml" => &[b"<mapper", b"<sqlMap", b"<typeAlias", b"<beans"],
+                    "xml" => &[
+                        b"<mapper",
+                        b"<sqlMap",
+                        b"<typeAlias",
+                        b"<beans",
+                        b"<tiles-definitions",
+                    ],
                     // VO 클래스의 필드도 자동완성에 쓰므로 Java 파일은 모두 읽는다.
                     "java" => &[],
                     _ => continue,
