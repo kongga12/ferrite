@@ -589,6 +589,60 @@ impl Server {
         };
         // 맞은 주소에는 매핑과 글자가 같은 조각이 하나는 있다. 그런 글자가 없는 화면(거의 모두)은 풀지 않는다.
         let words: Vec<&str> = mappings.iter().flat_map(|m| m.split('/')).collect();
+        self.pages_using(&self.pages(), &words, &calls)
+    }
+
+    /// 이 스크립트를 싣는 화면들(들어오는 호출). 주소가 스크립트의 웹 경로(웹 루트나 `static` 아래의 자리)와
+    /// 맞는 JSP와, `$.getScript` 등으로 싣는 다른 스크립트다. 웹 루트 밖의 스크립트(빌드 전 소스 등)는 웹 경로를
+    /// 몰라 빈 목록이다.
+    fn pages_loading(&self, script: &Path) -> Vec<Value> {
+        let (Some(web), Some(name)) = (self.web_path(script), script.file_name()) else {
+            return Vec::new();
+        };
+        let pages = self.pages();
+        // 상대 주소(`board.js`)는 이름이 같은 스크립트가 여럿이면 어느 것인지 모른다.
+        let namesakes: Vec<String> = pages
+            .iter()
+            .filter(|p| !is_jsp(p) && p.file_name() == Some(name))
+            .filter_map(|p| self.web_path(p))
+            .collect();
+        let loads = |address: &url::Address| match address.matches(&web) {
+            None => false,
+            Some(url::Rank::Relative) => {
+                namesakes
+                    .iter()
+                    .filter(|w| address.matches(w).is_some())
+                    .count()
+                    == 1
+            }
+            Some(_) => true,
+        };
+        self.pages_using(&pages, &[&name.to_string_lossy()], &loads)
+    }
+
+    /// 웹 루트나 Spring Boot의 `static` 폴더 아래 파일의 요청 경로(`/js/board.js`). 가장 깊은 루트 기준이다.
+    fn web_path(&self, file: &Path) -> Option<String> {
+        let boot = self.resource_roots.iter().map(|r| r.join("static"));
+        let root = self
+            .web_roots
+            .iter()
+            .cloned()
+            .chain(boot)
+            .filter(|root| file.starts_with(root))
+            .max_by_key(|root| root.components().count())?;
+        let rest = file.strip_prefix(&root).ok()?;
+        let segments: Vec<_> = rest.iter().map(|s| s.to_string_lossy()).collect();
+        Some(format!("/{}", segments.join("/")))
+    }
+
+    /// 화면들 가운데 `uses`에 맞는 주소를 쓰는 것을 들어오는 호출(파일 항목)로 낸다. 맞은 주소에 들 글자
+    /// `words`가 하나도 없는 파일은 풀지 않는다.
+    fn pages_using(
+        &self,
+        pages: &[PathBuf],
+        words: &[&str],
+        uses: &(dyn Fn(&url::Address) -> bool + Sync),
+    ) -> Vec<Value> {
         let page = &|file: &PathBuf| {
             let text = match self.open.get(file) {
                 Some(rope) => rope.to_string(),
@@ -599,7 +653,7 @@ impl Server {
             }
             let used: Vec<Range<usize>> = url::addresses(&text)
                 .into_iter()
-                .filter(|(address, _)| calls(address))
+                .filter(|(address, _)| uses(address))
                 .map(|(_, range)| range)
                 .collect();
             let first = used.first()?;
@@ -610,13 +664,12 @@ impl Server {
             let name = file.file_name()?.to_string_lossy();
             let rope = Rope::from_str(&text);
             let mut item = call_item(file, &rope, &name, &detail, first)?;
-            // SymbolKind::File. 메서드가 아니라서 부르는 곳이 더 없다.
+            // SymbolKind::File. 화면은 부르는 곳이 더 없다. 스크립트는 그것을 싣는 화면을 다시 물을 수 있다.
             item["kind"] = json!(1);
             let from: Vec<_> = used.iter().map(|r| lsp_range(&rope, r)).collect();
             Some(json!({ "from": item, "fromRanges": from }))
         };
         // 값의 대부분이 파일을 여는 시간이라(백신이 처음 보는 파일은 10ms가 넘는다) 나눠 읽는다.
-        let pages = self.pages();
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         std::thread::scope(|scope| {
             let parts: Vec<_> = pages
@@ -707,13 +760,17 @@ impl Server {
     }
 
     /// 매퍼 문장이면 그것을 부르는 Java 메서드(Mapper 인터페이스의 같은 이름 메서드와, 문자열 id로 부르는 DAO
-    /// 메서드), 컨트롤러 메서드면 그 요청 주소를 쓰는 화면. Java끼리의 호출은 jdt.ls가 답한다.
+    /// 메서드), 컨트롤러 메서드면 그 요청 주소를 쓰는 화면,
+    /// 스크립트면 그것을 싣는 화면. Java끼리의 호출은 jdt.ls가 답한다.
     fn incoming_calls(&self, params: &Value) -> Value {
         let Some((path, offset)) = self.item_at(params) else {
             return Value::Null;
         };
         if is_java(&path) {
             return Value::Array(self.pages_calling(&path, params));
+        }
+        if is_page(&path) && !is_jsp(&path) {
+            return Value::Array(self.pages_loading(&path));
         }
         let Some(def) = self.index.mappers.get(&path).and_then(|m| {
             let at = |d: &&mapper::Def| d.kind == Kind::Statement && d.range.start == offset;

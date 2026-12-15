@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ferrite_core::buffer::Buffer;
+use ferrite_core::syntax::Lang;
 use ferrite_lsp::edits::CodeActionItem;
 use ferrite_lsp::features::{CallItem, Completion, Target};
 use ferrite_lsp::position::PositionEncoding;
@@ -473,11 +474,14 @@ impl CallTree {
 
     fn set_children(&mut self, node: usize, calls: Vec<(CallItem, Target)>) {
         let depth = self.nodes[node].depth + 1;
+        let incoming = self.incoming;
         let start = self.nodes.len();
         self.nodes
             .extend(calls.into_iter().map(|(item, jump)| CallNode {
-                // 파일(요청 주소를 쓰는 화면·스크립트)은 함수가 아니라 트리의 끝이다.
-                children: (item.raw["kind"] == 1).then(Vec::new),
+                // 파일(요청 주소를 쓰는 화면)은 함수가 아니라 트리의 끝이다. 스크립트 파일은 그것을 싣는 화면이
+                // 부른다.
+                children:
+                    (item.raw["kind"] == 1 && !(incoming && is_script_file(&item))).then(Vec::new),
                 item,
                 jump,
                 depth,
@@ -589,6 +593,11 @@ impl CallTree {
     }
 }
 
+/// 호출 계층의 스크립트 파일 항목(egov가 낸 요청 주소를 쓰는 `.js`, TypeScript 서버가 낸 맨 위 코드).
+pub fn is_script_file(item: &CallItem) -> bool {
+    item.raw["kind"] == 1 && Lang::from_path(&item.target.path) == Some(Lang::JavaScript)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -636,8 +645,23 @@ mod tests {
         let mut page = call("list.jsp");
         page.0.raw = serde_json::json!({ "kind": 1 });
         tree.asked(0, vec![("a", 4)]);
-        tree.answer(("a", 4), Some(vec![call("함수"), page]));
+        tree.answer(("a", 4), Some(vec![call("함수"), page.clone()]));
         assert!(tree.unknown(1) && !tree.unknown(2));
+        // 스크립트 파일은 부르는 쪽(들어오는 호출)에서만 그것을 싣는 화면을 더 물을 수 있다.
+        let mut script = call("board.js");
+        script.0.raw = serde_json::json!({ "kind": 1 });
+        script.0.target.path = PathBuf::from("js/board.js");
+        for incoming in [false, true] {
+            tree.flip();
+            assert_eq!(tree.incoming, incoming);
+            tree.asked(0, vec![("a", 5)]);
+            tree.answer(("a", 5), Some(vec![page.clone(), script.clone()]));
+            assert!(!tree.unknown(1));
+            assert_eq!(tree.unknown(2), incoming);
+        }
+        // 스크립트 안의 함수는 TypeScript 서버에 묻는다.
+        script.0.raw = serde_json::json!({ "kind": 12 });
+        assert!(!is_script_file(&script.0));
     }
 
     #[test]
