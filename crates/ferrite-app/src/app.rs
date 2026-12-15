@@ -649,7 +649,10 @@ const CLASS_ASKS: u8 = 10;
 pub struct FerriteApp {
     tree: Option<FileTree>,
     docs: Vec<Document>,
+    /// 보이는 문서. 에디터를 나눴으면 포커스가 있는 쪽의 것이다.
     active: Option<usize>,
+    /// 나눈 에디터. 없으면 에디터가 하나다.
+    split: Option<Split>,
     pending_close: Option<PendingClose>,
     name_prompt: Option<NamePrompt>,
     /// 휴지통으로 옮기기 전 확인을 기다리는 경로.
@@ -807,6 +810,7 @@ impl FerriteApp {
             tree,
             docs: Vec::new(),
             active: None,
+            split: None,
             pending_close: None,
             allow_close: false,
             status: settings_error
@@ -1421,12 +1425,45 @@ impl FerriteApp {
         if let Some(lang) = doc.lang {
             self.hub.closed(&doc.path, lang);
         }
-        self.active = match self.active {
-            _ if self.docs.is_empty() => None,
+        let len = self.docs.len();
+        let after = |shown: Option<usize>| match shown {
+            _ if len == 0 => None,
             Some(a) if a > index => Some(a - 1),
-            Some(a) if a == index => Some(index.min(self.docs.len() - 1)),
+            Some(a) if a == index => Some(index.min(len - 1)),
             other => other,
         };
+        self.active = after(self.active);
+        if let Some(split) = &mut self.split {
+            split.other = after(split.other);
+        }
+    }
+
+    /// 에디터를 오른쪽에 하나 더 나눈다. 나눠 있으면 합친다(포커스가 있던 쪽의 문서가 남는다).
+    fn toggle_split(&mut self) {
+        if self.split.take().is_some() {
+            dock::hide(&mut self.layout, Pane::Editor2);
+            return;
+        }
+        // 오른쪽은 처음에 다음 탭(없으면 앞 탭, 하나뿐이면 같은 파일)을 보인다.
+        let other = self.active.map(|a| match a + 1 < self.docs.len() {
+            true => a + 1,
+            false => a.saturating_sub(1),
+        });
+        self.split = Some(Split {
+            other,
+            right: false,
+        });
+        dock::split_editor(&mut self.layout);
+    }
+
+    /// 나눈 에디터의 한쪽(`second`면 오른쪽)으로 포커스를 옮긴다. 두 쪽의 문서를 맞바꾼다.
+    fn focus_pane(&mut self, second: bool) {
+        if let Some(split) = &mut self.split
+            && split.right != second
+        {
+            std::mem::swap(&mut self.active, &mut split.other);
+            split.right = second;
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1568,6 +1605,7 @@ impl FerriteApp {
             Command::SymbolSearch => self.symbol_search.show(),
             Command::Outline => self.show_outline(),
             Command::Terminal => self.toggle_terminal(),
+            Command::SplitEditor => self.toggle_split(),
             Command::SourceControl => self.git.toggle(),
             Command::Keys => self.keys_window = Some(String::new()),
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
@@ -3644,10 +3682,21 @@ impl FerriteApp {
                         ui.close();
                         self.keys_window = Some(String::new());
                     }
+                    let label = match self.split {
+                        Some(_) => "에디터 합치기",
+                        None => "에디터 나누기",
+                    };
+                    let item = egui::Button::new(label)
+                        .shortcut_text(self.keys.text(&ctx, Command::SplitEditor));
+                    if ui.add(item).clicked() {
+                        ui.close();
+                        self.toggle_split();
+                    }
                     if ui.button("창 배치 초기화").clicked() {
                         ui.close();
                         self.find_in_files.stop();
                         self.references = None;
+                        self.split = None;
                         self.layout = dock::default_layout();
                     }
                 });
@@ -4666,8 +4715,17 @@ impl FerriteApp {
         }
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui) {
-        self.handle_popup_keys(ui.ctx());
+    /// 에디터 창(`second`면 나눈 오른쪽). 포커스가 있는 쪽이 `active`를, 다른 쪽이 `split.other`를
+    /// 보인다. 포커스가 없는 쪽은 찾기·자동완성·git blame·이동 기록 같은 것을 하지 않고 그리기만 한다.
+    fn editor(&mut self, ui: &mut egui::Ui, second: bool) {
+        let focus = self.split.as_ref().map_or(!second, |s| s.right == second);
+        let shown = match focus {
+            true => self.active,
+            false => self.split.as_ref().and_then(|s| s.other),
+        };
+        if focus {
+            self.handle_popup_keys(ui.ctx());
+        }
         // 에디터가 처리하기 전에 이번 프레임에 입력된 글자를 본다(자동완성 트리거 판단용).
         let typed: String = ui.input(|i| {
             i.events
@@ -4687,8 +4745,14 @@ impl FerriteApp {
         let mut gutter_click = None;
         let mut run_request = None;
         let mut jsconfig_action = None;
+        // 포커스가 없던 쪽에서 고른 탭이나 누른 에디터.
+        let mut picked = None;
+        let mut grabbed = false;
         // 창 배치가 바뀌어도(참조·터미널 창이 열리는 등) 스크롤과 포커스가 남게 식별자를 배치와 떼어 둔다.
-        let scope = egui::UiBuilder::new().scope_id(egui::Id::unique("editor"));
+        let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(match second {
+            true => "editor2",
+            false => "editor",
+        }));
         ui.scope_builder(scope, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("tabs")
@@ -4696,13 +4760,13 @@ impl FerriteApp {
                     ui.horizontal(|ui| {
                         for (i, doc) in self.docs.iter().enumerate() {
                             let tab = ui
-                                .selectable_label(self.active == Some(i), doc.title())
+                                .selectable_label(shown == Some(i), doc.title())
                                 .on_hover_text(doc.path.display().to_string());
-                            if self.active == Some(i) {
+                            if shown == Some(i) {
                                 active_tab = Some(tab.id);
                             }
                             if tab.clicked() {
-                                self.active = Some(i);
+                                picked = Some(i);
                             }
                             if tab.middle_clicked() || ui.small_button("×").clicked() {
                                 close = Some(i);
@@ -4712,12 +4776,14 @@ impl FerriteApp {
                 });
             ui.separator();
 
-            let Some(doc) = self.active.map(|i| &mut self.docs[i]) else {
+            let Some(doc) = shown.map(|i| &mut self.docs[i]) else {
                 ui.centered_and_justified(|ui| ui.label("열린 파일이 없습니다"));
                 return;
             };
             let place = |doc: &Document| crate::nav_history::Place::of(&doc.path, &doc.buffer);
-            self.history.arrive(place(doc));
+            if focus {
+                self.history.arrive(place(doc));
+            }
             if doc.external_change {
                 ui.horizontal(|ui| {
                     ui.colored_label(
@@ -4734,7 +4800,7 @@ impl FerriteApp {
                 ui.separator();
             }
             // JS 언어 서버가 jQuery 같은 전역 라이브러리를 모르는 웹 프로젝트면 jsconfig.json을 만들자고 한다.
-            if let Some(root) = self.tree.as_ref().map(|t| t.root()) {
+            if focus && let Some(root) = self.tree.as_ref().map(|t| t.root()) {
                 if self.jsconfig.as_ref().is_none_or(|(path, _)| *path != doc.path) {
                     self.jsconfig = Some((
                         doc.path.clone(),
@@ -4775,7 +4841,7 @@ impl FerriteApp {
                     notebook.show_json = false;
                 }
             }
-            if let Some(find) = &mut self.find {
+            if focus && let Some(find) = &mut self.find {
                 find.refresh(&doc.path, &doc.buffer);
                 find_action = find.ui(ui, &doc.buffer);
                 ui.separator();
@@ -4789,7 +4855,7 @@ impl FerriteApp {
                 doc.git_key = Some(key);
             }
             let bookmarks = doc.buffer.marked_lines();
-            let blame = if doc.notebook.is_none() && self.settings.git_blame {
+            let blame = if focus && doc.notebook.is_none() && self.settings.git_blame {
                 let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
                 let note = self.git.blame_note(ui.ctx(), &doc.path, line, doc.buffer.version(), || {
                     text_file::encode(&TextContent {
@@ -4875,7 +4941,11 @@ impl FerriteApp {
                     .map(|e| e.brackets.as_slice())
                     .filter(|b| !b.is_empty())
                     .unwrap_or(&editor_view::DEFAULT_BRACKETS),
-                search_matches: self.find.as_ref().map_or(&[], |f| f.matches()),
+                search_matches: self
+                    .find
+                    .as_ref()
+                    .filter(|_| focus)
+                    .map_or(&[], |f| f.matches()),
                 problems,
                 hover: self
                     .hover
@@ -4900,17 +4970,18 @@ impl FerriteApp {
             };
             let id = ui.make_persistent_id(&doc.path);
             // 에디터가 Enter를 받기 전에 가로챈다.
-            if doc.http_runs.is_some()
+            if focus
+                && doc.http_runs.is_some()
                 && ui.memory(|m| m.has_focus(id))
                 && ui.input_mut(|i| self.keys.consume(i, Command::SendRequest))
             {
                 let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
                 run_request = Some((doc.path.clone(), line));
             }
-            if std::mem::take(&mut self.focus_editor) {
+            if focus && std::mem::take(&mut self.focus_editor) {
                 self.focus_retry = 3;
             }
-            if self.focus_retry > 0 {
+            if focus && self.focus_retry > 0 {
                 self.focus_retry -= 1;
                 ui.memory_mut(|m| m.request_focus(id));
                 ui.ctx().request_repaint();
@@ -4921,19 +4992,26 @@ impl FerriteApp {
                 (None, None) => None,
             };
             let output = editor_view::show(ui, id, &mut doc.buffer, &mut doc.view, &opts, styler);
-            self.history.stay(place(doc));
+            if focus {
+                self.history.stay(place(doc));
+            }
             // 언어 확장 강조가 앞 줄을 다 세지 못했으면 다음 프레임에 이어 센다.
             if doc.textmate.as_ref().is_some_and(|t| t.is_pending()) {
                 ui.ctx().request_repaint();
             }
             let focused = output.response.has_focus();
+            if let Some(tab) = active_tab {
+                output.response.labelled_by(tab);
+            }
+            if !focus {
+                // 다른 쪽 에디터가 포커스를 받으면(누르거나 Tab) 다음 프레임부터 그쪽이 `active`다.
+                grabbed = focused;
+                return;
+            }
             if focused {
                 self.focus_retry = 0;
             }
             self.editor_focused |= focused;
-            if let Some(tab) = active_tab {
-                output.response.labelled_by(tab);
-            }
             if let Some((line, secondary)) = output.gutter_click {
                 gutter_click = Some((doc.path.clone(), line, secondary));
             }
@@ -4946,6 +5024,12 @@ impl FerriteApp {
                 typed,
             });
         });
+        if grabbed || (picked.is_some() && !focus) {
+            self.focus_pane(second);
+        }
+        if let Some(i) = picked {
+            self.active = Some(i);
+        }
         if let Some(frame) = frame {
             self.after_editor(ui.ctx(), frame);
         }
@@ -4967,7 +5051,7 @@ impl FerriteApp {
         if let Some(action) = find_action {
             self.run_find_action(action);
         }
-        if reload && let Some(i) = self.active {
+        if reload && let Some(i) = shown {
             let default_indent = self.settings.default_indent();
             let doc = &mut self.docs[i];
             self.status = match doc.reload(default_indent) {
@@ -5077,6 +5161,14 @@ fn plugin_snapshot(docs: &[Document], active: Option<usize>) -> Option<crate::pl
 
 /// 창마다 앱의 해당 화면을 그린다. 그리는 동안 배치는 앱 밖에 있으므로 여기서 `layout`을 바꾸면
 /// 사라진다(배치를 바꾸는 일은 단축키·메뉴·응답 처리처럼 창 밖에서 한다).
+/// 나눈 에디터의 상태. 포커스가 있는 쪽의 문서는 `active`다.
+struct Split {
+    /// 포커스가 없는 쪽이 보이는 문서.
+    other: Option<usize>,
+    /// 오른쪽(`Pane::Editor2`)에 포커스가 있는가.
+    right: bool,
+}
+
 struct Dock<'a>(&'a mut FerriteApp);
 
 impl egui_tiles::Behavior<Pane> for Dock<'_> {
@@ -5089,7 +5181,8 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
         let app = &mut *self.0;
         egui::CentralPanel::default().show(ui, |ui| match pane {
             Pane::Project => app.project_panel(ui),
-            Pane::Editor => app.editor(ui),
+            Pane::Editor => app.editor(ui, false),
+            Pane::Editor2 => app.editor(ui, true),
             Pane::Terminal => {
                 let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
                 app.terminal.ui(ui, root.as_deref());
@@ -5192,6 +5285,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
             Some(egui_tiles::Tile::Pane(Pane::Search)) => self.0.find_in_files.stop(),
             Some(egui_tiles::Tile::Pane(Pane::References)) => self.0.references = None,
             Some(egui_tiles::Tile::Pane(Pane::Calls)) => self.0.calls = None,
+            Some(egui_tiles::Tile::Pane(Pane::Editor2)) => self.0.split = None,
             _ => {}
         }
         true
@@ -7629,6 +7723,94 @@ mod tests {
         harness.run_ok();
         assert!(!exists(&harness, Pane::Problems));
         harness.get_by_label("에디터");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 에디터를_나누면_양쪽이_다른_파일을_보이고_고른_쪽이_포커스를_받는다() {
+        let dir = real_path(&search_project("split"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in files.iter().chain([&files[0]]) {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.run_ok();
+        // (포커스 쪽 문서, (다른 쪽 문서, 오른쪽에 포커스))
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (name(app.active), split)
+        };
+        let both = |focus: &str, other: &str, right: bool| {
+            (
+                Some(focus.to_owned()),
+                Some((Some(other.to_owned()), right)),
+            )
+        };
+        // 나누면 오른쪽에 다음 탭이 보인다. 탭은 양쪽에 다 있다(트리의 이름, 왼쪽 탭, 오른쪽 탭 순).
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+        harness.run_ok();
+        assert_eq!(state(&harness), both("one.txt", "two.txt", false));
+        harness.get_by_label("에디터 2");
+        let tab = |h: &Harness<'_, FerriteApp>, name: &str, right: bool| {
+            let tabs: Vec<_> = h.get_all_by_label(name).collect();
+            assert_eq!(tabs.len(), 3, "{name}");
+            tabs[if right { 2 } else { 1 }].click();
+        };
+        // 오른쪽 탭을 누르면 오른쪽이 포커스를 받고 그 파일을 보인다. 왼쪽은 보던 것을 그대로 보인다.
+        tab(&harness, "three.txt", true);
+        harness.run_ok();
+        assert_eq!(state(&harness), both("three.txt", "one.txt", true));
+        tab(&harness, "two.txt", false);
+        harness.run_ok();
+        assert_eq!(state(&harness), both("two.txt", "three.txt", false));
+        // 앞의 탭을 닫아도 양쪽이 보던 파일은 그대로다.
+        harness.state_mut().close_tab(0);
+        harness.run_ok();
+        assert_eq!(state(&harness), both("two.txt", "three.txt", false));
+        // 다른 쪽 에디터를 누르면 그쪽이 포커스를 받는다.
+        let editors = || egui::accesskit::Role::MultilineTextInput;
+        let right = harness.get_all_by_role(editors()).last().unwrap();
+        right.click();
+        harness.run_ok();
+        assert_eq!(state(&harness), both("three.txt", "two.txt", true));
+        // 보기 메뉴로 합치면 포커스가 있던 쪽의 파일이 남는다.
+        harness.get_by_label("보기").click();
+        harness.run_ok();
+        harness.get_by_label_contains("에디터 합치기").click();
+        harness.run_ok();
+        assert_eq!(state(&harness), (Some("three.txt".to_owned()), None));
+        assert!(
+            harness
+                .state()
+                .layout
+                .tiles
+                .find_pane(&Pane::Editor2)
+                .is_none()
+        );
+        // 다시 나눠 둘째 에디터 탭을 닫아도 합쳐진다.
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+        harness.run_ok();
+        assert!(harness.state().split.is_some());
+        harness.get_by_label("Close").click();
+        harness.run_ok();
+        assert!(harness.state().split.is_none());
+        assert!(
+            harness
+                .state()
+                .layout
+                .tiles
+                .find_pane(&Pane::Editor2)
+                .is_none()
+        );
         drop(harness);
         remove_project(&dir);
     }
