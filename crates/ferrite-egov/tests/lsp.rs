@@ -858,7 +858,14 @@ fn 프로젝트의_요청_매핑을_엔드포인트_기호로_낸다() {
     fs::create_dir_all(&web).unwrap();
     fs::write(
         web.join("BoardController.java"),
-        "package egov.board.web;\n\n@Controller\n@RequestMapping(\"/board\")\npublic class BoardController {\n    @RequestMapping(\"/list.do\")\n    public String list() { return \"x\"; }\n    @PostMapping(\"/save.do\")\n    public String save() { return \"x\"; }\n}\n",
+        "package egov.board.web;\n\n@Controller\n@RequestMapping(\"/board\")\npublic class BoardController {\n    @RequestMapping(\"/list.do\")\n    public String list() { return \"x\"; }\n    @PostMapping(\"/save.do\")\n    public String save() { return \"x\"; }\n    @GetMapping(Urls.VIEW)\n    public String view() { return \"x\"; }\n    @GetMapping(Lib.PATH)\n    public String library() { return \"x\"; }\n}\n",
+    )
+    .unwrap();
+    // 상수는 다른 파일에 둔다. 라이브러리의 상수(`Lib.PATH`)는 풀지 못해 뺀다.
+    let urls = web.join("Urls.java");
+    fs::write(
+        &urls,
+        "package egov.board.web;\n\npublic interface Urls {\n    String VIEW = \"/view.do\";\n}\n",
     )
     .unwrap();
     let command = ServerCommand {
@@ -887,8 +894,19 @@ fn 프로젝트의_요청_매핑을_엔드포인트_기호로_낸다() {
     };
     assert_eq!(
         names(&mut lsp, "@/"),
-        ["@/board/list.do", "@/board/save.do -- POST"]
+        [
+            "@/board/list.do",
+            "@/board/save.do -- POST",
+            "@/board/view.do -- GET"
+        ]
     );
+    // 화면의 주소에서도 상수로 쓴 매핑을 찾는다.
+    let handler = |lsp: &mut LanguageServer, address: &str| {
+        let params = serde_json::json!({ "address": address });
+        let id = lsp.request(ferrite_egov::server::HANDLERS, params);
+        response(lsp, id)[0]["range"]["start"]["line"].clone()
+    };
+    assert_eq!(handler(&mut lsp, "/board/view.do"), 10, "view()");
     assert_eq!(names(&mut lsp, "SAVE"), ["@/board/save.do -- POST"]);
     let id = lsp.request("workspace/symbol", serde_json::json!({ "query": "list" }));
     let symbol = &response(&lsp, id)[0];
@@ -911,15 +929,23 @@ fn 프로젝트의_요청_매핑을_엔드포인트_기호로_낸다() {
         "@Controller\npublic class CopyController {\n    @GetMapping(\"/copy.do\")\n    public String a() { return \"x\"; }\n}\n",
     )
     .unwrap();
+    // 상수 값만 바뀌어도 그것을 쓴 매핑이 바뀐다.
+    fs::write(
+        &urls,
+        "package egov.board.web;\n\npublic interface Urls {\n    String VIEW = \"/detail.do\";\n}\n",
+    )
+    .unwrap();
     lsp.did_change_watched_files(&[
         (notice.clone(), FileChange::Created),
         (copy, FileChange::Created),
+        (urls, FileChange::Changed),
     ]);
     assert_eq!(
         names(&mut lsp, "@/"),
         [
             "@/board/list.do",
             "@/board/save.do -- POST",
+            "@/board/detail.do -- GET",
             "@/notice/list.do -- GET"
         ]
     );

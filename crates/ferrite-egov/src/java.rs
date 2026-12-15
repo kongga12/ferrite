@@ -2,6 +2,7 @@
 //! JPA 엔티티)과 커서가 가리키는 매퍼 문장·JPQL 문자열 찾기.
 //! 타입 추론은 하지 않는다. egov 코드의 관례(선언 타입, import, 같은 패키지)로 타입을 알아낸다.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use tree_sitter::{Node, Parser, Tree};
@@ -51,8 +52,69 @@ pub struct TypeDecl {
     pub beans: Vec<(String, Range<usize>)>,
     /// `@Entity`면 JPQL에서 쓰는 엔티티 이름(`@Entity(name)`, 없으면 클래스 단순 이름).
     pub entity: Option<String>,
-    /// 컨트롤러의 요청 매핑(`@RequestMapping` 계열). 클래스의 공통 경로를 붙였다.
+    /// 컨트롤러의 요청 매핑(`@RequestMapping` 계열). 클래스의 공통 경로를 붙였다. 상수로 쓴 경로는 자리
+    /// 표시(`Constants::resolve`)로 남아 있다.
     pub endpoints: Vec<Endpoint>,
+    /// 문자열 상수(`static final String`, 인터페이스는 모든 `String` 필드): (이름, 값). 값에 다른 상수가
+    /// 들어 있으면 자리 표시로 남아 있다.
+    pub constants: Vec<(String, String)>,
+}
+
+/// 경로에서 상수 이름을 감싸는 글자. URL에는 없는 제어 문자다.
+const REF: char = '\u{1}';
+
+/// 프로젝트의 문자열 상수. 요청 매핑에 상수로 쓴 경로(`@RequestMapping(Urls.LIST)`)를 푼다.
+#[derive(Default)]
+pub struct Constants<'a> {
+    /// `타입 단순 이름.상수` → 값.
+    qualified: HashMap<String, &'a str>,
+    /// `상수` → 값들(정적 import로 쓴 이름은 이름이 하나뿐일 때만 푼다).
+    bare: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Constants<'a> {
+    pub fn collect(files: impl IntoIterator<Item = &'a JavaFile>) -> Self {
+        let mut found = Self::default();
+        for ty in files.into_iter().flat_map(|f| &f.types) {
+            let simple = ty.fqn.rsplit('.').next().unwrap_or(&ty.fqn);
+            for (name, value) in &ty.constants {
+                found.qualified.insert(format!("{simple}.{name}"), value);
+                found.bare.entry(name).or_default().push(value);
+            }
+        }
+        found
+    }
+
+    /// 자리 표시를 상수 값으로 바꾼 경로. 모르는 상수(라이브러리, 같은 이름이 여럿인 정적 import)가 있으면 None.
+    pub fn resolve(&self, path: &str) -> Option<String> {
+        self.expand(path, 0).map(|p| join_path("", &p))
+    }
+
+    fn expand(&self, value: &str, depth: usize) -> Option<String> {
+        if !value.contains(REF) {
+            return Some(value.to_owned());
+        }
+        // 서로를 가리키는 상수.
+        if depth > 8 {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, piece) in value.split(REF).enumerate() {
+            if i % 2 == 0 {
+                out.push_str(piece);
+                continue;
+            }
+            let found = match self.qualified.get(piece) {
+                Some(value) => Some(*value),
+                None => match self.bare.get(piece.rsplit('.').next()?).map(Vec::as_slice) {
+                    Some([one]) if !piece.contains('.') => Some(*one),
+                    _ => None,
+                },
+            };
+            out.push_str(&self.expand(found?, depth + 1)?);
+        }
+        Some(out)
+    }
 }
 
 /// 요청 매핑 하나. Spring Boot LS의 기호와 같은 꼴(`@/경로 -- GET`)로 내보낸다.
@@ -89,7 +151,7 @@ const MAPPINGS: [(&str, Option<&str>); 6] = [
 
 /// 노드(클래스·메서드)에 붙은 요청 매핑: (경로들, HTTP 메서드들). 경로를 쓰지 않았으면 `[""]`다.
 /// 상수로 쓴 경로처럼 글자로 읽을 수 없는 값은 건너뛴다.
-fn mapping_of(node: Node<'_>, text: &str) -> Option<(Vec<String>, Vec<String>)> {
+fn mapping_of(node: Node<'_>, text: &str, own: &Own) -> Option<(Vec<String>, Vec<String>)> {
     let annotation = children(modifiers(node)?)
         .filter(|n| matches!(n.kind(), "annotation" | "marker_annotation"))
         .find(|a| {
@@ -105,14 +167,14 @@ fn mapping_of(node: Node<'_>, text: &str) -> Option<(Vec<String>, Vec<String>)> 
     if let Some(args) = annotation.child_by_field_name("arguments") {
         for arg in children(args).filter(|n| n.is_named()) {
             if arg.kind() != "element_value_pair" {
-                paths.extend(strings(arg, text));
+                paths.extend(strings(arg, text, own));
                 continue;
             }
             let Some(value) = arg.child_by_field_name("value") else {
                 continue;
             };
             match field_text(arg, "key", text) {
-                Some("value" | "path") => paths.extend(strings(value, text)),
+                Some("value" | "path") => paths.extend(strings(value, text, own)),
                 Some("method") => methods.extend(enum_names(value, text)),
                 _ => {}
             }
@@ -124,21 +186,89 @@ fn mapping_of(node: Node<'_>, text: &str) -> Option<(Vec<String>, Vec<String>)> 
     Some((paths, methods))
 }
 
-/// 문자열 하나나 문자열 배열(`{"/a", "/b"}`)의 글자들.
-fn strings(node: Node<'_>, text: &str) -> Vec<String> {
+/// 이 타입의 (단순 이름, 문자열 상수 이름들). 앞을 붙이지 않고 쓴 상수가 자기 것인지 가린다.
+type Own<'a> = (&'a str, Vec<String>);
+
+/// 문자열 하나나 문자열 배열(`{"/a", "/b"}`)의 값들. 상수(`Urls.LIST`, `BASE + "/list.do"`)는 자리 표시로
+/// 남긴다. 그 밖의 식은 읽지 않는다.
+fn strings(node: Node<'_>, text: &str, own: &Own) -> Vec<String> {
+    if node.kind() == "element_value_array_initializer" {
+        return children(node).flat_map(|n| strings(n, text, own)).collect();
+    }
+    string_value(node, text, own).into_iter().collect()
+}
+
+fn string_value(node: Node<'_>, text: &str, own: &Own) -> Option<String> {
+    let name = |n: &str| Some(format!("{REF}{n}{REF}"));
     match node.kind() {
-        "string_literal" => vec![
+        "string_literal" => Some(
             children(node)
                 .find(|n| n.kind() == "string_fragment")
                 .and_then(|f| f.utf8_text(text.as_bytes()).ok())
                 .unwrap_or_default()
                 .to_owned(),
-        ],
-        "element_value_array_initializer" => {
-            children(node).flat_map(|n| strings(n, text)).collect()
+        ),
+        "identifier" => {
+            let id = node.utf8_text(text.as_bytes()).ok()?;
+            match own.1.iter().any(|c| c == id) {
+                true => name(&format!("{}.{id}", own.0)),
+                false => name(id),
+            }
         }
-        _ => Vec::new(),
+        // `egov.web.Urls.LIST`도 `Urls.LIST`로 찾는다.
+        "field_access" => {
+            let full = node.utf8_text(text.as_bytes()).ok()?;
+            let mut last = full.rsplitn(3, '.').take(2).collect::<Vec<_>>();
+            last.reverse();
+            name(&last.join("."))
+        }
+        "binary_expression" if field_text(node, "operator", text) == Some("+") => {
+            let left = string_value(node.child_by_field_name("left")?, text, own)?;
+            Some(left + &string_value(node.child_by_field_name("right")?, text, own)?)
+        }
+        "parenthesized_expression" => {
+            string_value(children(node).find(|c| c.is_named())?, text, own)
+        }
+        _ => None,
     }
+}
+
+/// 타입 몸통의 문자열 상수: 클래스는 `static final String`, 인터페이스는 모든 `String` 필드.
+fn constants_of(
+    body: Node<'_>,
+    text: &str,
+    is_interface: bool,
+    simple: &str,
+) -> Vec<(String, String)> {
+    let declarations: Vec<Node<'_>> = children(body)
+        .filter(|n| matches!(n.kind(), "field_declaration" | "constant_declaration"))
+        .filter(|n| field_text(*n, "type", text) == Some("String"))
+        .filter(|n| {
+            is_interface
+                || modifiers(*n).is_some_and(|m| {
+                    let has = |k| children(m).any(|c| c.kind() == k);
+                    has("static") && has("final")
+                })
+        })
+        .collect();
+    let declarators = || {
+        declarations
+            .iter()
+            .flat_map(|d| children(*d).filter(|c| c.kind() == "variable_declarator"))
+    };
+    let names: Vec<String> = declarators()
+        .filter_map(|d| field_text(d, "name", text).map(str::to_owned))
+        .collect();
+    let own = (simple, names);
+    declarators()
+        .filter_map(|d| {
+            let name = field_text(d, "name", text)?.to_owned();
+            Some((
+                name,
+                string_value(d.child_by_field_name("value")?, text, &own)?,
+            ))
+        })
+        .collect()
 }
 
 /// `RequestMethod.GET`·`GET`(정적 import)이나 그 배열의 이름들.
@@ -191,8 +321,14 @@ fn utf16_position(text: &str, byte: usize) -> lsp_types::Position {
 }
 
 /// 컨트롤러(`@Controller`·`@RestController`, 또는 클래스에 `@RequestMapping`)의 요청 매핑.
-fn endpoints_of(node: Node<'_>, body: Node<'_>, text: &str, controller: bool) -> Vec<Endpoint> {
-    let class_mapping = mapping_of(node, text);
+fn endpoints_of(
+    node: Node<'_>,
+    body: Node<'_>,
+    text: &str,
+    controller: bool,
+    own: &Own,
+) -> Vec<Endpoint> {
+    let class_mapping = mapping_of(node, text, own);
     if !controller && class_mapping.is_none() {
         return Vec::new();
     }
@@ -200,9 +336,10 @@ fn endpoints_of(node: Node<'_>, body: Node<'_>, text: &str, controller: bool) ->
         class_mapping.unwrap_or_else(|| (vec![String::new()], Vec::new()));
     let mut found = Vec::new();
     for method in children(body).filter(|n| n.kind() == "method_declaration") {
-        let (Some((paths, methods)), Some(name)) =
-            (mapping_of(method, text), method.child_by_field_name("name"))
-        else {
+        let (Some((paths, methods)), Some(name)) = (
+            mapping_of(method, text, own),
+            method.child_by_field_name("name"),
+        ) else {
             continue;
         };
         let methods = if methods.is_empty() {
@@ -521,10 +658,12 @@ fn collect_types(node: Node<'_>, text: &str, package: Option<&str>, found: &mut 
         let controller = annotated
             .iter()
             .any(|(a, _)| matches!(*a, "Controller" | "RestController"));
+        let constants = constants_of(body, text, is_interface, simple);
+        let own = (simple, constants.iter().map(|(n, _)| n.clone()).collect());
         let endpoints = if is_interface {
             Vec::new()
         } else {
-            endpoints_of(node, body, text, controller)
+            endpoints_of(node, body, text, controller, &own)
         };
         found.push(TypeDecl {
             fqn: qualify(package, simple),
@@ -536,6 +675,7 @@ fn collect_types(node: Node<'_>, text: &str, package: Option<&str>, found: &mut 
             beans,
             entity,
             endpoints,
+            constants,
         });
     }
     for child in children(node) {
@@ -840,7 +980,7 @@ public class NotController {
                 "@/board/save.do -- POST",
                 "@/board/del.do -- POST,DELETE",
                 "@/board -- GET",
-                "@/board",
+                "@/board/\u{1}Urls.HIDDEN\u{1}",
                 "@/api/items -- GET",
             ]
         );
@@ -1081,5 +1221,96 @@ public class BoardEntity {
             "this.필드 호출, 같은 패키지로 정규화"
         );
         assert_eq!(at(SERVICE, "class SampleServiceImpl"), None);
+    }
+
+    #[test]
+    fn 상수로_쓴_요청_경로를_프로젝트의_상수로_푼다() {
+        let urls = parse_file(
+            "package egov.web;\n\npublic interface Urls {\n    String BASE = \"/member\";\n    String LIST = BASE + \"/list.do\";\n    int SIZE = 10;\n}\n",
+        );
+        let other = parse_file(
+            "package egov.a;\n\npublic class Paths {\n    public static final String VIEW = \"/view.do\";\n    public static final String TWICE = \"/1.do\";\n    static final String SAME = \"/a.do\";\n    private final String NOT_STATIC = \"/x.do\";\n    public static String NOT_FINAL = \"/y.do\";\n}\n",
+        );
+        let third = parse_file(
+            "package egov.b;\n\npublic class More {\n    public static final String SAME = \"/b.do\";\n    public static final String TWICE = \"/2.do\";\n}\n",
+        );
+        let controller = parse_file(
+            r#"package egov.web;
+
+import static egov.a.Paths.VIEW;
+
+@Controller
+@RequestMapping(Urls.BASE)
+public class MemberController {
+    private static final String EDIT = "/edit.do";
+    private static final String SAME = "/mine.do";
+
+    @RequestMapping(egov.web.Urls.LIST)
+    public String list() { return "x"; }
+
+    @GetMapping({VIEW, EDIT, "/raw.do", (Urls.BASE + "/p.do")})
+    public String many() { return "x"; }
+
+    @RequestMapping(SAME)
+    public String same() { return "x"; }
+
+    @RequestMapping(Lib.PATH)
+    public String library() { return "x"; }
+
+    @RequestMapping(NOT_STATIC)
+    public String field() { return "x"; }
+
+    @RequestMapping(TWICE)
+    public String twice() { return "x"; }
+}
+"#,
+        );
+        assert_eq!(
+            urls.types[0].constants.len(),
+            2,
+            "인터페이스의 String 필드만"
+        );
+        assert_eq!(
+            other.types[0]
+                .constants
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["VIEW", "TWICE", "SAME"],
+            "static final만"
+        );
+        let files = [&urls, &other, &third, &controller];
+        let constants = Constants::collect(files);
+        let paths: Vec<Option<String>> = controller.types[0]
+            .endpoints
+            .iter()
+            .map(|e| constants.resolve(&e.path))
+            .collect();
+        let some = |p: &str| Some(p.to_owned());
+        assert_eq!(
+            paths,
+            [
+                // 클래스 경로도 상수, 상수가 다른 상수를 쓴다.
+                some("/member/member/list.do"),
+                // 정적 import, 자기 상수, 글자, 괄호 안의 이어 붙이기.
+                some("/member/view.do"),
+                some("/member/edit.do"),
+                some("/member/raw.do"),
+                some("/member/member/p.do"),
+                // 같은 이름(SAME)이 다른 클래스에도 있어도 자기 것이다.
+                some("/member/mine.do"),
+                // 라이브러리의 상수, 상수가 아닌 필드, 두 클래스에 있는 이름을 정적 import로 쓴 것은 풀지 못한다
+                // (클래스 경로로 잘못 두지 않는다).
+                None,
+                None,
+                None,
+            ]
+        );
+        // 서로를 가리키는 상수.
+        let looped = parse_file(
+            "class L {\n    static final String A = B;\n    static final String B = A;\n    @RequestMapping(A) void a() {}\n}\n",
+        );
+        let constants = Constants::collect([&looped]);
+        assert_eq!(constants.resolve(&looped.types[0].constants[0].1), None);
     }
 }
