@@ -1195,6 +1195,19 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     let boot = root.join("src/main/resources/static/js");
     fs::create_dir_all(&boot).unwrap();
     fs::write(boot.join("app.js"), "fetch(`${ctx}/member/9.do`);\n").unwrap();
+    // 스크립트를 싣는 화면: 컨텍스트 경로·캐시 쿼리, `<c:url>`, 상대 주소, 다른 스크립트, 같은 이름의 다른 스크립트.
+    write(
+        "layout.jsp",
+        "<script src=\"${pageContext.request.contextPath}/js/board.js?v=3\"></script>\n<script src=\"<c:url value='/js/app.js'/>\"></script>\n",
+    );
+    write("rel.jsp", "<script src=\"../js/board.js\"></script>\n");
+    write(
+        "lib.jsp",
+        "<script src=\"/lib/board.js\"></script>\n<script src=\"common.js\"></script>\n",
+    );
+    write("../../js/loader.js", "$.getScript('/js/board.js');\n");
+    write("../../js/common.js", "var a;\n");
+    write("../../lib/common.js", "var b;\n");
 
     let command = ServerCommand {
         program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
@@ -1274,11 +1287,38 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         ask(&mut lsp, item("class MemberController", 5)).is_empty(),
         "필드 초기값에서 부른 클래스"
     );
-    // 화면은 파일(SymbolKind 1)이고, 더 물어도 끝이다.
-    let page = callers(&mut lsp, "view()").remove(0).0;
-    assert_eq!(page.raw["kind"], 1);
-    let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": page.raw }));
-    assert!(parse_calls(&response(&lsp, id), true).is_empty());
+    // 화면과 스크립트는 파일(SymbolKind 1)이다. 스크립트를 부르는 것은 그것을 싣는 화면이고, 화면은 끝이다.
+    let pages = callers(&mut lsp, "view()");
+    let file = |name: &str| {
+        let found = pages.iter().find(|(item, _)| item.name == name).unwrap();
+        assert_eq!(found.0.raw["kind"], 1);
+        found.0.raw.clone()
+    };
+    let loaders = |lsp: &mut LanguageServer, item: serde_json::Value| {
+        let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": item }));
+        parse_calls(&response(lsp, id), true)
+    };
+    assert_eq!(
+        shown(loaders(&mut lsp, file("board.js"))),
+        [
+            "layout.jsp:1 ${pageContext.request.contextPath}/js/board.js?v=3",
+            "rel.jsp:1 ../js/board.js",
+            "loader.js:1 /js/board.js"
+        ]
+    );
+    assert_eq!(
+        shown(loaders(&mut lsp, file("app.js"))),
+        ["layout.jsp:2 /js/app.js"]
+    );
+    assert!(loaders(&mut lsp, file("view.jsp")).is_empty());
+    // 이름이 같은 스크립트가 여럿이면 상대 주소로는 어느 것인지 모른다.
+    let common = json!({
+        "name": "common.js", "kind": 1,
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+        "selectionRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+        "uri": ferrite_lsp::uri::path_to_uri(&root.join("src/main/webapp/js/common.js")).unwrap(),
+    });
+    assert!(loaders(&mut lsp, common).is_empty());
     // 열어서 고치는 중이면 저장하지 않은 내용을 본다.
     lsp.did_open(&member, "jsp", 1, "<a href=\"/member/list.do\">목록</a>\n");
     assert_eq!(

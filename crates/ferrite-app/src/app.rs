@@ -3254,9 +3254,19 @@ impl FerriteApp {
         };
         let item = tree.item(node);
         let java = Lang::from_path(&item.target.path) == Some(Lang::Java);
-        let asked = self
-            .hub
-            .call_hierarchy(&item.target.path, method, &item.raw);
+        let asked = if tree.incoming && crate::lsp_ui::is_script_file(item) {
+            // 스크립트 파일(맨 위 코드)을 부르는 것은 그것을 싣는 화면이다. egov 서버만 안다.
+            self.hub.ensure_builtin();
+            // 요청 번호는 서버마다 센다. 답은 (서버, 번호)로 맞추니 JSP로 적어도 된다.
+            let params = |_| Some(serde_json::json!({ "item": item.raw }));
+            self.hub
+                .request_to(EGOV, Lang::Jsp, method, params)
+                .map(|id| vec![(EGOV, id)])
+                .unwrap_or_default()
+        } else {
+            self.hub
+                .call_hierarchy(&item.target.path, method, &item.raw)
+        };
         if asked.is_empty() {
             tree.close(node);
             self.status = "언어 서버가 준비되지 않았습니다".into();
@@ -8897,6 +8907,10 @@ third"
                     "<h1>회원</h1>\n<a href=\"<c:url value='/member/list.do'/>\">목록</a>\n",
                 ),
                 (
+                    "../../webapp/WEB-INF/jsp/layout.jsp",
+                    "<script src=\"${ctx}/js/member.js\"></script>\n",
+                ),
+                (
                     "../../webapp/js/member.js",
                     "function reload(page) {\n    $.get(ctx + '/member/list.do?page=' + page);\n    $.get('/member/none.do');\n}\nimport u from './util.js';\n",
                 ),
@@ -8956,7 +8970,14 @@ third"
             let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
             rows.ends_with(&ends)
         }));
-        // 화면과 스크립트는 함수가 아니라 트리의 끝이다.
+        // 화면은 함수가 아니라 트리의 끝이다. 스크립트는 그것을 싣는 화면이 부른다(TypeScript 서버가 없어도).
+        assert_eq!(harness.query_all_by_label("▶").count(), 1);
+        harness.query_all_by_label("▶").last().unwrap().click();
+        let loader = (5, "layout.jsp".to_owned());
+        assert!(run_until_slow(&mut harness, |app| {
+            let rows = app.calls.as_ref().map_or_else(Vec::new, CallTree::rows);
+            rows.last() == Some(&loader)
+        }));
         assert_eq!(harness.query_all_by_label("▶").count(), 0);
         // 쓰는 주소가 옆에 보이고, 누르면 그 줄로 간다.
         harness.get_by_label("/member/list.do");
