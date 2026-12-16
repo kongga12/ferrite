@@ -655,6 +655,8 @@ pub struct FerriteApp {
     split: Option<Split>,
     /// 오고 있는 정의 이동을 옆 에디터에 연다(`navigate_to`가 쓴다).
     beside: bool,
+    /// 창을 그리는 도중에 앞으로 가져오게 한 창(그리는 동안 배치를 바꿀 수 없어 그린 뒤 가져온다).
+    show_later: Option<Pane>,
     pending_close: Option<PendingClose>,
     name_prompt: Option<NamePrompt>,
     /// 휴지통으로 옮기기 전 확인을 기다리는 경로.
@@ -814,6 +816,7 @@ impl FerriteApp {
             active: None,
             split: None,
             beside: false,
+            show_later: None,
             pending_close: None,
             allow_close: false,
             status: settings_error
@@ -4879,6 +4882,7 @@ impl FerriteApp {
                                     ("닫기", TabMenu::Close),
                                     ("다른 탭 모두 닫기", TabMenu::CloseOthers),
                                     ("옆 에디터에 열기", TabMenu::Beside),
+                                    ("트리에서 보기", TabMenu::Reveal),
                                     ("경로 복사", TabMenu::CopyPath),
                                     ("상대 경로 복사", TabMenu::CopyRelative),
                                 ];
@@ -5162,6 +5166,12 @@ impl FerriteApp {
                     self.focus_other_pane();
                     self.active = Some(i);
                 }
+                TabMenu::Reveal => {
+                    if let Some(tree) = &mut self.tree {
+                        tree.reveal(&path);
+                        self.show_later = Some(Pane::Project);
+                    }
+                }
                 TabMenu::CopyPath => ui.ctx().copy_text(path.display().to_string()),
                 TabMenu::CopyRelative => {
                     let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -5308,6 +5318,7 @@ enum TabMenu {
     Close,
     CloseOthers,
     Beside,
+    Reveal,
     CopyPath,
     CopyRelative,
 }
@@ -5557,6 +5568,14 @@ impl eframe::App for FerriteApp {
         );
         layout.ui(&mut Dock(self), ui);
         self.layout = layout;
+        // 창을 그리는 동안 배치는 빌려 나가 있어, 그 안에서 나눈 에디터(목록·트리·탭에서 옆에 열기)와 앞으로
+        // 가져오게 한 창은 여기서 배치에 넣는다.
+        if self.split.is_some() {
+            dock::split_editor(&mut self.layout);
+        }
+        if let Some(pane) = self.show_later.take() {
+            dock::show(&mut self.layout, pane);
+        }
         self.apply_plugin_actions();
         self.apply_http_task(&ctx);
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -8071,6 +8090,14 @@ mod tests {
             Some((Some("one.txt".to_owned()), true)),
         );
         assert_eq!(state(&harness), both);
+        assert!(
+            harness
+                .state()
+                .layout
+                .tiles
+                .find_pane(&Pane::Editor2)
+                .is_some()
+        );
         // 포커스가 없는 왼쪽의 탭에서 열어도 그 반대쪽(오른쪽)에 연다.
         menu(&mut harness, "two.txt", "옆 에디터에 열기");
         harness.run_ok();
@@ -8095,6 +8122,47 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 탭에서_트리에서_보기를_고르면_트리를_그_파일까지_펼친다() {
+        let dir = real_path(&search_project("reveal"));
+        let deep = dir.join("a/b/c/deep.txt");
+        fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        fs::write(&deep, "글\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        let other = dir.join("other.txt");
+        fs::write(&other, "글\n").unwrap();
+        harness.state_mut().open_file(deep.clone());
+        // 고른 탭은 에디터의 이름이 되어 이름으로 찾을 수 없으므로 다른 파일을 앞에 둔다.
+        harness.state_mut().open_file(other);
+        // 개요를 프로젝트와 같은 묶음에 앞으로 두어 트리를 가린다.
+        dock::show_beside(
+            &mut harness.state_mut().layout,
+            Pane::Outline,
+            Pane::Project,
+        );
+        harness.run_ok();
+        // 처음에는 폴더가 접혀 있어 그 이름은 탭에만 있다.
+        assert_eq!(harness.get_all_by_label("deep.txt").count(), 1);
+        harness.get_by_label("deep.txt").click_secondary();
+        harness.run_ok();
+        harness.get_by_label("트리에서 보기").click();
+        harness.run_ok();
+        // 프로젝트 창이 앞으로 오고, 트리가 a/b/c를 펼쳐 그 파일이 보인다(트리, 탭 순).
+        assert!(dock::is_shown(&harness.state().layout, Pane::Project));
+        let found: Vec<_> = harness.get_all_by_label("deep.txt").collect();
+        assert_eq!(found.len(), 2);
+        drop(found);
+        // 프로젝트 밖의 파일은 아무것도 하지 않는다.
+        let outside = std::env::temp_dir().join("ferrite-reveal-outside.txt");
+        harness.state_mut().tree.as_mut().unwrap().reveal(&outside);
+        harness.run_ok();
         drop(harness);
         remove_project(&dir);
     }
@@ -8138,6 +8206,15 @@ mod tests {
             )
         };
         assert_eq!(state(&harness), both("two.txt"));
+        // 창 안에서 나눠도 배치에 둘째 에디터가 생긴다(그리는 동안 배치는 빌려 나가 있다).
+        assert!(
+            harness
+                .state()
+                .layout
+                .tiles
+                .find_pane(&Pane::Editor2)
+                .is_some()
+        );
         // 그냥 누르면 포커스가 있는 쪽(오른쪽)에 연다.
         node(&harness, "three.txt");
         harness.run_ok();
@@ -8190,6 +8267,14 @@ mod tests {
             Some((Some("two.txt".to_owned()), true)),
         );
         assert_eq!(state(&harness), both);
+        assert!(
+            harness
+                .state()
+                .layout
+                .tiles
+                .find_pane(&Pane::Editor2)
+                .is_some()
+        );
         let app = harness.state();
         let buffer = &app.docs[app.active.unwrap()].buffer;
         assert_eq!(buffer.pos_to_line_col(buffer.selection().head).0, 2);
