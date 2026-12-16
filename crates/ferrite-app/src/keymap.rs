@@ -14,6 +14,7 @@ pub enum Command {
     Save,
     SaveAs,
     CloseTab,
+    ReopenTab,
     Find,
     Replace,
     FindNext,
@@ -115,6 +116,14 @@ const TABLE: &[Row] = &[
         "탭 닫기",
         &["Ctrl+W"],
         &["Ctrl+W"],
+    ),
+    // Eclipse의 Ctrl+Shift+T는 타입 찾기다.
+    (
+        Command::ReopenTab,
+        "file.reopenTab",
+        "닫은 탭 다시 열기",
+        &["Ctrl+Shift+T"],
+        &[],
     ),
     // Eclipse의 Ctrl+F는 찾기·바꾸기 창이다.
     (Command::Find, "edit.find", "찾기", &["Ctrl+F"], &[]),

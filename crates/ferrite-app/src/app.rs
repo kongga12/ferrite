@@ -655,6 +655,8 @@ pub struct FerriteApp {
     split: Option<Split>,
     /// 오고 있는 정의 이동을 옆 에디터에 연다(`navigate_to`가 쓴다).
     beside: bool,
+    /// 닫은 탭(파일, 커서 자리)을 닫은 차례로. 다시 열기는 뒤에서부터 꺼낸다.
+    closed_tabs: Vec<(PathBuf, usize)>,
     /// 창을 그리는 도중에 앞으로 가져오게 한 창(그리는 동안 배치를 바꿀 수 없어 그린 뒤 가져온다).
     show_later: Option<Pane>,
     pending_close: Option<PendingClose>,
@@ -816,6 +818,7 @@ impl FerriteApp {
             active: None,
             split: None,
             beside: false,
+            closed_tabs: Vec::new(),
             show_later: None,
             pending_close: None,
             allow_close: false,
@@ -1356,6 +1359,24 @@ impl FerriteApp {
         }
     }
 
+    /// 마지막에 닫은 탭을 그 커서 자리로 다시 연다. 지워진 파일은 건너뛴다.
+    fn reopen_tab(&mut self) {
+        while let Some((path, pos)) = self.closed_tabs.pop() {
+            if !path.is_file() {
+                continue;
+            }
+            self.open_file(path.clone());
+            if let Some(i) = self.active.filter(|&i| self.docs[i].path == path) {
+                let doc = &mut self.docs[i];
+                doc.buffer.set_selection(Selection::caret(pos));
+                doc.view.reveal_cursor();
+                self.focus_editor = true;
+            }
+            return;
+        }
+        self.status = "다시 열 탭이 없습니다".into();
+    }
+
     /// `keep` 말고 다른 탭을 모두 닫는다. 저장하지 않은 탭은 묻지 않고 남긴다.
     fn close_others(&mut self, keep: usize) {
         let mut kept = 0;
@@ -1452,6 +1473,13 @@ impl FerriteApp {
         }
         let doc = self.docs.remove(index);
         self.history.closed(&doc.path);
+        self.closed_tabs.retain(|(path, _)| *path != doc.path);
+        self.closed_tabs
+            .push((doc.path.clone(), doc.buffer.selection().head));
+        // 오래된 것은 버린다.
+        if self.closed_tabs.len() > 20 {
+            self.closed_tabs.remove(0);
+        }
         if let Some(lang) = doc.lang {
             self.hub.closed(&doc.path, lang);
         }
@@ -1593,6 +1621,7 @@ impl FerriteApp {
                     self.request_close_tab(i);
                 }
             }
+            Command::ReopenTab => self.reopen_tab(),
             Command::Find => self.open_find(false),
             Command::Replace => self.open_find(true),
             Command::FindNext => self.run_find_action(FindAction::Next),
@@ -3630,6 +3659,12 @@ impl FerriteApp {
                     {
                         ui.close();
                         self.request_close_tab(i);
+                    }
+                    let reopen = egui::Button::new(Command::ReopenTab.label())
+                        .shortcut_text(self.keys.text(&ctx, Command::ReopenTab));
+                    if ui.add_enabled(!self.closed_tabs.is_empty(), reopen).clicked() {
+                        ui.close();
+                        self.reopen_tab();
                     }
                     if ui
                         .add_enabled(self.tree.is_some(), egui::Button::new("트리 새로고침"))
@@ -8136,6 +8171,53 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 닫은_탭을_닫은_차례의_거꾸로_커서_자리까지_다시_연다() {
+        let dir = real_path(&search_project("reopen"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "첫\n둘\n셋\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in &files {
+            harness.state_mut().open_file(path.clone());
+        }
+        let app = harness.state_mut();
+        let buffer = &mut app.docs[1].buffer;
+        buffer.move_to(buffer.line_start(2), false);
+        // two.txt, three.txt 차례로 닫는다.
+        app.close_tab(1);
+        app.close_tab(1);
+        harness.run_ok();
+        let active = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let doc = &app.docs[app.active.unwrap()];
+            (
+                doc.name(),
+                doc.buffer.pos_to_line_col(doc.buffer.selection().head).0,
+            )
+        };
+        let reopen = |h: &mut Harness<'_, FerriteApp>| {
+            h.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::T);
+            h.run_ok();
+        };
+        reopen(&mut harness);
+        assert_eq!(active(&harness), ("three.txt".to_owned(), 0));
+        reopen(&mut harness);
+        assert_eq!(active(&harness), ("two.txt".to_owned(), 2), "커서 자리까지");
+        // 닫은 뒤 지워진 파일은 건너뛴다.
+        harness.state_mut().close_tab(0);
+        fs::remove_file(&files[0]).unwrap();
+        reopen(&mut harness);
+        assert_eq!(harness.state().status, "다시 열 탭이 없습니다");
+        assert_eq!(harness.state().docs.len(), 2);
         drop(harness);
         remove_project(&dir);
     }
