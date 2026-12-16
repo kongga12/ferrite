@@ -214,11 +214,27 @@ pub fn default_view(path: &str) -> Option<String> {
     (!view.is_empty()).then(|| view.to_owned())
 }
 
-/// Tiles 정의 하나: 이름과 그 정의가 직접 적은 화면 경로(속성 값, 템플릿 순).
+/// Tiles 정의 하나.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TilesDef {
     pub name: String,
-    pub pages: Vec<String>,
+    /// 물려받는 부모 정의 이름(`extends`).
+    pub extends: Option<String>,
+    pub template: Option<String>,
+    /// 이 정의가 직접 적은 `put-attribute`의 (이름, 값).
+    pub attributes: Vec<(String, String)>,
+}
+
+impl TilesDef {
+    /// 이 정의가 직접 적은 화면 경로(속성 값, 템플릿 순).
+    pub fn pages(&self) -> Vec<String> {
+        let values = self.attributes.iter().map(|(_, v)| v.as_str());
+        values
+            .chain(self.template.as_deref())
+            .filter(|v| v.ends_with(".jsp"))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 /// Tiles 설정(`<tiles-definitions>`)의 정의들. Tiles 설정이 아니면 빈 목록.
@@ -244,47 +260,67 @@ pub fn tiles_definitions(xml: &str) -> Vec<TilesDef> {
             def.find("</definition>")
                 .map_or("", |end| &def[tag_end..end])
         };
-        let values = body.match_indices("<put-attribute").filter_map(|(p, _)| {
-            attribute(
-                &body[p..body[p..].find('>').map_or(body.len(), |e| p + e)],
-                "value",
-            )
+        let attributes = body.match_indices("<put-attribute").filter_map(|(p, _)| {
+            let tag = &body[p..body[p..].find('>').map_or(body.len(), |e| p + e)];
+            let value = attribute(tag, "value")?.trim().to_owned();
+            Some((attribute(tag, "name")?.trim().to_owned(), value))
         });
-        let pages = values
-            .chain(attribute(start_tag, "template"))
-            .map(str::trim)
-            .filter(|v| v.ends_with(".jsp"))
-            .map(str::to_owned)
-            .collect();
+        let text = |name: &str| attribute(start_tag, name).map(|v| v.trim().to_owned());
         found.push(TilesDef {
             name: name.trim().to_owned(),
-            pages,
+            extends: text("extends"),
+            template: text("template"),
+            attributes: attributes.collect(),
         });
     }
     found
 }
 
 /// 뷰 이름이 가리키는 Tiles 화면 파일. 이름이 똑같은 정의를 먼저 보고, 없으면 처음 맞는 와일드카드 정의
-/// (`*`는 `/`를 넘지 않고 `**`는 넘는다)의 경로에 `{1}`…을 채운다. 웹 루트 아래에 있는 파일만 낸다.
+/// (`*`는 `/`를 넘지 않고 `**`는 넘는다)의 경로에 `{1}`…을 채운다. 그 정의가 화면을 직접 적지 않았으면
+/// `extends`로 물려받은 속성(가까운 정의의 것이 이긴다)과 템플릿을 본다. 웹 루트 아래에 있는 파일만 낸다.
 pub fn tiles_files(name: &str, defs: &[&TilesDef], roots: &[PathBuf]) -> Vec<PathBuf> {
-    let pages = match defs.iter().find(|d| d.name == name) {
-        Some(def) => def.pages.clone(),
-        None => defs
-            .iter()
-            .find_map(|d| {
-                let pattern = d.name.strip_prefix("WILDCARD:").unwrap_or(&d.name);
-                let groups = wildcard(pattern, name).filter(|g| !g.is_empty())?;
-                let fill = |page: &String| {
-                    let mut page = page.clone();
-                    for (i, group) in groups.iter().enumerate() {
-                        page = page.replace(&format!("{{{}}}", i + 1), group);
-                    }
-                    page
-                };
-                Some(d.pages.iter().map(fill).collect::<Vec<_>>())
-            })
-            .unwrap_or_default(),
+    let matched = match defs.iter().find(|d| d.name == name) {
+        Some(def) => Some((*def, Vec::new())),
+        None => defs.iter().find_map(|d| {
+            let pattern = d.name.strip_prefix("WILDCARD:").unwrap_or(&d.name);
+            let groups = wildcard(pattern, name).filter(|g| !g.is_empty())?;
+            Some((*d, groups))
+        }),
     };
+    let Some((def, groups)) = matched else {
+        return Vec::new();
+    };
+    let fill = |text: &str| {
+        let mut text = text.to_owned();
+        for (i, group) in groups.iter().enumerate() {
+            text = text.replace(&format!("{{{}}}", i + 1), group);
+        }
+        text
+    };
+    let mut pages = def.pages();
+    if pages.is_empty() {
+        let mut named: Vec<&str> = def.attributes.iter().map(|(n, _)| n.as_str()).collect();
+        let mut template = def.template.clone();
+        let mut parent = def.extends.as_deref().map(fill);
+        // 서로를 물려받는 정의.
+        for _ in 0..8 {
+            let Some(up) = parent.and_then(|p| defs.iter().find(|d| d.name == p)) else {
+                break;
+            };
+            for (attribute, value) in &up.attributes {
+                if !named.contains(&attribute.as_str()) {
+                    named.push(attribute);
+                    pages.push(value.clone());
+                }
+            }
+            template = template.or_else(|| up.template.clone());
+            parent = up.extends.clone();
+        }
+        pages.extend(template);
+        pages.retain(|p| p.ends_with(".jsp"));
+    }
+    let pages: Vec<String> = pages.iter().map(|p| fill(p)).collect();
     let mut found = Vec::new();
     for page in pages {
         for root in roots {
@@ -449,20 +485,29 @@ mod tests {
     <put-attribute name="body" value="/WEB-INF/jsp/admin/{1}.jsp"/>
   </definition>
   <definition name="blank" template="/WEB-INF/tiles/blank.jsp"/>
+  <definition name="base" template="/WEB-INF/tiles/base.jsp">
+    <put-attribute name="menu" value="/WEB-INF/tiles/menu.jsp"/>
+    <put-attribute name="body" value="/WEB-INF/tiles/empty.jsp"/>
+  </definition>
+  <definition name="middle" extends="base">
+    <put-attribute name="title" value="중간"/>
+  </definition>
+  <definition name="main" extends="middle"/>
+  <definition name="quiet" extends="base">
+    <put-attribute name="body" value="없음"/>
+  </definition>
+  <definition name="userLayout" template="/WEB-INF/tiles/user.jsp"/>
+  <definition name="admin.*" extends="{1}Layout"/>
+  <definition name="loop" extends="loop"/>
 </tiles-definitions>"#;
         let defs = tiles_definitions(xml);
         assert_eq!(
-            defs[0],
-            TilesDef {
-                name: "layout".into(),
-                pages: vec![
-                    "/WEB-INF/tiles/header.jsp".into(),
-                    "/WEB-INF/tiles/layout.jsp".into()
-                ],
-            },
+            defs[0].pages(),
+            ["/WEB-INF/tiles/header.jsp", "/WEB-INF/tiles/layout.jsp"],
             "속성 값 다음 템플릿, JSP가 아닌 값은 뺀다"
         );
-        assert_eq!(defs[4].pages, ["/WEB-INF/tiles/blank.jsp"]);
+        assert_eq!(defs[4].pages(), ["/WEB-INF/tiles/blank.jsp"]);
+        assert_eq!(defs[6].extends.as_deref(), Some("base"));
         assert!(tiles_definitions("<beans><definition name=\"a\"/></beans>").is_empty());
 
         let root = std::env::temp_dir().join(format!("ferrite-egov-tiles-{}", std::process::id()));
@@ -478,6 +523,8 @@ mod tests {
         file("WEB-INF/jsp/member/list.jsp");
         file("WEB-INF/jsp/a/b/list.jsp");
         let code = file("WEB-INF/jsp/admin/code/list.jsp");
+        let [base, menu, empty, user] =
+            ["base", "menu", "empty", "user"].map(|n| file(&format!("WEB-INF/tiles/{n}.jsp")));
         let roots = vec![root.clone()];
         let defs: Vec<&TilesDef> = defs.iter().collect();
         let files = |name: &str| tiles_files(name, &defs, &roots);
@@ -490,6 +537,13 @@ mod tests {
         assert!(files("a/b/list.tiles").is_empty(), "*는 /를 넘지 않는다");
         assert_eq!(files("admin/code/list"), [code], "**는 /를 넘는다");
         assert!(files("board/none.tiles").is_empty(), "없는 파일");
+        // 화면을 직접 적지 않은 정의는 물려받은 속성(두 단계 위까지)과 템플릿을 본다.
+        assert_eq!(files("main"), [menu.clone(), empty, base.clone()]);
+        // 이 정의가 같은 이름의 속성을 다시 적으면(화면이 아니어도) 물려받은 것을 가린다.
+        assert_eq!(files("quiet"), [menu, base]);
+        // `extends`에도 와일드카드 글을 채운다.
+        assert_eq!(files("admin.user"), [user]);
+        assert!(files("loop").is_empty(), "서로를 물려받아도 멈춘다");
         let _ = std::fs::remove_dir_all(&root);
     }
 
