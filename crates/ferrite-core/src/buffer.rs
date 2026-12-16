@@ -127,6 +127,10 @@ pub struct Buffer {
     marks: Vec<usize>,
     /// 접은 줄의 처음 위치(문자). 북마크처럼 편집을 따라 옮긴다.
     folds: Vec<usize>,
+    /// 나눈 에디터의 다른 쪽이 같은 문서를 볼 때 그쪽 커서들(앞·머리 자리를 짝으로, 주 커서 먼저). 북마크처럼
+    /// 편집을 따라 옮긴다.
+    parked: Vec<usize>,
+    parked_col: Option<usize>,
 }
 
 impl Buffer {
@@ -147,6 +151,8 @@ impl Buffer {
             version: 0,
             marks: Vec::new(),
             folds: Vec::new(),
+            parked: Vec::new(),
+            parked_col: None,
         }
     }
 
@@ -384,6 +390,29 @@ impl Buffer {
     /// 커서를 주 커서 하나로 줄인다.
     pub fn clear_extra(&mut self) {
         self.extra.clear();
+    }
+
+    /// 커서들을 다른 쪽(나눈 에디터에서 같은 문서를 보는 쪽)의 것과 맞바꾼다. 처음이면 다른 쪽도 지금 커서에서
+    /// 시작한다. 두 번 부르면 제자리다(편집·되돌리기 묶음은 건드리지 않는다).
+    pub fn swap_parked(&mut self) {
+        let len = self.len_chars();
+        let mine: Vec<usize> = self.selections().flat_map(|s| [s.anchor, s.head]).collect();
+        let theirs = match self.parked.is_empty() {
+            true => mine.clone(),
+            false => std::mem::take(&mut self.parked),
+        };
+        self.parked = mine;
+        let mut selections = theirs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[anchor, head]| Selection {
+                anchor: anchor.min(len),
+                head: head.min(len),
+            });
+        self.selection = selections.next().unwrap_or_default();
+        self.extra = selections.collect();
+        std::mem::swap(&mut self.preferred_col, &mut self.parked_col);
     }
 
     /// 그 자리에 커서를 더하고 주 커서로 삼는다. 이미 그 자리에 커서(고른 글 없음)가 있으면 뺀다(하나뿐이면 둔다).
@@ -1261,6 +1290,7 @@ impl Buffer {
             .iter_mut()
             .chain(&mut self.folds)
             .chain(&mut self.track)
+            .chain(&mut self.parked)
         {
             if *mark >= end {
                 *mark = *mark + inserted - (end - start);
@@ -1470,6 +1500,33 @@ mod tests {
         b.toggle_cursor(2);
         b.insert("a\nb\n", now);
         assert_eq!(b.text(), "a1\nb2\n", "두 줄은 하나씩");
+    }
+
+    #[test]
+    fn 다른_쪽_커서는_맞바꿔_쓰고_편집을_따라간다() {
+        let now = Instant::now();
+        let mut b = Buffer::new("하나\n둘\n셋\n");
+        b.move_to(b.line_start(2), false);
+        // 처음 맞바꾸면 다른 쪽도 지금 자리에서 시작한다.
+        b.swap_parked();
+        assert_eq!(b.selection(), Selection::caret(b.line_start(2)));
+        // 다른 쪽에서 여러 커서를 두고 움직인 뒤 돌아가면 처음 쪽 자리, 다시 오면 여러 커서가 그대로다.
+        b.move_to(0, false);
+        b.toggle_cursor(b.line_start(1));
+        let theirs: Vec<Selection> = b.selections().collect();
+        b.swap_parked();
+        assert_eq!(b.selection(), Selection::caret(b.line_start(2)));
+        assert!(b.extra_selections().is_empty());
+        b.swap_parked();
+        assert_eq!(b.selections().collect::<Vec<_>>(), theirs);
+        b.swap_parked();
+        // 이쪽에서 맨 앞에 줄을 넣으면 다른 쪽 커서들도 그만큼 밀린다.
+        b.set_selection(Selection::caret(0));
+        b.insert("영\n", now);
+        b.swap_parked();
+        let shifted: Vec<usize> = b.selections().map(|s| s.head).collect();
+        // 더한 커서가 주 커서다(둘째 줄이 먼저).
+        assert_eq!(shifted, [b.line_start(2), b.line_start(1)]);
     }
 
     #[test]

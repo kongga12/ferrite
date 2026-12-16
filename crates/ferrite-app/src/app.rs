@@ -1455,6 +1455,7 @@ impl FerriteApp {
         self.split = Some(Split {
             other,
             right: false,
+            view: EditorState::default(),
         });
         dock::split_editor(&mut self.layout);
     }
@@ -1475,12 +1476,29 @@ impl FerriteApp {
 
     /// 나눈 에디터의 한쪽(`second`면 오른쪽)으로 포커스를 옮긴다. 두 쪽의 문서를 맞바꾼다.
     fn focus_pane(&mut self, second: bool) {
-        if let Some(split) = &mut self.split
-            && split.right != second
-        {
-            std::mem::swap(&mut self.active, &mut split.other);
-            split.right = second;
+        let Some(split) = &mut self.split else {
+            return;
+        };
+        if split.right == second {
+            return;
         }
+        std::mem::swap(&mut self.active, &mut split.other);
+        split.right = second;
+        // 같은 문서면 문서의 커서·화면 상태도 새로 포커스를 받은 쪽의 것으로 바꾼다.
+        if let Some(i) = self.active.filter(|_| split.other == self.active) {
+            self.swap_aside(i);
+        }
+    }
+
+    /// 나눈 양쪽이 같은 문서(`i`)를 볼 때 문서의 커서·화면 상태를 포커스가 없는 쪽의 것과 맞바꾼다.
+    /// 두 번 부르면 제자리다.
+    fn swap_aside(&mut self, i: usize) {
+        let Some(split) = &mut self.split else {
+            return;
+        };
+        let doc = &mut self.docs[i];
+        doc.buffer.swap_parked();
+        std::mem::swap(&mut doc.view, &mut split.view);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -4768,6 +4786,11 @@ impl FerriteApp {
         if focus {
             self.handle_popup_keys(ui.ctx());
         }
+        // 포커스가 없는 쪽이 같은 문서를 보이면 그쪽의 커서·화면 상태로 그리고 끝나면 되돌린다.
+        let aside = shown.filter(|_| !focus && shown == self.active);
+        if let Some(i) = aside {
+            self.swap_aside(i);
+        }
         // 에디터가 처리하기 전에 이번 프레임에 입력된 글자를 본다(자동완성 트리거 판단용).
         let typed: String = ui.input(|i| {
             i.events
@@ -5066,6 +5089,9 @@ impl FerriteApp {
                 typed,
             });
         });
+        if let Some(i) = aside {
+            self.swap_aside(i);
+        }
         if grabbed || (picked.is_some() && !focus) {
             self.focus_pane(second);
         }
@@ -5209,6 +5235,8 @@ struct Split {
     other: Option<usize>,
     /// 오른쪽(`Pane::Editor2`)에 포커스가 있는가.
     right: bool,
+    /// 양쪽이 같은 문서를 볼 때 포커스가 없는 쪽의 화면 상태(커서는 버퍼가 따로 둔다).
+    view: EditorState,
 }
 
 struct Dock<'a>(&'a mut FerriteApp);
@@ -7853,6 +7881,57 @@ mod tests {
                 .find_pane(&Pane::Editor2)
                 .is_none()
         );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 나눈_양쪽이_같은_파일이면_커서를_따로_두고_편집을_따라간다() {
+        let dir = real_path(&search_project("split-same"));
+        let file = dir.join("long.txt");
+        let text: String = (0..10).map(|i| format!("줄{i}\n")).collect();
+        fs::write(&file, text).unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(file.clone());
+        // 탭이 하나뿐이라 양쪽이 같은 파일을 보인다.
+        harness.state_mut().toggle_split();
+        harness.run_ok();
+        let split = harness.state().split.as_ref().map(|s| s.other);
+        assert_eq!(split, Some(harness.state().active));
+        let line = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let buffer = &app.docs[app.active.unwrap()].buffer;
+            buffer.pos_to_line_col(buffer.selection().head).0
+        };
+        let caret = |h: &mut Harness<'_, FerriteApp>, line: usize| {
+            let app = h.state_mut();
+            let buffer = &mut app.docs[app.active.unwrap()].buffer;
+            buffer.move_to(buffer.line_start(line), false);
+            h.run_ok();
+        };
+        // 왼쪽에서 다섯째 줄로 가도 오른쪽은 처음 자리(맨 앞)에 있다.
+        caret(&mut harness, 5);
+        harness.state_mut().focus_pane(true);
+        harness.run_ok();
+        assert_eq!(line(&harness), 0);
+        // 오른쪽에서 맨 앞에 줄을 넣으면 왼쪽 커서도 한 줄 내려간다.
+        let app = harness.state_mut();
+        app.docs[app.active.unwrap()]
+            .buffer
+            .insert("새 줄\n", Instant::now());
+        harness.run_ok();
+        assert_eq!(line(&harness), 1);
+        harness.state_mut().focus_pane(false);
+        harness.run_ok();
+        assert_eq!(line(&harness), 6);
+        // 왼쪽에서 움직여도 오른쪽 자리는 남는다.
+        caret(&mut harness, 9);
+        harness.state_mut().focus_pane(true);
+        harness.run_ok();
+        assert_eq!(line(&harness), 1);
         drop(harness);
         remove_project(&dir);
     }
