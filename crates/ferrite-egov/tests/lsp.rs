@@ -512,7 +512,12 @@ fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
     );
     let controller = root.join("src/main/java/egov/sample/SampleController.java");
     fs::create_dir_all(controller.parent().unwrap()).unwrap();
-    let controller_text = "package egov.sample;\n\n@Controller\npublic class SampleController {\n    public String list() {\n        return \"sample/list\";\n    }\n\n    @RequestMapping(\"/sample/list.do\")\n    public String tiles() {\n        return \"sample/list.tiles\";\n    }\n\n    @RequestMapping(\"/sample/list.do\")\n    public void legacy() {\n    }\n}\n";
+    let controller_text = "package egov.sample;\n\n@Controller\npublic class SampleController {\n    public String list() {\n        return \"sample/list\";\n    }\n\n    @RequestMapping(\"/sample/list.do\")\n    public String tiles() {\n        return \"sample/list.tiles\";\n    }\n\n    @RequestMapping(\"/sample/list.do\")\n    public void legacy() {\n    }\n\n    public String constant() {\n        return Views.LIST;\n    }\n}\n";
+    fs::write(
+        controller.with_file_name("Views.java"),
+        "package egov.sample;\n\npublic class Views {\n    public static final String LIST = \"sample/list\";\n}\n",
+    )
+    .unwrap();
     // Tiles를 쓰는 프로젝트의 뷰 이름은 정의 이름이다.
     write(
         "WEB-INF/tiles/tiles-defs.xml",
@@ -628,6 +633,13 @@ fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
     assert!(
         definition(&mut lsp, &controller, controller_text, "tiles()").is_empty(),
         "뷰 이름을 돌려주는 메서드의 이름은 아니다"
+    );
+    assert!(
+        same(
+            definition(&mut lsp, &controller, controller_text, "ews.LIST"),
+            &list
+        ),
+        "상수로 돌려주는 뷰 이름 → 그 상수 값의 JSP"
     );
 
     drop(lsp);
@@ -1191,7 +1203,7 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     fs::write(&controller, controller_text).unwrap();
     fs::write(
         java_dir.join("BoardController.java"),
-        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public ModelAndView list() {\n        return new ModelAndView(\"board/list\");\n    }\n\n    @RequestMapping(\"/board/write.do\")\n    public void write() {\n    }\n}\n",
+        "package egov.member;\n\n@Controller\npublic class BoardController {\n    @RequestMapping(\"/board/list.do\")\n    public ModelAndView list() {\n        return new ModelAndView(\"board/list\");\n    }\n\n    @RequestMapping(\"/board/write.do\")\n    public void write() {\n    }\n\n    public String show() {\n        return BoardViews.DETAIL;\n    }\n}\n",
     )
     .unwrap();
     let web = root.join("src/main/webapp/WEB-INF/jsp");
@@ -1241,6 +1253,12 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
     write("board/show.jsp", "<%@ include file=\"view.jsp\" %>\n");
     write("board/write.jsp", "글쓰기\n");
     write("member/write.jsp", "회원 쓰기\n");
+    write("board/detail.jsp", "상세\n");
+    fs::write(
+        java_dir.join("BoardViews.java"),
+        "package egov.member;\n\npublic class BoardViews {\n    public static final String DETAIL = \"board/detail\";\n}\n",
+    )
+    .unwrap();
     // 뷰 이름 → JSP(컨트롤러가 돌려주는 화면).
     write(
         "../config/dispatcher-servlet.xml",
@@ -1380,6 +1398,11 @@ fn 컨트롤러_메서드를_부르는_곳으로_그_주소를_쓰는_화면을_
         ["write():11 egov.member.BoardController"]
     );
     assert!(loaders(&mut lsp, page("member/write.jsp")).is_empty());
+    // 상수로 돌려주는 뷰 이름. 파일에는 상수 이름(`DETAIL`)만 있고 JSP 이름(`detail`)은 없다.
+    assert_eq!(
+        shown(loaders(&mut lsp, page("board/detail.jsp"))),
+        ["show():15 egov.member.BoardController"]
+    );
     // 이름이 같은 스크립트가 여럿이면 상대 주소로는 어느 것인지 모른다.
     let common = json!({
         "name": "common.js", "kind": 1,

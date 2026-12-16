@@ -1033,7 +1033,17 @@ impl Server {
         // 있을 때만 대상이라 다른 문자열에 잘못 붙지 않는다.
         let views = match &target {
             Some(Target::StatementId(name)) => self.view_files(name),
-            _ => Vec::new(),
+            // 상수로 돌려주는 뷰 이름(`return VIEW_LIST;`)은 그 상수를 풀어 본다.
+            _ => {
+                let constants = java::Constants::collect(self.java.values());
+                let here = |r: &Range<usize>| r.start <= offset && offset <= r.end;
+                java::string_args(text)
+                    .iter()
+                    .filter(|arg| arg.uses_constants() && here(&arg.range))
+                    .filter_map(|arg| constants.value_of(arg))
+                    .flat_map(|view| self.view_files(&view))
+                    .collect()
+            }
         };
         self.statements(target)
             .into_iter()
@@ -1082,6 +1092,10 @@ impl Server {
         let Some(stem) = page.file_stem().map(|s| s.to_string_lossy()) else {
             return Vec::new();
         };
+        let constants = java::Constants::collect(self.java.values());
+        // 뷰 이름을 상수로 쓰면(`return VIEW_LIST;`) 파일에는 그 상수의 이름만 있다.
+        let mut words = vec![stem.as_ref()];
+        words.extend(constants.names_containing(&stem));
         let mut callers: Vec<Caller> = Vec::new();
         for (file, ty, endpoint) in self.endpoints() {
             let shows = |view: String| self.view_files(&view).iter().any(|v| v == page);
@@ -1104,12 +1118,15 @@ impl Server {
         }
         for file in self.java.keys() {
             let text = self.rope(file).to_string();
-            if !text.contains(stem.as_ref()) {
+            if !words.iter().any(|w| text.contains(w)) {
                 continue;
             }
             for arg in java::string_args(&text) {
-                if !arg.value.contains(stem.as_ref())
-                    || !self.view_files(&arg.value).iter().any(|v| v == page)
+                let Some(view) = constants.value_of(&arg) else {
+                    continue;
+                };
+                if !view.contains(stem.as_ref())
+                    || !self.view_files(&view).iter().any(|v| v == page)
                 {
                     continue;
                 }
