@@ -87,10 +87,27 @@ impl<'a> Constants<'a> {
 
     /// 자리 표시를 상수 값으로 바꾼 경로. 모르는 상수(라이브러리, 같은 이름이 여럿인 정적 import)가 있으면 None.
     pub fn resolve(&self, path: &str) -> Option<String> {
-        self.expand(path, 0).map(|p| join_path("", &p))
+        self.expand(path, 0, None).map(|p| join_path("", &p))
     }
 
-    fn expand(&self, value: &str, depth: usize) -> Option<String> {
+    /// 문자열(뷰 이름 등)의 값. 상수로 쓴 것(`return VIEW_LIST;`)은 그 메서드가 든 타입의 상수를 먼저 본다.
+    /// 모르는 상수가 있으면 None.
+    pub fn value_of(&self, arg: &StringArg) -> Option<String> {
+        let simple = arg.owner.rsplit('.').next().unwrap_or(&arg.owner);
+        self.expand(&arg.value, 0, Some(simple))
+    }
+
+    /// 값에 `needle`이 든 상수의 이름들(앞을 붙이지 않은 이름). 그 이름을 쓰는 파일만 읽으려고 쓴다.
+    pub fn names_containing(&self, needle: &str) -> Vec<&'a str> {
+        let found = self.bare.iter();
+        found
+            .filter(|(_, values)| values.iter().any(|v| v.contains(needle)))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    /// `owner`가 있으면 앞을 붙이지 않은 상수를 그 타입의 것부터 찾는다(겉 단계만, 상수 안의 상수는 아니다).
+    fn expand(&self, value: &str, depth: usize, owner: Option<&str>) -> Option<String> {
         if !value.contains(REF) {
             return Some(value.to_owned());
         }
@@ -104,14 +121,17 @@ impl<'a> Constants<'a> {
                 out.push_str(piece);
                 continue;
             }
-            let found = match self.qualified.get(piece) {
+            let own = owner
+                .filter(|_| !piece.contains('.'))
+                .and_then(|o| self.qualified.get(&format!("{o}.{piece}")));
+            let found = match own.or_else(|| self.qualified.get(piece)) {
                 Some(value) => Some(*value),
                 None => match self.bare.get(piece.rsplit('.').next()?).map(Vec::as_slice) {
                     Some([one]) if !piece.contains('.') => Some(*one),
                     _ => None,
                 },
             };
-            out.push_str(&self.expand(found?, depth + 1)?);
+            out.push_str(&self.expand(found?, depth + 1, None)?);
         }
         Some(out)
     }
@@ -419,6 +439,13 @@ pub struct StringArg {
     pub method_range: Range<usize>,
     /// 메서드가 든 타입의 FQN.
     pub owner: String,
+}
+
+impl StringArg {
+    /// 상수로 쓴 값(`return VIEW_LIST;`)이라 [`Constants::value_of`]로 풀어야 하는가.
+    pub fn uses_constants(&self) -> bool {
+        self.value.contains(REF)
+    }
 }
 
 impl JavaFile {
@@ -750,6 +777,27 @@ fn collect_string_args<'a>(
                 found.push(StringArg {
                     value: value.to_owned(),
                     range: fragment.byte_range(),
+                    method: name.to_owned(),
+                    method_range: method.byte_range(),
+                    owner: ty.to_owned(),
+                });
+            }
+        }
+        // 상수로 돌려주는 값(`return VIEW_LIST;`, `return Views.LIST;`, `return PREFIX + "list";`)은 자리 표시로 낸다.
+        "identifier" | "field_access" | "binary_expression" | "parenthesized_expression"
+            if node
+                .parent()
+                .is_some_and(|p| p.kind() == "return_statement") =>
+        {
+            let simple = owner.map(|(ty, _)| ty.rsplit('.').next().unwrap_or(ty));
+            if let (Some((ty, Some(method))), Some(simple)) = (owner, simple)
+                && let Some(value) = string_value(node, text, &(simple, Vec::new()))
+                && value.contains(REF)
+                && let Ok(name) = method.utf8_text(text.as_bytes())
+            {
+                found.push(StringArg {
+                    value,
+                    range: node.byte_range(),
                     method: name.to_owned(),
                     method_range: method.byte_range(),
                     owner: ty.to_owned(),
@@ -1248,6 +1296,50 @@ public class BoardEntity {
             "this.필드 호출, 같은 패키지로 정규화"
         );
         assert_eq!(at(SERVICE, "class SampleServiceImpl"), None);
+    }
+
+    #[test]
+    fn 상수로_돌려주는_뷰_이름을_푼다() {
+        let views = parse_file(
+            "package egov.web;\n\npublic class Views {\n    public static final String LIST = \"member/list\";\n    public static final String SAME = \"other/same\";\n}\n",
+        );
+        let source = r#"package egov.web;
+
+@Controller
+public class MemberController {
+    private static final String SAME = "member/same";
+    private static final String PREFIX = "member/";
+
+    public String list() { return Views.LIST; }
+    public String same() { return SAME; }
+    public String joined() { return PREFIX + "view"; }
+    public String local() { String v = "x"; return v; }
+    public String literal() { return "member/raw"; }
+}
+"#;
+        let controller = parse_file(source);
+        let args = string_args(source);
+        let constants = Constants::collect([&views, &controller]);
+        let found: Vec<(&str, bool, Option<String>)> = args
+            .iter()
+            .map(|a| (a.method.as_str(), a.uses_constants(), constants.value_of(a)))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("list", true, Some("member/list".into())),
+                ("same", true, Some("member/same".into())),
+                ("joined", true, Some("member/view".into())),
+                ("local", true, None),
+                ("literal", false, Some("member/raw".into())),
+            ],
+            "자기 타입의 상수가 먼저, 지역 변수는 모름"
+        );
+        // 돌려주는 식 전체가 자리다(정의로 이동할 때 커서가 그 안이면 푼다).
+        assert_eq!(&source[args[0].range.clone()], "Views.LIST");
+        let mut names = constants.names_containing("same");
+        names.sort();
+        assert_eq!(names, ["SAME"]);
     }
 
     #[test]
