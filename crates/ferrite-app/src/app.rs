@@ -4623,6 +4623,10 @@ impl FerriteApp {
             self.open_folder_dialog();
         }
         if let Some(action) = tree_action {
+            // Ctrl(macOS는 Cmd)을 누른 채 연 파일은 옆 에디터에 연다(나눠 있지 않으면 나눠서).
+            if matches!(action, TreeAction::Open(_)) && ui.input(|i| i.modifiers.command) {
+                self.focus_other_pane();
+            }
             self.handle_tree_action(action);
         }
     }
@@ -7949,6 +7953,53 @@ mod tests {
         harness.state_mut().focus_pane(true);
         harness.run_ok();
         assert_eq!(line(&harness), 1);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 트리에서_ctrl을_누른_채_파일을_누르면_옆_에디터에_연다() {
+        let dir = real_path(&search_project("tree-beside"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(files[0].clone());
+        harness.run_ok();
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (name(app.active), split)
+        };
+        // 트리의 이름이 탭보다 먼저 나온다.
+        let node = |h: &Harness<'_, FerriteApp>, name: &str| {
+            h.get_all_by_label(name)
+                .next()
+                .unwrap()
+                .click_modifiers(Modifiers::NONE);
+        };
+        harness
+            .get_all_by_label("two.txt")
+            .next()
+            .unwrap()
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run_ok();
+        let both = |focus: &str| {
+            (
+                Some(focus.to_owned()),
+                Some((Some("one.txt".to_owned()), true)),
+            )
+        };
+        assert_eq!(state(&harness), both("two.txt"));
+        // 그냥 누르면 포커스가 있는 쪽(오른쪽)에 연다.
+        node(&harness, "three.txt");
+        harness.run_ok();
+        assert_eq!(state(&harness), both("three.txt"));
         drop(harness);
         remove_project(&dir);
     }
