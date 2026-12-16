@@ -1460,7 +1460,7 @@ impl FerriteApp {
     }
 
     /// 포커스를 다른 쪽 에디터로 옮긴다. 나눠 있지 않으면 나눠 오른쪽으로 간다(왼쪽은 보던 것을 둔다).
-    fn to_other_pane(&mut self) {
+    fn focus_other_pane(&mut self) {
         match &self.split {
             Some(split) => {
                 let right = split.right;
@@ -2881,7 +2881,7 @@ impl FerriteApp {
 
     fn navigate_to(&mut self, path: &Path, range: lsp_types::Range, encoding: PositionEncoding) {
         if std::mem::take(&mut self.beside) {
-            self.to_other_pane();
+            self.focus_other_pane();
         }
         self.open_file(path.to_path_buf());
         let target = real_path(path);
