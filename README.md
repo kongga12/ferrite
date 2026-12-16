@@ -108,6 +108,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 |---|---|
 | 새 파일 / 폴더 열기 / 탭 닫기 | `Ctrl+N` / `Ctrl+O` / `Ctrl+W` |
 | 에디터 나누기·합치기 | `Ctrl+\` |
+| 옆 에디터에 정의 열기 | `Ctrl+Alt+F12` (나눠 있지 않으면 나눠서 오른쪽에) |
 | 저장 / 다른 이름으로 저장 | `Ctrl+S` / `Ctrl+Shift+S` |
 | 찾기 / 바꾸기 / 다음·이전 | `Ctrl+F` / `Ctrl+H` / `F3`·`Shift+F3` |
 | 파일로 이동 / 파일에서 찾기 | `Ctrl+P` / `Ctrl+Shift+F` |

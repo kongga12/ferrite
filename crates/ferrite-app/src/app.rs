@@ -653,6 +653,8 @@ pub struct FerriteApp {
     active: Option<usize>,
     /// 나눈 에디터. 없으면 에디터가 하나다.
     split: Option<Split>,
+    /// 오고 있는 정의 이동을 옆 에디터에 연다(`navigate_to`가 쓴다).
+    beside: bool,
     pending_close: Option<PendingClose>,
     name_prompt: Option<NamePrompt>,
     /// 휴지통으로 옮기기 전 확인을 기다리는 경로.
@@ -811,6 +813,7 @@ impl FerriteApp {
             docs: Vec::new(),
             active: None,
             split: None,
+            beside: false,
             pending_close: None,
             allow_close: false,
             status: settings_error
@@ -1456,6 +1459,20 @@ impl FerriteApp {
         dock::split_editor(&mut self.layout);
     }
 
+    /// 포커스를 다른 쪽 에디터로 옮긴다. 나눠 있지 않으면 나눠 오른쪽으로 간다(왼쪽은 보던 것을 둔다).
+    fn to_other_pane(&mut self) {
+        match &self.split {
+            Some(split) => {
+                let right = split.right;
+                self.focus_pane(!right);
+            }
+            None => {
+                self.toggle_split();
+                self.focus_pane(true);
+            }
+        }
+    }
+
     /// 나눈 에디터의 한쪽(`second`면 오른쪽)으로 포커스를 옮긴다. 두 쪽의 문서를 맞바꾼다.
     fn focus_pane(&mut self, second: bool) {
         if let Some(split) = &mut self.split
@@ -1610,6 +1627,7 @@ impl FerriteApp {
             Command::Keys => self.keys_window = Some(String::new()),
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
             Command::Definition => self.request_at_cursor(LspRequest::Definition),
+            Command::DefinitionBeside => self.definition_beside(),
             Command::Implementation => self.request_at_cursor(LspRequest::Implementation),
             Command::Back => self.navigate_history(true),
             Command::Forward => self.navigate_history(false),
@@ -2093,10 +2111,21 @@ impl FerriteApp {
 
     /// 활성 문서의 `pos` 위치로 언어 서버 요청을 보낸다. 응답은 `on_lsp_response`에서 처리한다.
     fn lsp_request(&mut self, kind: LspRequest, pos: usize) {
+        self.beside = false;
         if matches!(kind, LspRequest::Definition) && self.ask_handlers(pos) {
             return;
         }
         self.send_lsp_request(kind, pos, 0);
+    }
+
+    /// 커서의 정의를 옆 에디터에 연다(나눠 있지 않으면 나눈다). 물은 요청이 없으면(언어 서버가 없으면) 다음
+    /// 이동이 엉뚱하게 옆에 열리지 않게 표시하지 않는다.
+    fn definition_beside(&mut self) {
+        self.request_at_cursor(LspRequest::Definition);
+        self.beside = self
+            .pending
+            .values()
+            .any(|(pending, _)| matches!(pending, Pending::Definition { .. }));
     }
 
     /// `.js`의 요청 주소(`$.post("/member/list.do")`) 위면 그것을 처리하는 컨트롤러를 egov 서버에 묻고 true.
@@ -2474,6 +2503,8 @@ impl FerriteApp {
                 method,
             } => {
                 self.library = None;
+                // 옆에 열기는 이 응답으로 바로 여는 곳(하나뿐인 대상, 다시 묻기)에만 남긴다.
+                let beside = std::mem::take(&mut self.beside);
                 // 조사를 붙인 이름: (목록 제목, ~을/를, ~이/가).
                 let (what, object, subject) = match method {
                     "textDocument/implementation" => ("구현", "구현을", "구현이"),
@@ -2533,6 +2564,7 @@ impl FerriteApp {
                             {
                                 // `import "./util.js"` 같은 모듈 경로는 언어 서버가 안다.
                                 self.send_lsp_request(retry.kind, retry.pos, 0);
+                                self.beside = beside;
                             }
                         }
                         [] => self.status = format!("{object} 찾지 못했습니다"),
@@ -2545,6 +2577,7 @@ impl FerriteApp {
                     },
                     1 => {
                         let target = &targets[0];
+                        self.beside = beside;
                         self.navigate_to(&target.path, target.range, encoding);
                     }
                     _ => {
@@ -2847,6 +2880,9 @@ impl FerriteApp {
     }
 
     fn navigate_to(&mut self, path: &Path, range: lsp_types::Range, encoding: PositionEncoding) {
+        if std::mem::take(&mut self.beside) {
+            self.to_other_pane();
+        }
         self.open_file(path.to_path_buf());
         let target = real_path(path);
         let Some(i) = self.docs.iter().position(|d| d.path == target) else {
@@ -3664,6 +3700,12 @@ impl FerriteApp {
                                 None => self.open_symbol_rename(),
                             }
                         }
+                    }
+                    let item = egui::Button::new(Command::DefinitionBeside.label())
+                        .shortcut_text(self.keys.text(&ctx, Command::DefinitionBeside));
+                    if ui.add_enabled(self.active.is_some(), item).clicked() {
+                        ui.close();
+                        self.definition_beside();
                     }
                     ui.separator();
                     for command in [Command::Back, Command::Forward] {
@@ -7816,6 +7858,69 @@ mod tests {
     }
 
     #[test]
+    fn 정의를_옆에_열면_다른_쪽_에디터에_열고_물은_것이_없으면_표시하지_않는다() {
+        let dir = real_path(&search_project("beside"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "첫 줄\n둘째 줄\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(files[0].clone());
+        harness.run_ok();
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (name(app.active), split)
+        };
+        let both = |focus: &str, other: &str, right: bool| {
+            (
+                Some(focus.to_owned()),
+                Some((Some(other.to_owned()), right)),
+            )
+        };
+        // 언어 서버가 없는 파일이라 물은 것이 없다. 표시가 남으면 다음 이동이 엉뚱하게 옆에 열린다.
+        harness.state_mut().definition_beside();
+        harness.run_ok();
+        assert!(!harness.state().beside);
+        assert_eq!(state(&harness), (Some("one.txt".to_owned()), None));
+        // 남은 표시도 다음 요청(F12, Ctrl+클릭 등)이 지운다.
+        harness.state_mut().beside = true;
+        harness
+            .state_mut()
+            .request_at_cursor(LspRequest::Definition);
+        assert!(!harness.state().beside);
+        let line = lsp_types::Range::new(
+            lsp_types::Position::new(1, 0),
+            lsp_types::Position::new(1, 0),
+        );
+        let go = |h: &mut Harness<'_, FerriteApp>, file: &Path, beside: bool| {
+            let app = h.state_mut();
+            app.beside = beside;
+            app.navigate_to(file, line, PositionEncoding::Utf16);
+            h.run_ok();
+        };
+        // 나눠 있지 않으면 나눠 오른쪽에 연다. 왼쪽은 보던 파일을 둔다.
+        go(&mut harness, &files[1], true);
+        assert_eq!(state(&harness), both("two.txt", "one.txt", true));
+        assert!(!harness.state().beside);
+        let app = harness.state();
+        let buffer = &app.docs[app.active.unwrap()].buffer;
+        assert_eq!(buffer.pos_to_line_col(buffer.selection().head).0, 1);
+        // 나눠 있으면 다른 쪽(왼쪽)에 연다.
+        go(&mut harness, &files[2], true);
+        assert_eq!(state(&harness), both("three.txt", "two.txt", false));
+        // 표시가 없으면 보던 쪽에 연다.
+        go(&mut harness, &files[0], false);
+        assert_eq!(state(&harness), both("one.txt", "two.txt", false));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 실행_구성을_골라_터미널_탭에서_돌리고_다시_실행하면_그_탭을_바꾼다() {
         let dir = std::env::temp_dir().join(format!("ferrite-run-ui-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -9188,6 +9293,21 @@ third"
         definition(&mut harness, 1);
         let handler = "MemberController.java".to_owned();
         assert!(run_until_slow(&mut harness, |app| at(app) == (handler.clone(), 8)));
+        // 옆 에디터에 열면 나눠 오른쪽에 컨트롤러가, 왼쪽에 스크립트가 보인다.
+        {
+            let app = harness.state_mut();
+            app.open_file(script.clone());
+            let buffer = &mut app.docs[app.active.unwrap()].buffer;
+            buffer.move_to(buffer.line_start(1) + 20, false);
+            app.definition_beside();
+            assert!(app.beside);
+        }
+        assert!(run_until_slow(&mut harness, |app| {
+            let other = app.split.as_ref().filter(|s| s.right).and_then(|s| s.other);
+            at(app) == (handler.clone(), 8)
+                && other.is_some_and(|o| app.docs[o].name() == "member.js")
+        }));
+        harness.state_mut().toggle_split();
         definition(&mut harness, 2);
         assert!(run_until_slow(&mut harness, |app| app.status
             == "요청 주소를 처리하는 컨트롤러를 찾지 못했습니다: /member/none.do"));
