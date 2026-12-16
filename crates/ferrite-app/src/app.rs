@@ -277,6 +277,28 @@ fn read_bookmarks(path: &Path) -> Option<BTreeMap<PathBuf, Vec<usize>>> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// 프로젝트마다 열려 있던 탭을 두는 파일. 시험은 따로 정한다.
+fn sessions_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::config_dir()?.join("ferrite").join("sessions.json"))
+}
+
+/// 한 프로젝트에서 열려 있던 탭: (파일, 커서 자리)와 고른 탭.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Session {
+    files: Vec<(PathBuf, usize)>,
+    active: Option<usize>,
+}
+
+fn read_sessions(path: &Path) -> BTreeMap<PathBuf, Session> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 fn layout_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -692,6 +714,8 @@ pub struct FerriteApp {
     /// 문서마다 북마크한 줄(0부터). 열린 문서는 버퍼가 편집을 따라 옮기고, 닫거나 고칠 때 여기 적어 파일에 둔다.
     bookmarks: BTreeMap<PathBuf, Vec<usize>>,
     bookmarks_file: Option<PathBuf>,
+    /// 프로젝트마다 열려 있던 탭을 두는 파일(다시 열면 되살린다).
+    sessions_file: Option<PathBuf>,
     /// 호출 계층 창의 트리.
     calls: Option<CallTree>,
     /// 사용자가 종료를 확정했으면 true. 이후의 창 닫기 요청은 막지 않는다.
@@ -895,6 +919,7 @@ impl FerriteApp {
                 .and_then(|p| read_bookmarks(&p))
                 .unwrap_or_default(),
             bookmarks_file: bookmarks_path(),
+            sessions_file: sessions_path(),
             calls: None,
         };
         let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -907,8 +932,10 @@ impl FerriteApp {
                 outdated.join(", ")
             );
         }
-        if let Some(file) = file {
-            app.open_file(file);
+        match file {
+            Some(file) => app.open_file(file),
+            // 폴더로 켜면 그 프로젝트에서 열려 있던 탭을 되살린다.
+            None => app.restore_session(),
         }
         if let Some(port) = mcp_start
             && let Err(e) = app.mcp.start(port)
@@ -1257,9 +1284,80 @@ impl FerriteApp {
 
     fn open_folder(&mut self, dir: &Path) {
         let dir = real_path(dir);
+        // 떠나는 프로젝트의 탭을 적어 두고, 여는 프로젝트의 탭을 되살린다.
+        self.save_session();
         self.status = format!("프로젝트: {}", dir.display());
         self.git.set_root(Some(&dir));
         self.tree = Some(FileTree::new(dir));
+        self.restore_session();
+    }
+
+    /// 지금 프로젝트에서 열려 있는 탭(커서 자리, 고른 탭)을 적어 둔다. 디버거가 담아 둔 라이브러리 소스는
+    /// 끌 때 지워지므로 뺀다.
+    fn save_session(&mut self) {
+        let (Some(file), Some(root)) = (&self.sessions_file, self.tree.as_ref().map(|t| t.root()))
+        else {
+            return;
+        };
+        let kept: Vec<usize> = (0..self.docs.len())
+            .filter(|&i| !self.debugger.is_stored(&self.docs[i].path))
+            .collect();
+        let session = Session {
+            files: kept
+                .iter()
+                .map(|&i| {
+                    (
+                        self.docs[i].path.clone(),
+                        self.docs[i].buffer.selection().head,
+                    )
+                })
+                .collect(),
+            active: self.active.and_then(|a| kept.iter().position(|&i| i == a)),
+        };
+        let mut sessions = read_sessions(file);
+        sessions.insert(root.to_path_buf(), session);
+        let written = serde_json::to_vec_pretty(&sessions)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                file.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| text_file::write_atomic(file, &json))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            self.status = format!("열린 탭을 적지 못했습니다({}): {e}", file.display());
+        }
+    }
+
+    /// 지금 프로젝트에서 열려 있던 탭을 커서 자리까지 되살린다. 지워진 파일은 건너뛴다.
+    fn restore_session(&mut self) {
+        let (Some(file), Some(root)) = (&self.sessions_file, self.tree.as_ref().map(|t| t.root()))
+        else {
+            return;
+        };
+        let Some(session) = read_sessions(file).remove(root) else {
+            return;
+        };
+        let mut chosen = None;
+        for (n, (path, pos)) in session.files.into_iter().enumerate() {
+            if !path.is_file() {
+                continue;
+            }
+            self.open_file(path.clone());
+            if let Some(i) = self
+                .active
+                .filter(|&i| self.docs[i].path == real_path(&path))
+            {
+                self.docs[i].buffer.set_selection(Selection::caret(pos));
+                self.docs[i].view.reveal_cursor();
+                if session.active == Some(n) {
+                    chosen = Some(i);
+                }
+            }
+        }
+        if chosen.is_some() {
+            self.active = chosen;
+        }
     }
 
     fn open_file(&mut self, path: PathBuf) {
@@ -5516,6 +5614,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
 impl eframe::App for FerriteApp {
     fn on_exit(&mut self) {
         self.updater.on_exit();
+        self.save_session();
         for i in 0..self.docs.len() {
             if !self.docs[i].is_dirty() {
                 self.save_bookmarks(i);
@@ -8173,6 +8272,51 @@ mod tests {
         assert_eq!(names, ["one.txt"]);
         drop(harness);
         remove_project(&dir);
+    }
+
+    #[test]
+    fn 프로젝트를_다시_열면_열려_있던_탭을_커서_자리까지_되살린다() {
+        let dir = real_path(&search_project("session"));
+        let other = real_path(&search_project("session-other"));
+        let store = other.join("sessions.json");
+        let files = ["one.txt", "two.txt", "gone.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "첫\n둘\n셋\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        let app = harness.state_mut();
+        app.sessions_file = Some(store.clone());
+        for path in &files {
+            app.open_file(path.clone());
+        }
+        let buffer = &mut app.docs[1].buffer;
+        buffer.move_to(buffer.line_start(2), false);
+        // 마지막에 연 것(gone.txt)이 아닌 탭을 고른다.
+        app.open_file(files[0].clone());
+        // 다른 폴더를 열면 떠나는 프로젝트의 탭을 적어 둔다(그 폴더에는 적어 둔 것이 없다).
+        app.open_folder(&other);
+        let saved = fs::read_to_string(&store).unwrap();
+        assert!(saved.contains("two.txt"), "{saved}");
+        // 탭을 모두 닫고 파일 하나를 지운 뒤 처음 프로젝트를 다시 연다.
+        while !app.docs.is_empty() {
+            app.close_tab(0);
+        }
+        fs::remove_file(&files[2]).unwrap();
+        app.open_folder(&dir);
+        harness.run_ok();
+        let app = harness.state();
+        let names: Vec<String> = app.docs.iter().map(Document::name).collect();
+        assert_eq!(names, ["one.txt", "two.txt"], "지워진 파일은 건너뛴다");
+        assert!(!app.status.starts_with("열기 실패"), "{}", app.status);
+        assert_eq!(app.docs[app.active.unwrap()].name(), "one.txt", "고른 탭");
+        let two = &app.docs[1].buffer;
+        assert_eq!(two.pos_to_line_col(two.selection().head).0, 2, "커서 자리");
+        drop(harness);
+        remove_project(&dir);
+        remove_project(&other);
     }
 
     #[test]
