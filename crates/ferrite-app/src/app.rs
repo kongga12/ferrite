@@ -1345,6 +1345,22 @@ impl FerriteApp {
         }
     }
 
+    /// `keep` 말고 다른 탭을 모두 닫는다. 저장하지 않은 탭은 묻지 않고 남긴다.
+    fn close_others(&mut self, keep: usize) {
+        let mut kept = 0;
+        // 뒤에서부터 닫아 앞 탭의 번호가 그대로다.
+        for i in (0..self.docs.len()).rev().filter(|&i| i != keep) {
+            if self.docs[i].is_dirty() {
+                kept += 1;
+            } else {
+                self.close_tab(i);
+            }
+        }
+        if kept > 0 {
+            self.status = format!("저장하지 않은 탭 {kept}개는 닫지 않았습니다");
+        }
+    }
+
     fn request_close_tab(&mut self, index: usize) {
         if self.docs[index].is_dirty() {
             self.pending_close = Some(PendingClose::Tab(index));
@@ -4833,6 +4849,7 @@ impl FerriteApp {
         let mut jsconfig_action = None;
         // 포커스가 없던 쪽에서 고른 탭이나 누른 에디터.
         let mut picked = None;
+        let mut tab_menu = None;
         let mut grabbed = false;
         // 창 배치가 바뀌어도(참조·터미널 창이 열리는 등) 스크롤과 포커스가 남게 식별자를 배치와 떼어 둔다.
         let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(match second {
@@ -4857,6 +4874,21 @@ impl FerriteApp {
                             if tab.middle_clicked() || ui.small_button("×").clicked() {
                                 close = Some(i);
                             }
+                            tab.context_menu(|ui| {
+                                let items = [
+                                    ("닫기", TabMenu::Close),
+                                    ("다른 탭 모두 닫기", TabMenu::CloseOthers),
+                                    ("옆 에디터에 열기", TabMenu::Beside),
+                                    ("경로 복사", TabMenu::CopyPath),
+                                    ("상대 경로 복사", TabMenu::CopyRelative),
+                                ];
+                                for (label, item) in items {
+                                    if ui.button(label).clicked() {
+                                        tab_menu = Some((i, item));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     });
                 });
@@ -5119,6 +5151,26 @@ impl FerriteApp {
         if let Some(i) = picked {
             self.active = Some(i);
         }
+        if let Some((i, item)) = tab_menu {
+            let path = self.docs[i].path.clone();
+            match item {
+                TabMenu::Close => close = Some(i),
+                TabMenu::CloseOthers => self.close_others(i),
+                // 이 탭이 든 쪽의 반대쪽에 연다.
+                TabMenu::Beside => {
+                    self.focus_pane(second);
+                    self.focus_other_pane();
+                    self.active = Some(i);
+                }
+                TabMenu::CopyPath => ui.ctx().copy_text(path.display().to_string()),
+                TabMenu::CopyRelative => {
+                    let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+                    let shown = root.and_then(|r| path.strip_prefix(r).ok().map(Path::to_path_buf));
+                    ui.ctx()
+                        .copy_text(shown.unwrap_or(path).display().to_string());
+                }
+            }
+        }
         if let Some(frame) = frame {
             self.after_editor(ui.ctx(), frame);
         }
@@ -5250,6 +5302,16 @@ fn plugin_snapshot(docs: &[Document], active: Option<usize>) -> Option<crate::pl
 
 /// 창마다 앱의 해당 화면을 그린다. 그리는 동안 배치는 앱 밖에 있으므로 여기서 `layout`을 바꾸면
 /// 사라진다(배치를 바꾸는 일은 단축키·메뉴·응답 처리처럼 창 밖에서 한다).
+/// 에디터 탭의 오른쪽 클릭 메뉴.
+#[derive(Clone, Copy)]
+enum TabMenu {
+    Close,
+    CloseOthers,
+    Beside,
+    CopyPath,
+    CopyRelative,
+}
+
 /// 나눈 에디터의 상태. 포커스가 있는 쪽의 문서는 `active`다.
 struct Split {
     /// 포커스가 없는 쪽이 보이는 문서.
@@ -7953,6 +8015,86 @@ mod tests {
         harness.state_mut().focus_pane(true);
         harness.run_ok();
         assert_eq!(line(&harness), 1);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 탭을_오른쪽_클릭해_닫고_옆에_열고_경로를_복사한다() {
+        let dir = real_path(&search_project("tab-menu"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in files.iter().chain([&files[0]]) {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.run_ok();
+        // 트리의 이름 다음에 탭이 나온다(나누면 왼쪽 탭, 오른쪽 탭).
+        let menu = |h: &mut Harness<'_, FerriteApp>, name: &str, item: &str| {
+            h.get_all_by_label(name).nth(1).unwrap().click_secondary();
+            h.run_ok();
+            h.get_by_label(item).click();
+            h.step();
+        };
+        let copied = |h: &Harness<'_, FerriteApp>| {
+            h.output()
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+        };
+        menu(&mut harness, "two.txt", "상대 경로 복사");
+        assert_eq!(copied(&harness).as_deref(), Some("two.txt"));
+        harness.run_ok();
+        menu(&mut harness, "two.txt", "경로 복사");
+        assert_eq!(copied(&harness), Some(files[1].display().to_string()));
+        harness.run_ok();
+        // 옆 에디터에 열면 나눠 오른쪽에 그 파일, 왼쪽은 보던 파일이다.
+        menu(&mut harness, "three.txt", "옆 에디터에 열기");
+        harness.run_ok();
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (name(app.active), split)
+        };
+        let both = (
+            Some("three.txt".to_owned()),
+            Some((Some("one.txt".to_owned()), true)),
+        );
+        assert_eq!(state(&harness), both);
+        // 포커스가 없는 왼쪽의 탭에서 열어도 그 반대쪽(오른쪽)에 연다.
+        menu(&mut harness, "two.txt", "옆 에디터에 열기");
+        harness.run_ok();
+        let both = (
+            Some("two.txt".to_owned()),
+            Some((Some("one.txt".to_owned()), true)),
+        );
+        assert_eq!(state(&harness), both);
+        // 다른 탭 모두 닫기는 저장하지 않은 탭을 남긴다.
+        let app = harness.state_mut();
+        app.docs[0].buffer.insert("고침 ", Instant::now());
+        harness.run_ok();
+        menu(&mut harness, "two.txt", "다른 탭 모두 닫기");
+        harness.run_ok();
+        let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
+        assert_eq!(names, ["one.txt", "two.txt"]);
+        assert_eq!(
+            harness.state().status,
+            "저장하지 않은 탭 1개는 닫지 않았습니다"
+        );
+        menu(&mut harness, "two.txt", "닫기");
+        harness.run_ok();
+        let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
+        assert_eq!(names, ["one.txt"]);
         drop(harness);
         remove_project(&dir);
     }
