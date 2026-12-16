@@ -39,6 +39,7 @@ pub enum Command {
     Outline,
     Terminal,
     SplitEditor,
+    RevealInTree,
     SourceControl,
     Keys,
     Complete,
@@ -279,6 +280,13 @@ const TABLE: &[Row] = &[
         "에디터 나누기/합치기",
         &["Ctrl+\\"],
         &["Ctrl+\\"],
+    ),
+    (
+        Command::RevealInTree,
+        "view.revealInTree",
+        "트리에서 보기",
+        &["Alt+F1"],
+        &["Alt+Shift+W"],
     ),
     (
         Command::SourceControl,

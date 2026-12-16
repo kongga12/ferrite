@@ -1348,6 +1348,14 @@ impl FerriteApp {
         }
     }
 
+    /// 프로젝트 트리를 그 파일까지 펼쳐 고르고 프로젝트 창을 앞으로 가져온다(창을 다 그린 뒤).
+    fn reveal_in_tree(&mut self, path: &Path) {
+        if let Some(tree) = &mut self.tree {
+            tree.reveal(path);
+            self.show_later = Some(Pane::Project);
+        }
+    }
+
     /// `keep` 말고 다른 탭을 모두 닫는다. 저장하지 않은 탭은 묻지 않고 남긴다.
     fn close_others(&mut self, keep: usize) {
         let mut kept = 0;
@@ -1660,6 +1668,11 @@ impl FerriteApp {
             Command::Outline => self.show_outline(),
             Command::Terminal => self.toggle_terminal(),
             Command::SplitEditor => self.toggle_split(),
+            Command::RevealInTree => {
+                if let Some(path) = self.active.map(|i| self.docs[i].path.clone()) {
+                    self.reveal_in_tree(&path);
+                }
+            }
             Command::SourceControl => self.git.toggle(),
             Command::Keys => self.keys_window = Some(String::new()),
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
@@ -3777,6 +3790,12 @@ impl FerriteApp {
                         ui.close();
                         self.keys_window = Some(String::new());
                     }
+                    let item = egui::Button::new(Command::RevealInTree.label())
+                        .shortcut_text(self.keys.text(&ctx, Command::RevealInTree));
+                    if ui.add_enabled(self.active.is_some(), item).clicked() {
+                        ui.close();
+                        self.run_command(&ctx, Command::RevealInTree);
+                    }
                     let label = match self.split {
                         Some(_) => "에디터 합치기",
                         None => "에디터 나누기",
@@ -5166,12 +5185,7 @@ impl FerriteApp {
                     self.focus_other_pane();
                     self.active = Some(i);
                 }
-                TabMenu::Reveal => {
-                    if let Some(tree) = &mut self.tree {
-                        tree.reveal(&path);
-                        self.show_later = Some(Pane::Project);
-                    }
-                }
+                TabMenu::Reveal => self.reveal_in_tree(&path),
                 TabMenu::CopyPath => ui.ctx().copy_text(path.display().to_string()),
                 TabMenu::CopyRelative => {
                     let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -8122,6 +8136,38 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 단축키로_지금_파일을_트리에서_본다() {
+        let dir = real_path(&search_project("reveal-key"));
+        let deep = dir.join("x/y/here.txt");
+        fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        fs::write(&deep, "글\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(deep.clone());
+        dock::show_beside(
+            &mut harness.state_mut().layout,
+            Pane::Outline,
+            Pane::Project,
+        );
+        harness.run_ok();
+        assert!(!dock::is_shown(&harness.state().layout, Pane::Project));
+        // 지금 파일의 이름은 에디터(고른 탭이 이름을 준다)에만 있다.
+        assert_eq!(harness.get_all_by_label("here.txt").count(), 1);
+        harness.key_press_modifiers(Modifiers::ALT, Key::F1);
+        harness.run_ok();
+        assert!(dock::is_shown(&harness.state().layout, Pane::Project));
+        assert_eq!(
+            harness.get_all_by_label("here.txt").count(),
+            2,
+            "트리에도 보인다"
+        );
         drop(harness);
         remove_project(&dir);
     }
