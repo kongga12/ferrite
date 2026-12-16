@@ -3379,10 +3379,11 @@ impl FerriteApp {
             return;
         };
         let encoding = tree.encoding;
+        let beside = ui.input(|i| i.modifiers.command);
         match tree.ui(ui, root.as_deref()) {
             Some(CallAction::Expand(node)) => self.expand_call(node),
             Some(CallAction::Jump(target)) => {
-                self.navigate_to(&target.path, target.range, encoding)
+                self.open_listed(beside, &target.path, target.range, encoding)
             }
             Some(CallAction::Flip) => {
                 tree.flip();
@@ -3390,6 +3391,19 @@ impl FerriteApp {
             }
             None => {}
         }
+    }
+
+    /// 목록(참조·호출 계층·검색 결과)에서 고른 곳으로 간다. Ctrl(macOS는 Cmd)을 누른 채 골랐으면 옆 에디터에
+    /// 연다(나눠 있지 않으면 나눠서).
+    fn open_listed(
+        &mut self,
+        beside: bool,
+        path: &Path,
+        range: lsp_types::Range,
+        encoding: PositionEncoding,
+    ) {
+        self.beside = beside;
+        self.navigate_to(path, range, encoding);
     }
 
     fn show_references(&mut self, list: ReferenceList) {
@@ -3411,7 +3425,9 @@ impl FerriteApp {
         if let Some(jump) = self.find_in_files.ui(ui, root.as_deref()) {
             let at = lsp_types::Position::new(jump.line as u32, jump.column as u32);
             // 검색과 버퍼가 같은 방식(UTF-8·CP949, CRLF → LF)으로 읽으므로 바이트 위치가 맞는다.
-            self.navigate_to(
+            let beside = ui.input(|i| i.modifiers.command);
+            self.open_listed(
+                beside,
                 &jump.path,
                 lsp_types::Range::new(at, at),
                 PositionEncoding::Utf8,
@@ -4771,7 +4787,8 @@ impl FerriteApp {
             let item = &list.items[n];
             let (path, range, encoding) =
                 (item.target.path.clone(), item.target.range, list.encoding);
-            self.navigate_to(&path, range, encoding);
+            let beside = ui.input(|i| i.modifiers.command);
+            self.open_listed(beside, &path, range, encoding);
         }
     }
 
@@ -7932,6 +7949,77 @@ mod tests {
         harness.state_mut().focus_pane(true);
         harness.run_ok();
         assert_eq!(line(&harness), 1);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 목록에서_ctrl을_누른_채_고르면_옆_에디터에_연다() {
+        let dir = real_path(&search_project("list-beside"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "첫 줄\n둘째 줄\n셋째 줄\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(files[0].clone());
+        let target = |path: &PathBuf, line: u32| ferrite_lsp::features::Target {
+            path: path.clone(),
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(line, 0),
+                lsp_types::Position::new(line, 0),
+            ),
+        };
+        let targets = vec![target(&files[1], 1), target(&files[2], 2)];
+        let list = ReferenceList::new("참조", "x", targets, PositionEncoding::Utf16, Some(&dir));
+        let labels: Vec<String> = list.items.iter().map(|i| i.label.clone()).collect();
+        harness.state_mut().show_references(list);
+        harness.run_ok();
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (name(app.active), split)
+        };
+        // 그냥 고르면 보던 쪽에 연다.
+        harness.get_by_label(&labels[0]).click();
+        harness.run_ok();
+        assert_eq!(state(&harness), (Some("two.txt".to_owned()), None));
+        // Ctrl(macOS Cmd)을 누른 채 고르면 나눠서 오른쪽에 연다. 왼쪽은 보던 파일을 둔다.
+        harness
+            .get_by_label(&labels[1])
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run_ok();
+        let both = (
+            Some("three.txt".to_owned()),
+            Some((Some("two.txt".to_owned()), true)),
+        );
+        assert_eq!(state(&harness), both);
+        let app = harness.state();
+        let buffer = &app.docs[app.active.unwrap()].buffer;
+        assert_eq!(buffer.pos_to_line_col(buffer.selection().head).0, 2);
+        // 호출 계층도 같다: 나눠 있으면 다른 쪽(왼쪽)에 연다.
+        let root = ferrite_lsp::features::CallItem {
+            name: "부르는곳".into(),
+            detail: String::new(),
+            target: target(&files[0], 1),
+            raw: serde_json::Value::Null,
+        };
+        let app = harness.state_mut();
+        app.calls = Some(CallTree::new(root, PositionEncoding::Utf16));
+        dock::show(&mut app.layout, Pane::Calls);
+        harness.run_ok();
+        // 이름은 제목과 줄에 두 번 나온다(줄이 뒤).
+        let row = harness.get_all_by_label("부르는곳").last().unwrap();
+        row.click_modifiers(Modifiers::COMMAND);
+        harness.run_ok();
+        let both = (
+            Some("one.txt".to_owned()),
+            Some((Some("three.txt".to_owned()), false)),
+        );
+        assert_eq!(state(&harness), both);
         drop(harness);
         remove_project(&dir);
     }
