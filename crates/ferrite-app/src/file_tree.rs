@@ -21,6 +21,10 @@ pub struct FileTree {
     /// 빌드 결과물 폴더(`.classpath`의 출력 폴더, Maven·Cargo `target`, Gradle·CMake `build`, CMake 프리셋의 빌드 폴더). 흐리게 그린다: 매퍼 XML 등의 사본이 있어 그것을
     /// 고치면 다음 빌드에 덮인다.
     outputs: Vec<PathBuf>,
+    /// 고른(트리에서 보기로 찾은) 파일. 밝게 보인다.
+    selected: Option<PathBuf>,
+    /// 트리에서 보기: 그 파일까지 폴더를 펼치고 보이게 스크롤할 남은 프레임 수(펼치는 동안 자리가 움직인다).
+    reveal: u8,
 }
 
 impl FileTree {
@@ -29,7 +33,26 @@ impl FileTree {
             outputs: ferrite_core::project_search::build_outputs(&root),
             root,
             children: HashMap::new(),
+            selected: None,
+            reveal: 0,
         }
+    }
+
+    /// 트리를 그 파일까지 펼치고 골라 보이게 한다. 프로젝트 밖의 파일이면 아무것도 하지 않는다.
+    pub fn reveal(&mut self, path: &Path) {
+        if path.starts_with(&self.root) {
+            self.selected = Some(path.to_path_buf());
+            self.reveal = 5;
+        }
+    }
+
+    /// 트리에서 보기 중이면 그 파일을 품은 폴더인가(펼친다).
+    fn opening(&self, dir: &Path) -> Option<bool> {
+        let inside = self
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.starts_with(dir) && s != dir);
+        (self.reveal > 0 && inside).then_some(true)
     }
 
     pub fn refresh(&mut self) {
@@ -87,8 +110,13 @@ impl FileTree {
         let header = egui::CollapsingHeader::new(name)
             .id_salt(&root)
             .default_open(true)
+            .open(self.opening(&root))
             .show(ui, |ui| self.dir_ui(ui, &root, &mut action));
         context_menu(&header.header_response, &root, true, true, &mut action);
+        if self.reveal > 0 {
+            self.reveal -= 1;
+            ui.ctx().request_repaint();
+        }
         action
     }
 
@@ -125,6 +153,7 @@ impl FileTree {
             let response = if entry.is_dir {
                 let header = egui::CollapsingHeader::new(name)
                     .id_salt(&entry.path)
+                    .open(self.opening(&entry.path))
                     .show(ui, |ui| self.dir_ui(ui, &entry.path, action))
                     .header_response;
                 if self.outputs.contains(&entry.path) {
@@ -135,7 +164,11 @@ impl FileTree {
                     header
                 }
             } else {
-                let response = ui.selectable_label(false, name);
+                let selected = self.selected.as_ref() == Some(&entry.path);
+                let response = ui.selectable_label(selected, name);
+                if selected && self.reveal > 0 {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
                 if response.clicked() {
                     *action = Some(TreeAction::Open(entry.path.clone()));
                 }
