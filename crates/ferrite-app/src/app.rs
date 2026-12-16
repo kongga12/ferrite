@@ -285,6 +285,17 @@ fn sessions_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ferrite").join("sessions.json"))
 }
 
+/// 최근 연 프로젝트 폴더 목록 파일. 시험은 따로 정한다.
+fn recent_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::config_dir()?.join("ferrite").join("recent.json"))
+}
+
+/// 최근 폴더 목록에 둘 개수.
+const RECENT_MAX: usize = 10;
+
 /// 한 프로젝트에서 열려 있던 탭: (파일, 커서 자리)와 고른 탭.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Session {
@@ -716,6 +727,9 @@ pub struct FerriteApp {
     bookmarks_file: Option<PathBuf>,
     /// 프로젝트마다 열려 있던 탭을 두는 파일(다시 열면 되살린다).
     sessions_file: Option<PathBuf>,
+    /// 최근 연 프로젝트 폴더(최근 것이 먼저)와 그 목록을 두는 파일.
+    recent: Vec<PathBuf>,
+    recent_file: Option<PathBuf>,
     /// 호출 계층 창의 트리.
     calls: Option<CallTree>,
     /// 사용자가 종료를 확정했으면 true. 이후의 창 닫기 요청은 막지 않는다.
@@ -920,6 +934,11 @@ impl FerriteApp {
                 .unwrap_or_default(),
             bookmarks_file: bookmarks_path(),
             sessions_file: sessions_path(),
+            recent: recent_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            recent_file: recent_path(),
             calls: None,
         };
         let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
@@ -937,6 +956,7 @@ impl FerriteApp {
             // 폴더로 켜면 그 프로젝트에서 열려 있던 탭을 되살린다.
             None => app.restore_session(),
         }
+        app.remember_folder();
         if let Some(port) = mcp_start
             && let Err(e) = app.mcp.start(port)
         {
@@ -1290,6 +1310,46 @@ impl FerriteApp {
         self.git.set_root(Some(&dir));
         self.tree = Some(FileTree::new(dir));
         self.restore_session();
+        self.remember_folder();
+    }
+
+    /// 지금 프로젝트 폴더를 최근 폴더 목록의 맨 앞에 둔다.
+    fn remember_folder(&mut self) {
+        let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else {
+            return;
+        };
+        self.recent.retain(|p| *p != root);
+        self.recent.insert(0, root);
+        self.recent.truncate(RECENT_MAX);
+        self.write_recent();
+    }
+
+    fn write_recent(&mut self) {
+        let Some(file) = &self.recent_file else {
+            return;
+        };
+        let written = serde_json::to_vec_pretty(&self.recent)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                file.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| text_file::write_atomic(file, &json))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            self.status = format!("최근 폴더를 적지 못했습니다({}): {e}", file.display());
+        }
+    }
+
+    /// 최근 폴더 목록에서 고른 폴더를 연다. 없어진 폴더는 목록에서 뺀다.
+    fn open_recent(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            self.open_folder(&dir);
+        } else {
+            self.recent.retain(|p| *p != dir);
+            self.write_recent();
+            self.status = format!("폴더가 없어 최근 목록에서 뺐습니다: {}", dir.display());
+        }
     }
 
     /// 지금 프로젝트에서 열려 있는 탭(커서 자리, 고른 탭)을 적어 둔다. 디버거가 담아 둔 라이브러리 소스는
@@ -3732,6 +3792,20 @@ impl FerriteApp {
                     if ui.add(open).clicked() {
                         ui.close();
                         self.open_folder_dialog();
+                    }
+                    let mut recent = None;
+                    ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                        ui.menu_button("최근 폴더", |ui| {
+                            for dir in &self.recent {
+                                if ui.button(dir.display().to_string()).clicked() {
+                                    recent = Some(dir.clone());
+                                }
+                            }
+                        });
+                    });
+                    if let Some(dir) = recent {
+                        ui.close();
+                        self.open_recent(dir);
                     }
                     ui.separator();
                     let save = egui::Button::new("저장")
@@ -8272,6 +8346,55 @@ mod tests {
         assert_eq!(names, ["one.txt"]);
         drop(harness);
         remove_project(&dir);
+    }
+
+    #[test]
+    fn 최근_폴더를_파일_메뉴에서_골라_연다() {
+        let a = real_path(&search_project("recent-a"));
+        let b = real_path(&search_project("recent-b"));
+        let store_dir = real_path(&search_project("recent-store"));
+        let store = store_dir.join("recent.json");
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(a.clone())));
+        harness.run_ok();
+        // 켤 때 연 폴더가 맨 앞에 있다. 다른 폴더를 열면 그것이 맨 앞이 된다.
+        assert_eq!(harness.state().recent, [a.clone()]);
+        let app = harness.state_mut();
+        app.recent_file = Some(store.clone());
+        app.open_folder(&b);
+        assert_eq!(app.recent, [b.clone(), a.clone()]);
+        let saved: Vec<PathBuf> =
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(saved, [b.clone(), a.clone()]);
+        harness.run_ok();
+        let pick = |h: &mut Harness<'_, FerriteApp>, dir: &Path| {
+            h.get_by_label("파일").click();
+            h.run_ok();
+            h.get_by_label("최근 폴더").click();
+            h.run_ok();
+            h.get_by_label(&dir.display().to_string()).click();
+            h.run_ok();
+        };
+        pick(&mut harness, &a);
+        let root = harness
+            .state()
+            .tree
+            .as_ref()
+            .map(|t| t.root().to_path_buf());
+        assert_eq!(root, Some(a.clone()));
+        assert_eq!(harness.state().recent, [a.clone(), b.clone()]);
+        // 없어진 폴더를 고르면 목록에서 뺀다.
+        let gone = store_dir.join("gone");
+        harness.state_mut().recent.push(gone.clone());
+        harness.run_ok();
+        pick(&mut harness, &gone);
+        assert_eq!(harness.state().recent, [a.clone(), b.clone()]);
+        assert!(harness.state().status.starts_with("폴더가 없어"));
+        drop(harness);
+        for dir in [&a, &b, &store_dir] {
+            remove_project(dir);
+        }
     }
 
     #[test]
