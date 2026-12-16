@@ -402,10 +402,14 @@ impl Buffer {
             false => std::mem::take(&mut self.parked),
         };
         self.parked = mine;
-        let mut selections = theirs.chunks_exact(2).map(|pair| Selection {
-            anchor: pair[0].min(len),
-            head: pair[1].min(len),
-        });
+        let mut selections = theirs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[anchor, head]| Selection {
+                anchor: anchor.min(len),
+                head: head.min(len),
+            });
         self.selection = selections.next().unwrap_or_default();
         self.extra = selections.collect();
         std::mem::swap(&mut self.preferred_col, &mut self.parked_col);
