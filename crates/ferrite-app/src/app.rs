@@ -1517,6 +1517,18 @@ impl FerriteApp {
         }
     }
 
+    /// 다음(앞) 탭으로 간다. 끝에서는 반대쪽 끝으로 돈다. 나눠 있으면 포커스가 있는 쪽의 탭이다.
+    fn cycle_tab(&mut self, forward: bool) {
+        let (Some(a), n) = (self.active, self.docs.len()) else {
+            return;
+        };
+        self.active = Some(match forward {
+            true => (a + 1) % n,
+            false => (a + n - 1) % n,
+        });
+        self.focus_editor = true;
+    }
+
     /// 마지막에 닫은 탭을 그 커서 자리로 다시 연다. 지워진 파일은 건너뛴다.
     fn reopen_tab(&mut self) {
         while let Some((path, pos)) = self.closed_tabs.pop() {
@@ -1780,6 +1792,8 @@ impl FerriteApp {
                 }
             }
             Command::ReopenTab => self.reopen_tab(),
+            Command::NextTab => self.cycle_tab(true),
+            Command::PrevTab => self.cycle_tab(false),
             Command::Find => self.open_find(false),
             Command::Replace => self.open_find(true),
             Command::FindNext => self.run_find_action(FindAction::Next),
@@ -8344,6 +8358,57 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn ctrl_tab으로_탭을_돌며_넘긴다() {
+        let dir = real_path(&search_project("tab-cycle"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in &files {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.run_ok();
+        // 에디터에 포커스가 있어도(Tab은 들여쓰기다) 탭을 넘긴다.
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_ok();
+        let name = |h: &Harness<'_, FerriteApp>| {
+            let app = h.state();
+            app.docs[app.active.unwrap()].name()
+        };
+        let press = |h: &mut Harness<'_, FerriteApp>, shift: bool| {
+            let modifiers = match shift {
+                true => Modifiers::CTRL.plus(Modifiers::SHIFT),
+                false => Modifiers::CTRL,
+            };
+            h.key_press_modifiers(modifiers, Key::Tab);
+            h.run_ok();
+        };
+        assert_eq!(name(&harness), "three.txt");
+        press(&mut harness, false);
+        assert_eq!(name(&harness), "one.txt", "끝에서 처음으로 돈다");
+        press(&mut harness, false);
+        assert_eq!(name(&harness), "two.txt");
+        press(&mut harness, true);
+        press(&mut harness, true);
+        assert_eq!(name(&harness), "three.txt", "처음에서 끝으로 돈다");
+        let texts: Vec<String> = harness
+            .state()
+            .docs
+            .iter()
+            .map(|d| d.buffer.text())
+            .collect();
+        assert_eq!(texts, ["글\n"; 3], "Tab이 에디터에 들어가지 않는다");
         drop(harness);
         remove_project(&dir);
     }
