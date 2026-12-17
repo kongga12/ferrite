@@ -2949,7 +2949,7 @@ fn gradle_kotlin_scala_테스트의_줄과_실패만_다시() {
 }
 
 #[test]
-#[ignore = "Gradle로 JUnit 5 테스트를 한글 경로의 Gradle 홈으로 돌린다(그 홈에 의존성을 새로 받는다). Java 18 이상과 gradle이 필요하다"]
+#[ignore = "Gradle로 JUnit 5 테스트를 한글 경로의 Gradle 홈으로 돌린다(의존성은 기본 Gradle 홈의 캐시에서 읽고, 없으면 그 홈에 새로 받는다). Java 18 이상과 gradle이 필요하다"]
 fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_것을_알아본다() {
     if !require("gradle --version") {
         return;
@@ -2977,6 +2977,12 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
         "systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n",
     )
     .unwrap();
+    // 그래도 CI에서 첫 POM부터 429가 2분 넘게 이어져 깨졌다(2026-12-16~17 #269·#277·#287). 기본 Gradle 홈의
+    // 캐시(CI는 setup-gradle이 main의 것을 되살리고, 앞선 Gradle 시험이 같은 JUnit을 받아 둔다)를 읽기 전용
+    // 의존성 캐시로 주어 받기 자체를 없앤다. Gradle의 작업자 클래스는 여전히 한글 홈에 생기므로 재현은 그대로다.
+    let ro_cache = test_report::gradle_user_home(&Default::default())
+        .map(|default| default.join("caches"))
+        .filter(|caches| caches.join("modules-2").is_dir());
     let env = std::collections::BTreeMap::from([(
         "GRADLE_USER_HOME".to_owned(),
         home.to_string_lossy().into_owned(),
@@ -2998,11 +3004,11 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
             command.args(["-c", "gradle test"]);
             command
         };
-        let output = command
-            .current_dir(&root)
-            .env("GRADLE_USER_HOME", &home)
-            .output()
-            .unwrap();
+        command.current_dir(&root).env("GRADLE_USER_HOME", &home);
+        if let Some(caches) = &ro_cache {
+            command.env("GRADLE_RO_DEP_CACHE", caches);
+        }
+        let output = command.output().unwrap();
         format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -3020,7 +3026,17 @@ fn gradle_홈이_한글_경로면_windows에서_테스트_jvm이_뜨지_못한_�
         std::thread::sleep(std::time::Duration::from_secs(wait));
         output = gradle_test();
     }
-    // 보고서가 없으면 까닭이 여기에만 있다(빈 홈이라 JUnit을 새로 받는다).
+    // 그래도 429면 테스트 JVM까지 가지 못해 무엇도 확인할 수 없다. 받기가 막힌 것뿐이라 실패 대신 건너뛴다
+    // (429가 아닌 받기 실패나 보고서 없음은 아래에서 그대로 깨진다).
+    if output.contains("status code 429") {
+        eprintln!(
+            "> gradle test: Maven Central이 끝내 429라 건너뜀(읽기 전용 캐시 {ro_cache:?})\n{output}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+        return;
+    }
+    // 보고서가 없으면 까닭이 여기에만 있다(캐시에 없으면 JUnit을 새로 받는다).
     eprintln!("> gradle test\n{output}");
     let cases = junit(Tool::Gradle, &root, &root, since);
     let problem = test_report::gradle_path_problem(Tool::Gradle, &root, &home, &cases, &output);
