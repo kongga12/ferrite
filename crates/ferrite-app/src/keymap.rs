@@ -15,6 +15,8 @@ pub enum Command {
     SaveAs,
     CloseTab,
     ReopenTab,
+    NextTab,
+    PrevTab,
     Find,
     Replace,
     FindNext,
@@ -124,6 +126,21 @@ const TABLE: &[Row] = &[
         "닫은 탭 다시 열기",
         &["Ctrl+Shift+T"],
         &[],
+    ),
+    // 탭 넘기기는 VS Code처럼 macOS에서도 실제 Ctrl+Tab이다. Eclipse는 Ctrl+F6(다음 편집기)이다.
+    (
+        Command::NextTab,
+        "view.nextTab",
+        "다음 탭",
+        &["Control+Tab"],
+        &["Ctrl+F6"],
+    ),
+    (
+        Command::PrevTab,
+        "view.prevTab",
+        "앞 탭",
+        &["Control+Shift+Tab"],
+        &["Ctrl+Shift+F6"],
     ),
     // Eclipse의 Ctrl+F는 찾기·바꾸기 창이다.
     (Command::Find, "edit.find", "찾기", &["Ctrl+F"], &[]),
