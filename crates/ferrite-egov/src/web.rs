@@ -278,7 +278,8 @@ pub fn tiles_definitions(xml: &str) -> Vec<TilesDef> {
 
 /// 뷰 이름이 가리키는 Tiles 화면 파일. 이름이 똑같은 정의를 먼저 보고, 없으면 처음 맞는 와일드카드 정의
 /// (`*`는 `/`를 넘지 않고 `**`는 넘는다)의 경로에 `{1}`…을 채운다. 그 정의가 화면을 직접 적지 않았으면
-/// `extends`로 물려받은 속성(가까운 정의의 것이 이긴다)과 템플릿을 본다. 웹 루트 아래에 있는 파일만 낸다.
+/// `extends`로 물려받은 속성(가까운 정의의 것이 이긴다)과 템플릿을 본다. 속성 값이 다른 정의의 이름이면
+/// (`type="definition"`) 그 정의의 화면을 넣는다. 웹 루트 아래에 있는 파일만 낸다.
 pub fn tiles_files(name: &str, defs: &[&TilesDef], roots: &[PathBuf]) -> Vec<PathBuf> {
     let matched = match defs.iter().find(|d| d.name == name) {
         Some(def) => Some((*def, Vec::new())),
@@ -298,29 +299,7 @@ pub fn tiles_files(name: &str, defs: &[&TilesDef], roots: &[PathBuf]) -> Vec<Pat
         }
         text
     };
-    let mut pages = def.pages();
-    if pages.is_empty() {
-        let mut named: Vec<&str> = def.attributes.iter().map(|(n, _)| n.as_str()).collect();
-        let mut template = def.template.clone();
-        let mut parent = def.extends.as_deref().map(fill);
-        // 서로를 물려받는 정의.
-        for _ in 0..8 {
-            let Some(up) = parent.and_then(|p| defs.iter().find(|d| d.name == p)) else {
-                break;
-            };
-            for (attribute, value) in &up.attributes {
-                if !named.contains(&attribute.as_str()) {
-                    named.push(attribute);
-                    pages.push(value.clone());
-                }
-            }
-            template = template.or_else(|| up.template.clone());
-            parent = up.extends.clone();
-        }
-        pages.extend(template);
-        pages.retain(|p| p.ends_with(".jsp"));
-    }
-    let pages: Vec<String> = pages.iter().map(|p| fill(p)).collect();
+    let pages = tiles_pages(def, defs, &fill, 0);
     let mut found = Vec::new();
     for page in pages {
         for root in roots {
@@ -331,6 +310,64 @@ pub fn tiles_files(name: &str, defs: &[&TilesDef], roots: &[PathBuf]) -> Vec<Pat
         }
     }
     found
+}
+
+/// 한 정의의 화면 경로(`fill`로 와일드카드 글을 채운다). 직접 적은 것이 없으면 물려받은 속성과 템플릿.
+fn tiles_pages(
+    def: &TilesDef,
+    defs: &[&TilesDef],
+    fill: &dyn Fn(&str) -> String,
+    depth: usize,
+) -> Vec<String> {
+    // 서로를 넣거나 물려받는 정의.
+    if depth > 8 {
+        return Vec::new();
+    }
+    // 속성 값: 화면이면 그대로, 정의 이름이면 그 정의의 화면.
+    let expand = |value: &str| -> Vec<String> {
+        let value = fill(value);
+        if value.ends_with(".jsp") {
+            return vec![value];
+        }
+        defs.iter()
+            .find(|d| d.name == value)
+            .map_or_else(Vec::new, |inner| {
+                tiles_pages(inner, defs, &|text: &str| text.to_owned(), depth + 1)
+            })
+    };
+    let template =
+        |template: Option<&String>| template.map(|t| fill(t)).filter(|t| t.ends_with(".jsp"));
+    let own: Vec<String> = def
+        .attributes
+        .iter()
+        .flat_map(|(_, value)| expand(value))
+        .chain(template(def.template.as_ref()))
+        .collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let mut named: Vec<&str> = def.attributes.iter().map(|(n, _)| n.as_str()).collect();
+    let mut inherited: Vec<&str> = Vec::new();
+    let mut nearest = def.template.as_ref();
+    let mut parent = def.extends.as_deref().map(fill);
+    for _ in 0..8 {
+        let Some(up) = parent.and_then(|p| defs.iter().find(|d| d.name == p)) else {
+            break;
+        };
+        for (attribute, value) in &up.attributes {
+            if !named.contains(&attribute.as_str()) {
+                named.push(attribute);
+                inherited.push(value);
+            }
+        }
+        nearest = nearest.or(up.template.as_ref());
+        parent = up.extends.clone();
+    }
+    inherited
+        .iter()
+        .flat_map(|value| expand(value))
+        .chain(template(nearest))
+        .collect()
 }
 
 /// 와일드카드 이름에 맞으면 별마다 잡은 글. 왼쪽 별을 짧게 잡는다.
@@ -499,6 +536,17 @@ mod tests {
   <definition name="userLayout" template="/WEB-INF/tiles/user.jsp"/>
   <definition name="admin.*" extends="{1}Layout"/>
   <definition name="loop" extends="loop"/>
+  <definition name="menu.part" template="/WEB-INF/tiles/menu-frame.jsp">
+    <put-attribute name="items" value="/WEB-INF/tiles/menu-items.jsp"/>
+  </definition>
+  <definition name="withMenu" extends="base">
+    <put-attribute name="menu" value="menu.part" type="definition"/>
+    <put-attribute name="body" value="/WEB-INF/jsp/board/list.jsp"/>
+  </definition>
+  <definition name="inheritsMenu" extends="withMenu"/>
+  <definition name="selfRef">
+    <put-attribute name="x" value="selfRef"/>
+  </definition>
 </tiles-definitions>"#;
         let defs = tiles_definitions(xml);
         assert_eq!(
@@ -523,12 +571,13 @@ mod tests {
         file("WEB-INF/jsp/member/list.jsp");
         file("WEB-INF/jsp/a/b/list.jsp");
         let code = file("WEB-INF/jsp/admin/code/list.jsp");
-        let [base, menu, empty, user] =
-            ["base", "menu", "empty", "user"].map(|n| file(&format!("WEB-INF/tiles/{n}.jsp")));
+        let [base, menu, empty, user, frame, items] =
+            ["base", "menu", "empty", "user", "menu-frame", "menu-items"]
+                .map(|n| file(&format!("WEB-INF/tiles/{n}.jsp")));
         let roots = vec![root.clone()];
         let defs: Vec<&TilesDef> = defs.iter().collect();
         let files = |name: &str| tiles_files(name, &defs, &roots);
-        assert_eq!(files("board/list.tiles"), [board]);
+        assert_eq!(files("board/list.tiles"), vec![board.clone()]);
         assert_eq!(
             files("member/list.tiles"),
             [special],
@@ -540,10 +589,18 @@ mod tests {
         // 화면을 직접 적지 않은 정의는 물려받은 속성(두 단계 위까지)과 템플릿을 본다.
         assert_eq!(files("main"), [menu.clone(), empty, base.clone()]);
         // 이 정의가 같은 이름의 속성을 다시 적으면(화면이 아니어도) 물려받은 것을 가린다.
-        assert_eq!(files("quiet"), [menu, base]);
+        assert_eq!(files("quiet"), [menu, base.clone()]);
         // `extends`에도 와일드카드 글을 채운다.
         assert_eq!(files("admin.user"), [user]);
         assert!(files("loop").is_empty(), "서로를 물려받아도 멈춘다");
+        // 속성 값이 정의 이름이면 그 정의의 화면(속성, 템플릿)을 넣는다. 물려받은 속성 안의 정의도 같다.
+        let with_menu = [items, frame, board.clone()];
+        assert_eq!(files("withMenu"), with_menu);
+        assert_eq!(
+            files("inheritsMenu"),
+            [with_menu.to_vec(), vec![base.clone()]].concat()
+        );
+        assert!(files("selfRef").is_empty(), "자기를 넣어도 멈춘다");
         let _ = std::fs::remove_dir_all(&root);
     }
 
