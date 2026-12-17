@@ -8359,7 +8359,7 @@ mod tests {
             .build_eframe(|cc| FerriteApp::new(cc, Some(a.clone())));
         harness.run_ok();
         // 켤 때 연 폴더가 맨 앞에 있다. 다른 폴더를 열면 그것이 맨 앞이 된다.
-        assert_eq!(harness.state().recent, [a.clone()]);
+        assert_eq!(harness.state().recent, vec![a.clone()]);
         let app = harness.state_mut();
         app.recent_file = Some(store.clone());
         app.open_folder(&b);
