@@ -1517,6 +1517,25 @@ impl FerriteApp {
         }
     }
 
+    /// 탭의 자리를 옮긴다. 양쪽 에디터가 보이던 문서는 그대로 보인다.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.docs.len() || to >= self.docs.len() {
+            return;
+        }
+        let doc = self.docs.remove(from);
+        self.docs.insert(to, doc);
+        let after = |x: usize| match x {
+            _ if x == from => to,
+            _ if from < x && x <= to => x - 1,
+            _ if to <= x && x < from => x + 1,
+            _ => x,
+        };
+        self.active = self.active.map(after);
+        if let Some(split) = &mut self.split {
+            split.other = split.other.map(after);
+        }
+    }
+
     /// 다음(앞) 탭으로 간다. 끝에서는 반대쪽 끝으로 돈다. 나눠 있으면 포커스가 있는 쪽의 탭이다.
     fn cycle_tab(&mut self, forward: bool) {
         let (Some(a), n) = (self.active, self.docs.len()) else {
@@ -5093,6 +5112,8 @@ impl FerriteApp {
         // 포커스가 없던 쪽에서 고른 탭이나 누른 에디터.
         let mut picked = None;
         let mut tab_menu = None;
+        // 끌어 놓은 탭(옮길 탭, 놓은 자리의 탭).
+        let mut moved = None;
         let mut grabbed = false;
         // 창 배치가 바뀌어도(참조·터미널 창이 열리는 등) 스크롤과 포커스가 남게 식별자를 배치와 떼어 둔다.
         let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(match second {
@@ -5104,10 +5125,19 @@ impl FerriteApp {
                 .id_salt("tabs")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let mut rects = Vec::new();
+                        let mut dropped = None;
                         for (i, doc) in self.docs.iter().enumerate() {
-                            let tab = ui
-                                .selectable_label(shown == Some(i), doc.title())
-                                .on_hover_text(doc.path.display().to_string());
+                            let tab = egui::Button::selectable(shown == Some(i), doc.title())
+                                .sense(egui::Sense::click_and_drag());
+                            let tab = ui.add(tab).on_hover_text(doc.path.display().to_string());
+                            rects.push(tab.rect);
+                            if tab.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                            if tab.drag_stopped() {
+                                dropped = Some(i);
+                            }
                             if shown == Some(i) {
                                 active_tab = Some(tab.id);
                             }
@@ -5133,6 +5163,16 @@ impl FerriteApp {
                                     }
                                 }
                             });
+                        }
+                        // 놓은 자리: 놓은 곳보다 오른쪽 끝이 먼저 나오는 탭(끝을 넘으면 마지막).
+                        if let (Some(from), Some(pos)) =
+                            (dropped, ui.ctx().input(|i| i.pointer.latest_pos()))
+                        {
+                            let to = rects
+                                .iter()
+                                .position(|r| pos.x <= r.max.x)
+                                .unwrap_or(rects.len() - 1);
+                            moved = Some((from, to));
                         }
                     });
                 });
@@ -5394,6 +5434,9 @@ impl FerriteApp {
         }
         if let Some(i) = picked {
             self.active = Some(i);
+        }
+        if let Some((from, to)) = moved {
+            self.move_tab(from, to);
         }
         if let Some((i, item)) = tab_menu {
             let path = self.docs[i].path.clone();
@@ -8358,6 +8401,73 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 탭을_끌어_놓으면_그_자리로_옮긴다() {
+        let dir = real_path(&search_project("tab-drag"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in &files {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.run_ok();
+        let names = |h: &Harness<'_, FerriteApp>| -> Vec<String> {
+            h.state().docs.iter().map(Document::name).collect()
+        };
+        // 트리의 이름 다음에 탭이 나온다(고른 탭 three.txt는 에디터의 이름이 되어 찾지 않는다).
+        let tab = |h: &Harness<'_, FerriteApp>, name: &str| {
+            h.get_all_by_label(name).nth(1).unwrap().rect()
+        };
+        let (from, to) = (
+            tab(&harness, "one.txt").center(),
+            tab(&harness, "two.txt").center(),
+        );
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        harness.event(egui::Event::PointerMoved(from));
+        harness.step();
+        harness.event(button(from, true));
+        harness.step();
+        for k in 1..=5 {
+            harness.event(egui::Event::PointerMoved(
+                from + (to - from) * (k as f32 / 5.0),
+            ));
+            harness.step();
+        }
+        harness.event(button(to, false));
+        harness.run_ok();
+        assert_eq!(names(&harness), ["two.txt", "one.txt", "three.txt"]);
+        assert_eq!(harness.state().active, Some(2), "고른 탭은 그대로");
+        // 나눠 있으면 양쪽이 보이던 문서가 그대로다.
+        let app = harness.state_mut();
+        app.toggle_split();
+        let shown = |app: &FerriteApp| {
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            (
+                name(app.active),
+                name(app.split.as_ref().and_then(|s| s.other)),
+            )
+        };
+        let before = shown(app);
+        app.move_tab(2, 0);
+        assert_eq!(shown(app), before);
+        let order: Vec<String> = app.docs.iter().map(Document::name).collect();
+        assert_eq!(order, ["three.txt", "two.txt", "one.txt"]);
+        app.move_tab(0, 2);
+        assert_eq!(shown(app), before, "오른쪽으로 옮겨도");
         drop(harness);
         remove_project(&dir);
     }
