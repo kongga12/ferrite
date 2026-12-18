@@ -5673,6 +5673,14 @@ impl FerriteApp {
 
         match (self.pending_close.take(), choice) {
             (_, CloseChoice::Cancel) | (None, _) => {}
+            // 밖에서 바뀐 것을 이 창에서는 알 수 없다. 덮지 않고 그 파일을 보여 고르게 한다.
+            (Some(PendingClose::Tab(i)), CloseChoice::Save) if self.docs[i].external_change => {
+                self.active = Some(i);
+                self.status = format!(
+                    "닫지 않았습니다 · 밖에서 바뀌어 남긴 파일: {}",
+                    self.docs[i].name()
+                );
+            }
             (Some(PendingClose::Tab(i)), CloseChoice::Save) => {
                 if self.save(i) {
                     self.close_tab(i);
@@ -5680,17 +5688,17 @@ impl FerriteApp {
             }
             (Some(PendingClose::Tab(i)), CloseChoice::Discard) => self.close_tab(i),
             (Some(PendingClose::App), CloseChoice::Save) => {
-                // 하나라도 저장에 실패하면 종료하지 않는다(실패 사유는 상태바에 남는다).
-                let dirty: Vec<usize> = (0..self.docs.len())
-                    .filter(|&i| self.docs[i].is_dirty())
-                    .collect();
-                let mut all_saved = true;
-                for i in dirty {
-                    all_saved &= self.save(i);
-                }
-                if all_saved {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                // 하나라도 저장하지 못했거나 밖에서 바뀌어 남겼으면 종료하지 않고 그 파일을 보인다(사유는 상태바에).
+                self.save_all();
+                match self.docs.iter().position(Document::is_dirty) {
+                    Some(left) => {
+                        self.active = Some(left);
+                        self.status = format!("끝내지 않았습니다 · {}", self.status);
+                    }
+                    None => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
             }
             (Some(PendingClose::App), CloseChoice::Discard) => {
@@ -8241,6 +8249,60 @@ mod tests {
         harness.event(egui::Event::WindowFocused(false));
         harness.run();
         assert!(!a.exists());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 닫을_때_저장을_골라도_밖에서_바뀐_파일은_덮지_않고_남긴다() {
+        let dir = real_path(&search_project("close-conflict"));
+        let [plain, conflict] = ["보통.txt", "충돌.txt"].map(|n| dir.join(n));
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        for path in [&conflict, &plain] {
+            fs::write(path, "처음\n").unwrap();
+            let app = harness.state_mut();
+            app.open_file(path.clone());
+            let i = app.active.unwrap();
+            app.docs[i].buffer.insert("고침 ", Instant::now());
+        }
+        fs::write(&conflict, "밖에서\n").unwrap();
+        harness.state_mut().docs[0].on_disk_changed(Indent::Spaces(4));
+        let disk = |path: &Path| fs::read_to_string(path).unwrap();
+        let choose = |h: &mut Harness<'_, FerriteApp>, pending: PendingClose, choice: &str| {
+            h.state_mut().pending_close = Some(pending);
+            h.run();
+            h.get_by_label(choice).click();
+            h.run();
+        };
+        // 탭을 닫을 때.
+        choose(&mut harness, PendingClose::Tab(0), "저장");
+        let app = harness.state();
+        assert_eq!(disk(&conflict), "밖에서\n");
+        assert_eq!(
+            (app.docs.len(), app.active),
+            (2, Some(0)),
+            "닫지 않고 보인다"
+        );
+        assert!(app.status.starts_with("닫지 않았습니다"), "{}", app.status);
+        // 앱을 끌 때: 나머지는 저장하고, 남은 것이 있어 끝내지 않는다.
+        harness.state_mut().active = Some(1);
+        choose(&mut harness, PendingClose::App, "저장");
+        let app = harness.state();
+        assert_eq!(disk(&conflict), "밖에서\n");
+        assert_eq!(disk(&plain), "고침 처음\n");
+        assert_eq!((app.allow_close, app.active), (false, Some(0)));
+        let status = &app.status;
+        assert!(
+            status.starts_with("끝내지 않았습니다") && status.contains("충돌.txt"),
+            "{status}"
+        );
+        // 버리고 끝낼 수 있다.
+        choose(&mut harness, PendingClose::App, "저장 안 함");
+        assert!(harness.state().allow_close);
+        assert_eq!(disk(&conflict), "밖에서\n");
         drop(harness);
         remove_project(&dir);
     }
