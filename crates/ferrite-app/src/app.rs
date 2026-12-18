@@ -296,11 +296,16 @@ fn recent_path() -> Option<PathBuf> {
 /// 최근 폴더 목록에 둘 개수.
 const RECENT_MAX: usize = 10;
 
-/// 한 프로젝트에서 열려 있던 탭: (파일, 커서 자리)와 고른 탭.
+/// 한 프로젝트에서 열려 있던 탭: (파일, 커서 자리)와 고른 탭. 탭은 `files`의 번호로 적는다.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Session {
     files: Vec<(PathBuf, usize)>,
     active: Option<usize>,
+    /// 고정한 탭. 나중에 더해 이것이 없는 파일도 읽는다.
+    #[serde(default)]
+    pinned: Vec<usize>,
+    /// 나눈 에디터: (포커스가 없는 쪽의 탭, 오른쪽에 포커스가 있는가).
+    split: Option<(usize, bool)>,
 }
 
 fn read_sessions(path: &Path) -> BTreeMap<PathBuf, Session> {
@@ -1365,6 +1370,8 @@ impl FerriteApp {
         let kept: Vec<usize> = (0..self.docs.len())
             .filter(|&i| !self.debugger.is_stored(&self.docs[i].path))
             .collect();
+        let at = |shown: Option<usize>| kept.iter().position(|&i| Some(i) == shown);
+        let split = self.split.as_ref();
         let session = Session {
             files: kept
                 .iter()
@@ -1375,7 +1382,11 @@ impl FerriteApp {
                     )
                 })
                 .collect(),
-            active: self.active.and_then(|a| kept.iter().position(|&i| i == a)),
+            active: at(self.active),
+            pinned: (0..kept.len())
+                .filter(|&n| self.docs[kept[n]].pinned)
+                .collect(),
+            split: split.and_then(|s| Some((at(s.other)?, s.right))),
         };
         let mut sessions = read_sessions(file);
         sessions.insert(root.to_path_buf(), session);
@@ -1392,7 +1403,7 @@ impl FerriteApp {
         }
     }
 
-    /// 지금 프로젝트에서 열려 있던 탭을 커서 자리까지 되살린다. 지워진 파일은 건너뛴다.
+    /// 지금 프로젝트에서 열려 있던 탭을 커서 자리, 고정, 나눈 상태까지 되살린다. 지워진 파일은 건너뛴다.
     fn restore_session(&mut self) {
         let (Some(file), Some(root)) = (&self.sessions_file, self.tree.as_ref().map(|t| t.root()))
         else {
@@ -1401,25 +1412,41 @@ impl FerriteApp {
         let Some(session) = read_sessions(file).remove(root) else {
             return;
         };
-        let mut chosen = None;
+        // 적힌 번호 → 연 문서의 경로. 고정하면 탭의 자리가 밀리므로 번호로 기억하지 않는다.
+        let mut opened = BTreeMap::new();
         for (n, (path, pos)) in session.files.into_iter().enumerate() {
             if !path.is_file() {
                 continue;
             }
+            let path = real_path(&path);
             self.open_file(path.clone());
-            if let Some(i) = self
-                .active
-                .filter(|&i| self.docs[i].path == real_path(&path))
-            {
-                self.docs[i].buffer.set_selection(Selection::caret(pos));
-                self.docs[i].view.reveal_cursor();
-                if session.active == Some(n) {
-                    chosen = Some(i);
-                }
+            let Some(i) = self.active.filter(|&i| self.docs[i].path == path) else {
+                continue;
+            };
+            self.docs[i].buffer.set_selection(Selection::caret(pos));
+            self.docs[i].view.reveal_cursor();
+            if session.pinned.contains(&n) && !self.docs[i].pinned {
+                self.toggle_pin(i);
             }
+            opened.insert(n, path);
         }
-        if chosen.is_some() {
-            self.active = chosen;
+        let tab = |docs: &[Document], n: usize| {
+            let path = opened.get(&n)?;
+            docs.iter().position(|d| d.path == *path)
+        };
+        if let Some(i) = session.active.and_then(|n| tab(&self.docs, n)) {
+            self.active = Some(i);
+        }
+        if let Some((other, right)) = session.split
+            && let Some(other) = tab(&self.docs, other)
+        {
+            if self.split.is_none() {
+                self.toggle_split();
+            }
+            if let Some(split) = &mut self.split {
+                split.other = Some(other);
+                split.right = right;
+            }
         }
     }
 
@@ -8794,6 +8821,95 @@ mod tests {
         assert_eq!(app.docs[app.active.unwrap()].name(), "one.txt", "고른 탭");
         let two = &app.docs[1].buffer;
         assert_eq!(two.pos_to_line_col(two.selection().head).0, 2, "커서 자리");
+        drop(harness);
+        remove_project(&dir);
+        remove_project(&other);
+    }
+
+    #[test]
+    fn 프로젝트를_다시_열면_고정한_탭과_나눈_에디터도_되살린다() {
+        let dir = real_path(&search_project("session-split"));
+        let other = real_path(&search_project("session-split-other"));
+        let store = other.join("sessions.json");
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        let stays = other.join("stays.txt");
+        for path in files.iter().chain([&stays]) {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        let app = harness.state_mut();
+        app.sessions_file = Some(store.clone());
+        for path in &files {
+            app.open_file(path.clone());
+        }
+        // three.txt를 고정하고, 왼쪽에 그것을, 오른쪽(포커스)에 two.txt를 둔다.
+        // 고정해 맨 앞으로 간 것을 다시 고른다.
+        app.toggle_pin(2);
+        app.open_file(files[2].clone());
+        app.toggle_split();
+        app.focus_pane(true);
+        app.open_file(files[1].clone());
+        let state = |app: &FerriteApp| {
+            let name = |i: Option<usize>| i.map(|i| app.docs[i].name());
+            let tabs: Vec<_> = app.docs.iter().map(|d| (d.name(), d.pinned)).collect();
+            let split = app.split.as_ref().map(|s| (name(s.other), s.right));
+            (tabs, name(app.active), split)
+        };
+        let leave = |app: &mut FerriteApp| {
+            app.open_folder(&other);
+            while !app.docs.is_empty() {
+                app.close_tab(0);
+            }
+            if app.split.is_some() {
+                app.toggle_split();
+            }
+        };
+        leave(app);
+        // 다른 프로젝트의 탭이 남아 있어도 고정한 탭은 그 앞으로 가고, 나머지는 제 파일을 찾는다.
+        app.open_file(stays.clone());
+        app.open_folder(&dir);
+        harness.run_ok();
+        let tab = |name: &str, pinned: bool| (name.to_owned(), pinned);
+        assert_eq!(
+            state(harness.state()),
+            (
+                vec![
+                    tab("three.txt", true),
+                    tab("stays.txt", false),
+                    tab("one.txt", false),
+                    tab("two.txt", false)
+                ],
+                Some("two.txt".to_owned()),
+                Some((Some("three.txt".to_owned()), true))
+            )
+        );
+        let layout = &harness.state().layout;
+        assert!(layout.tiles.find_pane(&Pane::Editor2).is_some());
+        // 다른 쪽에 있던 파일이 지워졌으면 나누지 않는다.
+        leave(harness.state_mut());
+        fs::remove_file(&files[2]).unwrap();
+        harness.state_mut().open_folder(&dir);
+        harness.run_ok();
+        assert_eq!(state(harness.state()).2, None);
+        // 고정과 나눈 상태가 없던 때 적은 파일도 읽는다.
+        leave(harness.state_mut());
+        let root = dir.to_str().unwrap();
+        let old =
+            serde_json::json!({ root: { "files": [[files[0], 0], [files[1], 0]], "active": 0 } });
+        fs::write(&store, old.to_string()).unwrap();
+        harness.state_mut().open_folder(&dir);
+        harness.run_ok();
+        assert_eq!(
+            state(harness.state()),
+            (
+                vec![tab("one.txt", false), tab("two.txt", false)],
+                Some("one.txt".to_owned()),
+                None
+            )
+        );
         drop(harness);
         remove_project(&dir);
         remove_project(&other);
