@@ -723,7 +723,7 @@ fn handle_pointer(
 }
 
 /// 누르거나 뗄 때 눌려 있던 Ctrl·Shift. 클릭과 Ctrl을 뗀 것이 한 프레임에 들어오면 `modifiers`는 이미 뗀 상태다.
-fn click_modifiers(ui: &egui::Ui) -> egui::Modifiers {
+pub(crate) fn click_modifiers(ui: &egui::Ui) -> egui::Modifiers {
     ui.input(|i| {
         let clicked = i.events.iter().rev().find_map(|event| match event {
             egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
