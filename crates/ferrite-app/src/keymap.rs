@@ -629,7 +629,7 @@ impl Keymap {
     ) -> Vec<Command> {
         let mut found = Vec::new();
         for (command, shortcut) in &self.bindings {
-            if allow(*command, shortcut) && ctx.input_mut(|i| i.consume_shortcut(shortcut)) {
+            if allow(*command, shortcut) && ctx.input_mut(|i| take(i, shortcut)) {
                 found.push(*command);
             }
         }
@@ -638,7 +638,7 @@ impl Keymap {
 
     /// 그 명령의 키를 꺼낸다(창 안에서 따로 받는 명령).
     pub fn consume(&self, input: &mut egui::InputState, command: Command) -> bool {
-        self.keys(command).any(|s| input.consume_shortcut(s))
+        self.keys(command).any(|s| take(input, s))
     }
 
     /// 목록 창에 보일 (명령, 키들, 같은 키를 쓰는 다른 명령).
@@ -657,6 +657,27 @@ impl Keymap {
             })
             .collect()
     }
+}
+
+/// 단축키를 입력에서 꺼낸다. Ctrl이 없는 단축키(`Alt+Shift+H`, macOS의 `Option+Shift+F` 등)는 키 이벤트 바로 뒤에 글자
+/// 이벤트도 오므로(egui-winit) 함께 꺼낸다. 남겨 두면 그 글자가 에디터나 터미널에 들어간다.
+fn take(input: &mut egui::InputState, shortcut: &KeyboardShortcut) -> bool {
+    let typed = |events: &[egui::Event]| {
+        events.windows(2).position(|pair| {
+            matches!(
+                pair,
+                [
+                    egui::Event::Key { key, pressed: true, modifiers, .. },
+                    egui::Event::Text(_),
+                ] if *key == shortcut.logical_key
+                    && modifiers.matches_logically(shortcut.modifiers)
+            )
+        })
+    };
+    while let Some(at) = typed(&input.events) {
+        input.events.remove(at + 1);
+    }
+    input.consume_shortcut(shortcut)
 }
 
 /// 터미널이 셸 제어 문자로 쓰는 키(Ctrl+글자, Shift·Alt 없이). 터미널에 포커스가 있으면 단축키로
