@@ -1220,6 +1220,142 @@ fn 매퍼의_조각과_resultmap과_문장을_쓰는_자리를_찾는다() {
 }
 
 #[test]
+fn 매퍼_이름을_db마다_둔_매퍼와_java까지_한꺼번에_바꾼다() {
+    use ferrite_lsp::edits::{parse_workspace_edit, rename_params};
+    use std::collections::BTreeMap;
+
+    let root = project("rename");
+    let java_dir = root.join("src/main/java/egov/member");
+    fs::create_dir_all(&java_dir).unwrap();
+    let mappers = root.join("src/main/resources/mapper");
+    // DB마다 둔 매퍼: namespace와 id가 같고 Java는 하나다.
+    let vendor = |db: &str| {
+        format!(
+            "<mapper namespace=\"egov.member.MemberMapper\">\n  <sql id=\"columns\">/* 회원 {db} */ ID</sql>\n  <select id=\"selectList\">SELECT <include refid=\"columns\"/> FROM T</select>\n  <select id=\"selectOne\">SELECT 1</select>\n</mapper>\n"
+        )
+    };
+    let oracle = mappers.join("Member_Oracle.xml");
+    let oracle_text = vendor("oracle");
+    fs::write(&oracle, &oracle_text).unwrap();
+    fs::write(mappers.join("Member_Mysql.xml"), vendor("mysql")).unwrap();
+    let other = mappers.join("Other_SQL.xml");
+    let other_text = "<mapper namespace=\"egov.member.OtherMapper\">\n  <select id=\"selectList\">SELECT <include refid=\"egov.member.MemberMapper.columns\"/></select>\n</mapper>\n";
+    fs::write(&other, other_text).unwrap();
+    fs::write(
+        java_dir.join("MemberMapper.java"),
+        "package egov.member;\n\npublic interface MemberMapper {\n    List<?> selectList();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        java_dir.join("MemberService.java"),
+        "package egov.member;\n\npublic class MemberService {\n    private MemberMapper memberMapper;\n    private OtherMapper otherMapper;\n\n    void run() {\n        memberMapper.selectList();\n        otherMapper.selectList();\n        list(\"egov.member.MemberMapper.selectList\");\n    }\n}\n",
+    )
+    .unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&oracle, "xml", 1, &oracle_text);
+    // 파일 이름 → 바뀐 줄들(줄 번호, 바꾼 뒤의 줄).
+    let mut rename = |path: &std::path::Path, text: &str, needle: &str, new: &str| {
+        let rope = Rope::from_str(text);
+        let char_idx = rope.byte_to_char(text.find(needle).unwrap()) + needle.chars().count();
+        let params = rename_params(path, &rope, char_idx, encoding, new).unwrap();
+        let id = lsp.request("textDocument/rename", params);
+        let edit = answer(&lsp, id).map_err(|e| e.message)?;
+        let mut changed: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        for file in parse_workspace_edit(&edit) {
+            let before = fs::read_to_string(&file.path).unwrap();
+            let mut after = Rope::from_str(&before);
+            let mut edits = file.edits;
+            edits.sort_by_key(|(range, _)| {
+                std::cmp::Reverse((range.start.line, range.start.character))
+            });
+            for (range, new) in edits {
+                let start = from_lsp(&after, range.start, encoding);
+                let end = from_lsp(&after, range.end, encoding);
+                after.remove(start..end);
+                after.insert(start, &new);
+            }
+            let after = after.to_string();
+            let lines = before.lines().zip(after.lines()).enumerate();
+            let lines = lines
+                .filter(|(_, (a, b))| a != b)
+                .map(|(n, (_, b))| (n + 1, b.trim().to_owned()));
+            let name = file
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            changed.insert(name, lines.collect());
+        }
+        Ok::<_, String>(changed)
+    };
+    let files = |rows: &[(&str, &[(usize, &str)])]| {
+        let lines = |l: &[(usize, &str)]| l.iter().map(|(n, t)| (*n, (*t).to_owned())).collect();
+        let rows = rows.iter().map(|(f, l)| ((*f).to_owned(), lines(l)));
+        Ok(rows.collect::<BTreeMap<String, Vec<(usize, String)>>>())
+    };
+    // 문장: Java가 두 DB의 문장을 모두 가리키므로 Mysql 것도 바꾼다. 다른 Mapper의 같은 이름은 그대로다.
+    let statement = "<select id=\"findList\">SELECT <include refid=\"columns\"/> FROM T</select>";
+    assert_eq!(
+        rename(&oracle, &oracle_text, "id=\"select", "findList"),
+        files(&[
+            ("Member_Oracle.xml", &[(3, statement)]),
+            ("Member_Mysql.xml", &[(3, statement)]),
+            ("MemberMapper.java", &[(4, "List<?> findList();")]),
+            (
+                "MemberService.java",
+                &[
+                    (8, "memberMapper.findList();"),
+                    (10, "list(\"egov.member.MemberMapper.findList\");"),
+                ]
+            ),
+        ])
+    );
+    // 조각: 다른 매퍼가 namespace로 쓰면 그 자리의 이름만 바꾸고, 그것이 가리키는 다른 DB의 조각도 바꾼다.
+    let fragment = |db: &str| format!("<sql id=\"cols\">/* 회원 {db} */ ID</sql>");
+    let user = "<select id=\"selectList\">SELECT <include refid=\"cols\"/> FROM T</select>";
+    let columns = files(&[
+        ("Member_Oracle.xml", &[(2, &fragment("oracle")), (3, user)]),
+        ("Member_Mysql.xml", &[(2, &fragment("mysql")), (3, user)]),
+        (
+            "Other_SQL.xml",
+            &[(
+                2,
+                "<select id=\"selectList\">SELECT <include refid=\"egov.member.MemberMapper.cols\"/></select>",
+            )],
+        ),
+    ]);
+    assert_eq!(
+        rename(&oracle, &oracle_text, "refid=\"col", "cols"),
+        columns
+    );
+    assert_eq!(
+        rename(&other, other_text, "MemberMapper.col", "cols"),
+        columns
+    );
+    // 바꾸지 않는 경우와 그 까닭.
+    let mut refused = |needle: &str, new: &str, why: &str| {
+        let error = rename(&oracle, &oracle_text, needle, new).unwrap_err();
+        assert!(error.contains(why), "{needle} → {new}: {error}");
+    };
+    refused("id=\"select", "selectOne", "이미 'selectOne'");
+    refused("id=\"select", "find list", "글자·숫자·_만");
+    refused("id=\"select", "2list", "글자·숫자·_만");
+    refused("id=\"select", "", "글자·숫자·_만");
+    refused("FROM", "x", "문장 이름에서만");
+    let error = rename(&other, other_text, "refid=\"eg", "kr").unwrap_err();
+    assert!(error.contains("namespace가 아니라"), "{error}");
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn 화면의_요청_주소와_redirect에서_그_요청을_처리하는_컨트롤러로_이동한다() {
     use ferrite_lsp::features::{parse_locations, position_params};
 

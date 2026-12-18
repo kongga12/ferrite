@@ -10654,7 +10654,7 @@ third"
 
     #[test]
     #[ignore = "`cargo build -p ferrite-egov`로 만든 ferrite-egov-ls가 PATH에 있어야 한다"]
-    fn 내장_egov_서버로_매퍼_조각의_참조를_참조_창에_보인다() {
+    fn 내장_egov_서버로_매퍼_조각의_참조를_보이고_이름을_바꾼다() {
         assert!(ferrite_lsp::client::find_program("ferrite-egov-ls").is_some());
         let dir = real_path(&search_project("mapper-refs"));
         let mapper = dir.join("Member_SQL.xml");
@@ -10683,6 +10683,14 @@ third"
             .map(|i| i.target.range.start.line)
             .collect();
         assert_eq!(lines, [1, 3], "정의와 쓰는 자리");
+        // 같은 자리에서 이름을 바꾸면 두 곳을 한꺼번에 고친다(저장하지 않는다).
+        let app = harness.state_mut();
+        app.request_at_cursor(LspRequest::Rename("fields".to_owned()));
+        assert!(run_until_slow(&mut harness, |app| app.docs[0].is_dirty()));
+        let renamed = text.replace("\"cols\"", "\"fields\"");
+        assert_eq!(&*harness.state().docs[0].buffer.text(), renamed);
+        let status = &harness.state().status;
+        assert!(status.contains("파일 1개, 2곳"), "{status}");
         // 이름 밖에서는 "참조가 없다"고 하지 않는다.
         ask(&mut harness, 3, 6);
         assert!(run_until_slow(&mut harness, |app| app

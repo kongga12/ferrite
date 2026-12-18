@@ -59,9 +59,10 @@ fn restart_after(previous_crashes: usize, uptime: Duration) -> (usize, Option<Du
 /// 여러 서버에 보내 결과를 합치는 요청. 서버마다 아는 것이 달라 모두에게 묻는다
 /// (jdt.ls는 Java, lemminx는 XML 구조, egov 서버는 매퍼 XML ↔ Java). 구현도 jdt.ls는 구현 클래스를, egov
 /// 서버는 Mapper 인터페이스의 XML 문장을 안다.
-const FAN_OUT: [&str; 4] = [
+const FAN_OUT: [&str; 5] = [
     "textDocument/definition",
     REFERENCES,
+    RENAME,
     "textDocument/implementation",
     "textDocument/completion",
 ];
@@ -83,14 +84,15 @@ struct FanOut {
 /// 진단을 묻는 요청(LSP 3.17).
 const PULL_DIAGNOSTICS: &str = "textDocument/diagnostic";
 const REFERENCES: &str = "textDocument/references";
+const RENAME: &str = "textDocument/rename";
 const DOCUMENT_SYMBOL: &str = "textDocument/documentSymbol";
 const WORKSPACE_SYMBOL: &str = "workspace/symbol";
 const INLAY_HINT: &str = "textDocument/inlayHint";
 
-/// 이 언어의 문서에서 이 요청을 그 서버에 물을 것인가. egov 서버는 참조를 매퍼 XML에서만 안다. Java·JSP에서도 물으면
-/// 그 언어의 서버가 없을 때 "참조가 없다"고 틀리게 답한다.
+/// 이 언어의 문서에서 이 요청을 그 서버에 물을 것인가. egov 서버는 참조와 이름 바꾸기를 매퍼 XML에서만 안다.
+/// Java·JSP에서도 물으면 그 언어의 서버가 없을 때 "참조가 없다"고 틀리게 답한다.
 fn asks(server: &str, method: &str, lang: Lang) -> bool {
-    server != "ferrite-egov" || method != REFERENCES || lang == Lang::Xml
+    server != "ferrite-egov" || ![REFERENCES, RENAME].contains(&method) || lang == Lang::Xml
 }
 
 fn supports(lsp: &LanguageServer, method: &str) -> bool {
@@ -118,7 +120,7 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
             .call_hierarchy_provider
             .is_some_and(|p| !matches!(p, CallHierarchyServerCapability::Simple(false))),
         "textDocument/formatting" => on(c.document_formatting_provider),
-        "textDocument/rename" => on(c.rename_provider),
+        RENAME => on(c.rename_provider),
         "textDocument/codeAction" | "codeAction/resolve" => c
             .code_action_provider
             .is_some_and(|p| !matches!(p, CodeActionProviderCapability::Simple(false))),
@@ -166,6 +168,13 @@ fn merge_completions(results: &[Value]) -> Value {
         }
     }
     json!({ "isIncomplete": incomplete, "items": items })
+}
+
+/// 이름 바꾸기 응답들(WorkspaceEdit, null)에서 고칠 것이 있는 첫 응답. 이름마다 아는 서버가 하나다(XML은 매퍼의 id를
+/// egov 서버가, 태그를 lemminx가 안다).
+fn first_rename(results: &[Value]) -> Value {
+    let edits = |r: &&Value| parse_workspace_edit(r).iter().any(|f| !f.edits.is_empty());
+    results.iter().find(edits).cloned().unwrap_or(Value::Null)
 }
 
 /// 서버가 연달아 죽은 횟수와 다시 띄울 시각.
@@ -1289,7 +1298,10 @@ impl LspHub {
                     group.waiting.remove(&(name, id));
                     match result {
                         Ok(value) => group.results.push(value),
-                        Err(e) if group.primary == (name, id) => group.error = Some(e),
+                        // 매퍼 이름을 못 바꾸는 까닭은 보조 서버(egov)가 안다.
+                        Err(e) if group.primary == (name, id) || group.method == RENAME => {
+                            group.error = Some(e)
+                        }
                         Err(_) => {}
                     }
                     if group.waiting.is_empty() {
@@ -1298,6 +1310,10 @@ impl LspHub {
                             let merged = merge_completions(&group.results);
                             let empty = merged["items"].as_array().is_some_and(Vec::is_empty);
                             (merged, empty)
+                        } else if group.method == RENAME {
+                            let edit = first_rename(&group.results);
+                            let empty = edit.is_null();
+                            (edit, empty)
                         } else {
                             let merged = merge_locations(&group.results);
                             let empty = merged.as_array().is_some_and(Vec::is_empty);
@@ -1467,7 +1483,9 @@ mod tests {
         assert!(asks("ferrite-egov", "textDocument/definition", Lang::Java));
         assert!(asks("jdtls", REFERENCES, Lang::Java));
         // lemminx가 있어도 egov 서버에 함께 묻는다.
-        assert!(FAN_OUT.contains(&REFERENCES));
+        assert!(FAN_OUT.contains(&REFERENCES) && FAN_OUT.contains(&RENAME));
+        assert!(asks("ferrite-egov", RENAME, Lang::Xml));
+        assert!(!asks("ferrite-egov", RENAME, Lang::Java));
     }
 
     #[test]
@@ -1627,6 +1645,20 @@ mod tests {
             ]),
             "LocationLink는 선택 범위로, 같은 위치는 한 번만"
         );
+    }
+
+    #[test]
+    fn 이름_바꾸기는_고칠_것이_있는_첫_응답을_쓴다() {
+        let edit = json!({ "changes": { "file:///a/Member_SQL.xml": [{
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+            "newText": "x",
+        }] } });
+        let none = json!({ "changes": {} });
+        assert_eq!(
+            first_rename(&[Value::Null, none.clone(), edit.clone()]),
+            edit
+        );
+        assert_eq!(first_rename(&[none]), Value::Null);
     }
 
     #[test]
