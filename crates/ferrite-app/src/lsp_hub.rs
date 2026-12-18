@@ -140,7 +140,8 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
 }
 
 /// 위치 응답들(Location, Location[], LocationLink[], null)을 Location 배열 하나로 합친다.
-/// LocationLink는 대상의 선택 범위를 쓴다. 같은 위치는 한 번만 둔다.
+/// LocationLink는 대상의 선택 범위를 쓴다. 시작이 같으면 같은 자리로 보고 앞의 것만 둔다: 메서드 호출의 참조를 jdt.ls는
+/// 괄호까지(`selectList()`), egov 서버는 이름만 준다.
 fn merge_locations(results: &[Value]) -> Value {
     let mut merged: Vec<Value> = Vec::new();
     let items = results.iter().flat_map(|r| match r {
@@ -153,7 +154,10 @@ fn merge_locations(results: &[Value]) -> Value {
             Some(uri) => json!({ "uri": uri, "range": item["targetSelectionRange"] }),
             None => item,
         };
-        if !merged.contains(&location) {
+        let same = |known: &Value| {
+            known["uri"] == location["uri"] && known["range"]["start"] == location["range"]["start"]
+        };
+        if !merged.iter().any(same) {
             merged.push(location);
         }
     }
@@ -1699,7 +1703,7 @@ mod tests {
         let jdt = json!({ "uri": "file:///a/Sample.java", "range": range(3) });
         let egov = json!([
             { "targetUri": "file:///a/Sample_SQL.xml", "targetRange": range(0), "targetSelectionRange": range(1) },
-            { "uri": "file:///a/Sample.java", "range": range(3) },
+            { "uri": "file:///a/Sample.java", "range": { "start": range(3)["start"], "end": range(4)["end"] } },
         ]);
         let merged = merge_locations(&[jdt, Value::Null, egov]);
         assert_eq!(
@@ -1708,7 +1712,7 @@ mod tests {
                 { "uri": "file:///a/Sample.java", "range": range(3) },
                 { "uri": "file:///a/Sample_SQL.xml", "range": range(1) },
             ]),
-            "LocationLink는 선택 범위로, 같은 위치는 한 번만"
+            "LocationLink는 선택 범위로, 시작이 같은 위치는 앞의 것만"
         );
     }
 
