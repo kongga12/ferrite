@@ -1,5 +1,6 @@
 //! 파일로 이동(Ctrl+P). 프로젝트 파일 이름을 퍼지 검색해 연다. 파일 목록은 창을 열 때마다 별도
 //! 스레드에서 다시 만들고(파일 감시는 열린 폴더만 보므로), 그동안은 이전 목록으로 찾는다.
+//! 최근 파일(Ctrl+E)도 같은 창에 본 차례대로 보인다.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -15,6 +16,8 @@ const SHOWN: usize = 50;
 #[derive(Default)]
 pub struct QuickOpen {
     open: bool,
+    /// 프로젝트의 파일이 아니라 최근에 본 파일을 보인다.
+    recent: bool,
     root: Option<PathBuf>,
     query: String,
     files: Vec<String>,
@@ -26,7 +29,7 @@ pub struct QuickOpen {
 
 impl QuickOpen {
     pub fn show(&mut self, root: &Path, ctx: &egui::Context) {
-        if self.root.as_deref() != Some(root) {
+        if self.root.as_deref() != Some(root) || std::mem::take(&mut self.recent) {
             self.root = Some(root.to_path_buf());
             self.files.clear();
         }
@@ -43,8 +46,44 @@ impl QuickOpen {
         self.refresh();
     }
 
+    /// 최근에 본 파일(절대 경로, 본 차례)을 보인다. 맨 앞은 지금 보는 파일이라 그다음 것을 골라 둔다: 열고 바로
+    /// Enter를 누르면 바로 앞에 본 파일로 간다.
+    pub fn show_recent(&mut self, root: &Path, files: &[PathBuf]) {
+        let shown = |path: &PathBuf| {
+            // 프로젝트 밖의 파일은 절대 경로 그대로다(`root.join`이 그대로 돌려준다).
+            let path = path.strip_prefix(root).unwrap_or(path);
+            path.to_string_lossy().replace('\\', "/")
+        };
+        self.files = files.iter().map(shown).collect();
+        self.root = Some(root.to_path_buf());
+        self.listing = None;
+        self.recent = true;
+        self.open = true;
+        self.focus = true;
+        self.query.clear();
+        self.refresh();
+        self.selected = 1.min(self.matches.len().saturating_sub(1));
+    }
+
+    /// 보이는 파일들(차례대로)과 고른 것.
+    #[cfg(test)]
+    pub fn shown(&self) -> (Vec<&str>, usize) {
+        let files = self.matches.iter().map(|m| self.files[m.index].as_str());
+        (files.collect(), self.selected)
+    }
+
     fn refresh(&mut self) {
-        self.matches = project_search::fuzzy_files(&self.files, &self.query, SHOWN);
+        self.matches = match self.recent && self.query.is_empty() {
+            // 퍼지 검색은 점수가 같으면 짧은 이름을 앞에 둔다. 글자가 없으면 본 차례를 지킨다.
+            true => (0..self.files.len())
+                .map(|index| FileMatch {
+                    index,
+                    positions: Vec::new(),
+                    score: 0,
+                })
+                .collect(),
+            false => project_search::fuzzy_files(&self.files, &self.query, SHOWN),
+        };
         self.selected = 0;
     }
 
@@ -75,7 +114,12 @@ impl QuickOpen {
         }
         let mut chosen = enter.then_some(self.selected);
         let mut open = !escape;
-        egui::Window::new("파일로 이동")
+        let title = match self.recent {
+            true => "최근 파일",
+            false => "파일로 이동",
+        };
+        egui::Window::new(title)
+            .id(egui::Id::unique("quick_open"))
             .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
             .collapsible(false)
             .resizable(false)
@@ -95,8 +139,7 @@ impl QuickOpen {
                         field.request_focus();
                     }
                     if field.changed() {
-                        self.matches = project_search::fuzzy_files(&self.files, &self.query, SHOWN);
-                        self.selected = 0;
+                        self.refresh();
                     }
                 });
                 if self.listing.is_some() {

@@ -39,6 +39,7 @@ pub enum Command {
     FindInFiles,
     Todo,
     QuickOpen,
+    RecentFiles,
     SymbolSearch,
     Outline,
     Terminal,
@@ -286,6 +287,14 @@ const TABLE: &[Row] = &[
         "파일로 이동",
         &["Ctrl+P"],
         &["Ctrl+Shift+R"],
+    ),
+    // Eclipse의 Ctrl+E도 열린 에디터 목록이다.
+    (
+        Command::RecentFiles,
+        "search.recentFiles",
+        "최근 파일",
+        &["Ctrl+E"],
+        &["Ctrl+E"],
     ),
     (
         Command::SymbolSearch,
