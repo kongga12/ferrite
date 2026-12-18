@@ -59,8 +59,9 @@ fn restart_after(previous_crashes: usize, uptime: Duration) -> (usize, Option<Du
 /// 여러 서버에 보내 결과를 합치는 요청. 서버마다 아는 것이 달라 모두에게 묻는다
 /// (jdt.ls는 Java, lemminx는 XML 구조, egov 서버는 매퍼 XML ↔ Java). 구현도 jdt.ls는 구현 클래스를, egov
 /// 서버는 Mapper 인터페이스의 XML 문장을 안다.
-const FAN_OUT: [&str; 3] = [
+const FAN_OUT: [&str; 4] = [
     "textDocument/definition",
+    REFERENCES,
     "textDocument/implementation",
     "textDocument/completion",
 ];
@@ -81,9 +82,16 @@ struct FanOut {
 /// 이 서버가 이 요청을 처리한다고 알렸는가.
 /// 진단을 묻는 요청(LSP 3.17).
 const PULL_DIAGNOSTICS: &str = "textDocument/diagnostic";
+const REFERENCES: &str = "textDocument/references";
 const DOCUMENT_SYMBOL: &str = "textDocument/documentSymbol";
 const WORKSPACE_SYMBOL: &str = "workspace/symbol";
 const INLAY_HINT: &str = "textDocument/inlayHint";
+
+/// 이 언어의 문서에서 이 요청을 그 서버에 물을 것인가. egov 서버는 참조를 매퍼 XML에서만 안다. Java·JSP에서도 물으면
+/// 그 언어의 서버가 없을 때 "참조가 없다"고 틀리게 답한다.
+fn asks(server: &str, method: &str, lang: Lang) -> bool {
+    server != "ferrite-egov" || method != REFERENCES || lang == Lang::Xml
+}
 
 fn supports(lsp: &LanguageServer, method: &str) -> bool {
     let Some(c) = lsp.capabilities() else {
@@ -105,7 +113,7 @@ fn supports(lsp: &LanguageServer, method: &str) -> bool {
         DOCUMENT_SYMBOL => on(c.document_symbol_provider),
         WORKSPACE_SYMBOL => on(c.workspace_symbol_provider),
         INLAY_HINT => on(c.inlay_hint_provider),
-        "textDocument/references" => on(c.references_provider),
+        REFERENCES => on(c.references_provider),
         "textDocument/prepareCallHierarchy" => c
             .call_hierarchy_provider
             .is_some_and(|p| !matches!(p, CallHierarchyServerCapability::Simple(false))),
@@ -940,6 +948,7 @@ impl LspHub {
         // 이 요청을 처리한다고 알린 준비된 서버들(목록 순서). 첫 서버가 주 서버다.
         let ready: Vec<&'static str> = catalog::servers_for(language_id(lang, path))
             .map(|spec| spec.name)
+            .filter(|name| asks(name, method, lang))
             .filter(|name| {
                 self.servers.get(name).is_some_and(|s| {
                     s.opened.contains_key(path)
@@ -1449,6 +1458,17 @@ fn notification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egov_서버에는_매퍼_xml에서만_참조를_묻는다() {
+        assert!(asks("ferrite-egov", REFERENCES, Lang::Xml));
+        assert!(!asks("ferrite-egov", REFERENCES, Lang::Java));
+        assert!(!asks("ferrite-egov", REFERENCES, Lang::Jsp));
+        assert!(asks("ferrite-egov", "textDocument/definition", Lang::Java));
+        assert!(asks("jdtls", REFERENCES, Lang::Java));
+        // lemminx가 있어도 egov 서버에 함께 묻는다.
+        assert!(FAN_OUT.contains(&REFERENCES));
+    }
 
     #[test]
     fn 진행_알림으로_하는_일을_따라간다() {
