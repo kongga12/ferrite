@@ -8345,8 +8345,8 @@ mod tests {
         // 그 인코딩으로 쓸 수 없는 글자가 있으면 저장하지 못한다.
         let i = edit(&mut harness, &failing, "é");
         harness.state_mut().docs[i].encoding = Encoding::Cp949;
-        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S);
-        harness.run();
+        // 화면을 그리면 늦게 온 파일 감시 알림("삭제되었습니다")이 상태 줄을 덮을 수 있어 바로 본다.
+        harness.state_mut().save_all();
         assert_eq!([disk(&a), disk(&b)], ["고침 처음\n", "고침 처음\n"]);
         assert_eq!(disk(&conflict), "밖에서\n", "밖에서 바뀐 것을 덮지 않는다");
         assert!(!removed.exists(), "지운 파일을 되살리지 않는다");
@@ -8359,6 +8359,11 @@ mod tests {
         for part in ["못씀.txt", "남긴 파일: 지움.txt, 충돌.txt"] {
             assert!(status.contains(part), "{status}");
         }
+        // 단축키로도 부른다.
+        edit(&mut harness, &a, "또 ");
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S);
+        harness.run();
+        assert!(disk(&a).contains("또 "));
         // 남은 것이 없으면 그렇게 알린다.
         let app = harness.state_mut();
         app.docs.retain(|d| !d.is_dirty());
