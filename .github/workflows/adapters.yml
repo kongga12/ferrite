@@ -155,7 +155,7 @@ jobs:
           export PATH="$PWD/target/debug:$PATH"
           cd crates/ferrite-app
           # jdtls로_…는 jdt.ls의 호출 계층(주입·인터페이스를 거쳐 매퍼 SQL까지)과 인레이 힌트(디버그 어댑터는 쓰지 않는다).
-          for name in codelldb로 java를_f5로 jdtls로_controller jdtls로_주입과; do
+          for name in codelldb로 java를_f5로 jdtls로_controller jdtls로_주입과 내장_egov_서버로; do
             env -u CARGO_PROFILE_DEV_DEBUG "$bin" "$name" --ignored --nocapture | tee app.log
             # 이름이 바뀌어 아무것도 돌지 않으면 실패로 본다.
             grep -q "1 passed" app.log

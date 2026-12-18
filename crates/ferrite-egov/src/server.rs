@@ -152,6 +152,25 @@ fn call_item(
     )
 }
 
+/// 파일마다 `find`를 돌려 찾은 것을 파일 순서대로 모은다. 값의 대부분이 파일을 여는 시간이라(백신이 처음 보는
+/// 파일은 10ms가 넘는다) 나눠 읽는다.
+fn in_parallel<T: Send>(
+    files: &[PathBuf],
+    find: &(impl Fn(&PathBuf) -> Option<T> + Sync),
+) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = files
+            .chunks(files.len().div_ceil(threads).max(1))
+            .map(|part| scope.spawn(move || part.iter().filter_map(find).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| part.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 fn is_java(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("java"))
@@ -239,6 +258,8 @@ impl Server {
                         "implementationProvider": true,
                         // 매퍼 XML 문장과 그것을 부르는 Java 메서드 사이만 안다. Java끼리는 jdt.ls가 잇는다.
                         "callHierarchyProvider": true,
+                        // 매퍼 XML의 이름(조각·resultMap·문장)만 안다.
+                        "referencesProvider": true,
                         "completionProvider": { "triggerCharacters": ["{", "#", "\"", "."] },
                         // 컨트롤러의 요청 매핑(엔드포인트). Spring Boot LS가 없는 egov 3.x 프로젝트용이다.
                         "workspaceSymbolProvider": true,
@@ -252,6 +273,14 @@ impl Server {
             "textDocument/implementation" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.implementation(params) })
             }
+            "textDocument/references" => match self.references(params) {
+                Some(found) => json!({ "jsonrpc": "2.0", "id": id, "result": found }),
+                // 아는 이름이 아니다. 빈 목록으로 답하면 "참조가 없다"는 틀린 말이 된다.
+                None => json!({ "jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32803,
+                    "message": "매퍼 XML의 <sql>·<resultMap>·문장 이름에서만 참조를 찾습니다",
+                } }),
+            },
             "textDocument/prepareCallHierarchy" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": self.prepare_calls(params) })
             }
@@ -717,18 +746,7 @@ impl Server {
             let from: Vec<_> = used.iter().map(|r| lsp_range(&rope, r)).collect();
             Some(json!({ "from": item, "fromRanges": from }))
         };
-        // 값의 대부분이 파일을 여는 시간이라(백신이 처음 보는 파일은 10ms가 넘는다) 나눠 읽는다.
-        let threads = std::thread::available_parallelism().map_or(4, usize::from);
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = pages
-                .chunks(pages.len().div_ceil(threads).max(1))
-                .map(|part| scope.spawn(move || part.iter().filter_map(page).collect::<Vec<_>>()))
-                .collect();
-            parts
-                .into_iter()
-                .flat_map(|part| part.join().unwrap_or_default())
-                .collect()
-        })
+        in_parallel(pages, page)
     }
 
     /// 웹 루트와 Spring Boot의 정적 파일 폴더 아래의 화면과 스크립트(경로 순).
@@ -781,6 +799,98 @@ impl Server {
             .get(path)
             .cloned()
             .unwrap_or_else(|| Rope::from_str(&read_text(path).unwrap_or_default()))
+    }
+
+    /// 커서의 매퍼 이름(`<sql>`·`<resultMap>`·문장의 id, 또는 그것을 가리키는 `refid` 등)이 나오는 자리: 정의,
+    /// 매퍼 XML들의 참조, 문장이면 Java의 Mapper 메서드(선언·호출)와 문자열 id. 이름 위가 아니면 None.
+    fn references(&self, params: &Value) -> Option<Value> {
+        let path = document_path(params)?;
+        let position = serde_json::from_value::<Position>(params["position"].clone()).ok()?;
+        let mapper = self.index.mappers.get(&path)?;
+        let rope = self.rope(&path);
+        let offset = rope.char_to_byte(from_lsp(&rope, position, ENCODING));
+        let within = |range: &Range<usize>| range.start <= offset && offset <= range.end;
+        // (정의의 파일, 정의). 같은 namespace가 여러 파일이면 여럿일 수 있다.
+        let defs: Vec<(&PathBuf, &mapper::Def)> =
+            match mapper.refs.iter().find(|r| within(&r.range)) {
+                Some(reference) => self
+                    .index
+                    .targets(mapper, reference)
+                    .into_iter()
+                    .map(|(file, def)| (file.unwrap_or(&path), def))
+                    .collect(),
+                None => vec![(&path, mapper.defs.iter().find(|d| within(&d.range))?)],
+            };
+        let mut found: Vec<(PathBuf, Range<usize>)> = defs
+            .iter()
+            .map(|(file, def)| ((*file).clone(), def.range.clone()))
+            .collect();
+        let mut mappers: Vec<_> = self.index.mappers.iter().collect();
+        mappers.sort_by_key(|(file, _)| *file);
+        for (file, mapper) in mappers {
+            for reference in &mapper.refs {
+                // 이름이 다르면 찾아보지 않는다(참조 이름은 id 또는 `namespace.id`다).
+                let named = |d: &mapper::Def| {
+                    d.kind == reference.kind && reference.name.ends_with(d.id.as_str())
+                };
+                if !defs.iter().any(|(_, d)| named(d)) {
+                    continue;
+                }
+                let targets = self.index.targets(mapper, reference);
+                let same = |(target, def): &mapper::Found<'_>| {
+                    defs.contains(&(target.unwrap_or(file), *def))
+                };
+                if targets.iter().any(same) {
+                    found.push((file.clone(), reference.range.clone()));
+                }
+            }
+        }
+        let mut sources: Vec<PathBuf> = self.java.keys().cloned().collect();
+        sources.sort();
+        for (file, def) in defs.iter().filter(|(_, d)| d.kind == Kind::Statement) {
+            let namespace = self.index.mappers.get(*file)?.namespace.as_deref();
+            let interface = namespace.and_then(|n| n.rsplit('.').next());
+            let here = ((*file).clone(), def.range.clone());
+            let uses = in_parallel(&sources, &|source| {
+                let text = match self.open.get(source) {
+                    Some(rope) => rope.to_string(),
+                    None => read_text(source)?,
+                };
+                let ranges = self.statement_uses(&text, &def.id, interface, &here);
+                (!ranges.is_empty()).then(|| (source.clone(), ranges))
+            });
+            for (source, ranges) in uses {
+                found.extend(ranges.into_iter().map(|range| (source.clone(), range)));
+            }
+        }
+        Some(self.locations(found))
+    }
+
+    /// Java 글에서 이 매퍼 문장(`here`)을 부르는 이름: Mapper 메서드의 선언·호출과 문자열 id의 끝 이름.
+    /// `interface`는 namespace의 짧은 이름이다.
+    fn statement_uses(
+        &self,
+        text: &str,
+        id: &str,
+        interface: Option<&str>,
+        here: &(PathBuf, Range<usize>),
+    ) -> Vec<Range<usize>> {
+        if id.is_empty() {
+            return Vec::new();
+        }
+        let typed = interface.is_some_and(|name| text.contains(name));
+        text.match_indices(id)
+            .map(|(at, _)| at..at + id.len())
+            .filter(|range| {
+                // 자리마다 파일을 다시 분석하므로, 메서드 이름이나 문자열의 끝이 아니면 먼저 거른다.
+                let rest = &text[range.end..];
+                rest.starts_with('"') || (typed && rest.trim_start().starts_with('('))
+            })
+            .filter(|range| {
+                let target = java::target_at(text, range.start);
+                self.statements(target).contains(here)
+            })
+            .collect()
     }
 
     /// 커서를 품은 매퍼 XML 문장(`<select>` 등의 안 어디든). Java는 jdt.ls가 답한다.

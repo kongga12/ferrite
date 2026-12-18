@@ -122,12 +122,20 @@ fn 매퍼를_열면_sql_injection과_참조_진단을_보내고_고치면_지운
 
 /// 요청의 응답이 올 때까지 기다린다(그사이 온 진단은 버린다).
 fn response(lsp: &LanguageServer, id: i64) -> serde_json::Value {
+    answer(lsp, id).unwrap_or_else(|e| panic!("오류 응답: {}", e.message))
+}
+
+/// `response`와 같고, 오류 응답이면 그 오류를 돌려준다.
+fn answer(
+    lsp: &LanguageServer,
+    id: i64,
+) -> Result<serde_json::Value, ferrite_lsp::client::RpcError> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         for event in lsp.poll_events() {
             match event {
                 ServerEvent::Response { id: got, result } if got == id => {
-                    return result.unwrap_or_else(|e| panic!("오류 응답: {}", e.message));
+                    return result;
                 }
                 ServerEvent::Exited(reason) => panic!("서버가 끝남: {reason}"),
                 _ => {}
@@ -1099,6 +1107,114 @@ fn 매퍼_문장과_그것을_부르는_java_메서드를_호출_계층으로_�
     );
     // 문장 밖(namespace)은 고를 것이 없다.
     assert!(prepare(&mut lsp, &mapper_xml, mapper_text, "egov.member").is_empty());
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 매퍼의_조각과_resultmap과_문장을_쓰는_자리를_찾는다() {
+    use ferrite_lsp::features::{parse_locations, references_params};
+
+    let root = project("refs");
+    let java_dir = root.join("src/main/java/egov/member");
+    fs::create_dir_all(&java_dir).unwrap();
+    let mappers = root.join("src/main/resources/mapper");
+    let mapper_xml = mappers.join("Member_SQL.xml");
+    let mapper_text = "<mapper namespace=\"egov.member.MemberMapper\">\n  <sql id=\"columns\">ID, 이름</sql>\n  <resultMap id=\"member\" type=\"map\"/>\n  <select id=\"selectList\" resultMap=\"member\">\n    SELECT /* 회원 */ <include refid=\"columns\"/> FROM TB_MEMBER\n  </select>\n  <resultMap id=\"detail\" extends=\"member\" type=\"map\"/>\n</mapper>\n";
+    fs::write(&mapper_xml, mapper_text).unwrap();
+    // 다른 매퍼에서 namespace로 쓴다. 제 것인 같은 이름의 조각은 다른 것이다.
+    fs::write(
+        mappers.join("Other_SQL.xml"),
+        "<mapper namespace=\"egov.member.OtherMapper\">\n  <sql id=\"columns\">NO</sql>\n  <select id=\"selectList\">\n    SELECT <include refid=\"columns\"/>,\n      <include refid=\"egov.member.MemberMapper.columns\"/>\n  </select>\n</mapper>\n",
+    )
+    .unwrap();
+    for name in ["MemberMapper", "OtherMapper"] {
+        fs::write(
+            java_dir.join(format!("{name}.java")),
+            format!("package egov.member;\n\npublic interface {name} {{\n    List<?> selectList();\n}}\n"),
+        )
+        .unwrap();
+    }
+    // 같은 이름의 메서드라도 받는 변수의 타입이 다르면 다른 문장이다.
+    fs::write(
+        java_dir.join("MemberService.java"),
+        "package egov.member;\n\npublic class MemberService {\n    private MemberMapper memberMapper;\n    private OtherMapper otherMapper;\n\n    void run() {\n        memberMapper.selectList();\n        otherMapper.selectList();\n        this.selectList();\n        list(\"egov.member.MemberMapper.selectList\");\n        list(\"egov.member.OtherMapper.selectList\");\n    }\n}\n",
+    )
+    .unwrap();
+
+    // DAO 방식(iBatis): 문자열 전체가 id다.
+    let dao_xml = mappers.join("Dao_SQL.xml");
+    let dao_text = "<sqlMap namespace=\"Dao\">\n  <select id=\"Dao.count\">SELECT 1 FROM DUAL</select>\n</sqlMap>\n";
+    fs::write(&dao_xml, dao_text).unwrap();
+    fs::write(
+        java_dir.join("Dao.java"),
+        "package egov.member;\n\npublic class Dao {\n    int count() {\n        return select(\"Dao.count\");\n    }\n}\n",
+    )
+    .unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&mapper_xml, "xml", 1, mapper_text);
+    let mut references_in = |path: &std::path::Path, mapper_text: &str, needle: &str| {
+        let rope = Rope::from_str(mapper_text);
+        let char_idx =
+            rope.byte_to_char(mapper_text.find(needle).unwrap()) + needle.chars().count();
+        let params = references_params(path, &rope, char_idx, encoding).unwrap();
+        let id = lsp.request("textDocument/references", params);
+        let found = answer(&lsp, id).map_err(|e| e.message)?;
+        let place = |t: &ferrite_lsp::features::Target| {
+            let name = t.path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, t.range.start.line + 1, t.range.start.character)
+        };
+        Ok::<_, String>(
+            parse_locations(&found)
+                .iter()
+                .map(place)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut references = |needle: &str| references_in(&mapper_xml, mapper_text, needle);
+    let at = |file: &str, line: u32, column: u32| (file.to_owned(), line, column);
+    let columns = vec![
+        at("Member_SQL.xml", 2, 11),
+        at("Member_SQL.xml", 5, 36),
+        at("Other_SQL.xml", 5, 22),
+    ];
+    assert_eq!(references("id=\"col"), Ok(columns.clone()), "정의에서");
+    assert_eq!(
+        references("refid=\"col"),
+        Ok(columns),
+        "쓰는 자리에서도 같다"
+    );
+    assert_eq!(
+        references("id=\"mem"),
+        Ok(vec![
+            at("Member_SQL.xml", 3, 17),
+            at("Member_SQL.xml", 4, 37),
+            at("Member_SQL.xml", 7, 34),
+        ])
+    );
+    assert_eq!(
+        references("id=\"select"),
+        Ok(vec![
+            at("Member_SQL.xml", 4, 14),
+            at("MemberMapper.java", 4, 12),
+            at("MemberService.java", 8, 21),
+            at("MemberService.java", 11, 39),
+        ]),
+        "문장은 Mapper 메서드의 선언·호출과 문자열 id"
+    );
+    // 이름 밖에서는 참조가 없다고 하지 않고 무엇을 찾는지 알린다.
+    let error = references("FROM TB").unwrap_err();
+    assert!(error.contains("문장 이름"), "{error}");
+    assert_eq!(
+        references_in(&dao_xml, dao_text, "id=\"Dao"),
+        Ok(vec![at("Dao_SQL.xml", 2, 14), at("Dao.java", 5, 23)])
+    );
     drop(lsp);
     let _ = fs::remove_dir_all(&root);
 }

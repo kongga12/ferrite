@@ -10653,6 +10653,51 @@ third"
     }
 
     #[test]
+    #[ignore = "`cargo build -p ferrite-egov`로 만든 ferrite-egov-ls가 PATH에 있어야 한다"]
+    fn 내장_egov_서버로_매퍼_조각의_참조를_참조_창에_보인다() {
+        assert!(ferrite_lsp::client::find_program("ferrite-egov-ls").is_some());
+        let dir = real_path(&search_project("mapper-refs"));
+        let mapper = dir.join("Member_SQL.xml");
+        let text = "<mapper namespace=\"demo.MemberMapper\">\n  <sql id=\"cols\">ID</sql>\n  <select id=\"list\">\n    SELECT <include refid=\"cols\"/> FROM T\n  </select>\n</mapper>\n";
+        fs::write(&mapper, text).unwrap();
+        let java = dir.join("MemberDAO.java");
+        fs::write(&java, "class MemberDAO {\n}\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(mapper.clone());
+        assert!(run_until_slow(&mut harness, |app| app.hub.is_ready(EGOV)));
+        let ask = |h: &mut Harness<'_, FerriteApp>, line: usize, column: usize| {
+            let app = h.state_mut();
+            let buffer = &mut app.docs[app.active.unwrap()].buffer;
+            buffer.move_to(buffer.line_start(line) + column, false);
+            app.request_at_cursor(LspRequest::References);
+        };
+        ask(&mut harness, 1, 12);
+        assert!(run_until_slow(&mut harness, |app| app.references.is_some()));
+        let list = harness.state().references.as_ref().unwrap();
+        let lines: Vec<u32> = list
+            .items
+            .iter()
+            .map(|i| i.target.range.start.line)
+            .collect();
+        assert_eq!(lines, [1, 3], "정의와 쓰는 자리");
+        // 이름 밖에서는 "참조가 없다"고 하지 않는다.
+        ask(&mut harness, 3, 6);
+        assert!(run_until_slow(&mut harness, |app| app
+            .status
+            .contains("문장 이름에서만")));
+        // Java는 묻지 않는다(jdt.ls가 없으면 참조를 다 알 수 없다).
+        harness.state_mut().open_file(java);
+        harness.run_ok();
+        ask(&mut harness, 0, 8);
+        assert_eq!(harness.state().status, "언어 서버가 준비되지 않았습니다");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     #[ignore = "jdt.ls(약 53MB)를 받는다(이 앱이 설치한 것이 있으면 그것을 쓴다). Java 21 이상이 필요하다"]
     fn jdtls로_주입과_인터페이스를_거친_호출을_화면에서_매퍼_sql까지_잇는다() {
         // egov 모양: Controller → Service(인터페이스) → ServiceImpl → Mapper(인터페이스). 필드는 주입이라 값을
