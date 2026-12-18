@@ -543,6 +543,11 @@ impl Document {
         Ok(())
     }
 
+    /// 묻지 않고 저장해도 남의 것을 덮지 않는가: 밖에서 바뀌어 충돌 중이거나 고치는 사이 지워진 파일이 아니다.
+    fn safe_to_write(&self) -> bool {
+        !self.external_change && self.path.is_file()
+    }
+
     fn save(&mut self) -> Result<(), TextFileError> {
         // EditorConfig의 끝 공백·마지막 줄바꿈을 버퍼에 고쳐 저장한다(실행 취소할 수 있다). 다른 이름으로
         // 저장했거나 .editorconfig가 바뀌었을 수 있어 다시 읽는다. 노트북은 Jupyter가 쓴 모양을 지킨다.
@@ -1506,15 +1511,42 @@ impl FerriteApp {
             .filter(|&i| {
                 let doc = &self.docs[i];
                 doc.is_dirty()
-                    && !doc.external_change
-                    // 고치는 사이 밖에서 지운 파일은 되살리지 않는다.
-                    && doc.path.is_file()
+                    && doc.safe_to_write()
                     && (blurred || left.as_ref() == Some(&doc.path))
             })
             .collect();
         for i in targets {
             self.save(i);
         }
+    }
+
+    /// 고친 파일을 모두 저장한다. 밖에서 바뀌거나 지워진 파일은 남기고 알린다(하나씩 저장하면 덮는다).
+    fn save_all(&mut self) {
+        let (targets, skipped): (Vec<usize>, Vec<usize>) = (0..self.docs.len())
+            .filter(|&i| self.docs[i].is_dirty())
+            .partition(|&i| self.docs[i].safe_to_write());
+        let mut saved = 0;
+        let mut notes = Vec::new();
+        for i in targets {
+            match self.save(i) {
+                true => saved += 1,
+                false => notes.push(self.status.clone()),
+            }
+        }
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped.iter().map(|&i| self.docs[i].name()).collect();
+            notes.push(format!(
+                "밖에서 바뀌거나 지워져 남긴 파일: {}",
+                names.join(", ")
+            ));
+        }
+        if saved > 0 {
+            notes.insert(0, format!("파일 {saved}개를 저장했습니다"));
+        }
+        self.status = match notes.is_empty() {
+            true => "저장할 파일이 없습니다".into(),
+            false => notes.join(" · "),
+        };
     }
 
     /// 저장 성공 여부를 돌려준다. 실패 사유는 상태바에 표시한다.
@@ -1866,6 +1898,7 @@ impl FerriteApp {
                     self.save_as_dialog(i);
                 }
             }
+            Command::SaveAll => self.save_all(),
             Command::CloseTab => {
                 if let Some(i) = self.active {
                     self.request_close_tab(i);
@@ -3920,6 +3953,13 @@ impl FerriteApp {
                     {
                         ui.close();
                         self.save_as_dialog(i);
+                    }
+                    let save_all = egui::Button::new("모두 저장")
+                        .shortcut_text(self.keys.text(&ctx, Command::SaveAll));
+                    let dirty = self.docs.iter().any(Document::is_dirty);
+                    if ui.add_enabled(dirty, save_all).clicked() {
+                        ui.close();
+                        self.save_all();
                     }
                     let close = egui::Button::new("탭 닫기")
                         .shortcut_text(self.keys.text(&ctx, Command::CloseTab));
@@ -8201,6 +8241,68 @@ mod tests {
         harness.event(egui::Event::WindowFocused(false));
         harness.run();
         assert!(!a.exists());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 모두_저장은_고친_파일을_저장하고_밖에서_바뀐_파일은_남겨_알린다() {
+        let dir = real_path(&search_project("save-all"));
+        let names = [
+            "a.txt",
+            "b.txt",
+            "충돌.txt",
+            "지움.txt",
+            "못씀.txt",
+            "그대로.txt",
+        ];
+        let [a, b, conflict, removed, failing, clean] = names.map(|n| dir.join(n));
+        for name in names {
+            fs::write(dir.join(name), "처음\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run();
+        let edit = |harness: &mut Harness<'_, FerriteApp>, path: &Path, text: &str| {
+            let app = harness.state_mut();
+            app.open_file(path.to_path_buf());
+            let i = app.active.unwrap();
+            app.docs[i].buffer.insert(text, Instant::now());
+            i
+        };
+        let disk = |path: &Path| fs::read_to_string(path).unwrap();
+        harness.state_mut().open_file(clean);
+        for path in [&a, &b, &removed] {
+            edit(&mut harness, path, "고침 ");
+        }
+        fs::remove_file(&removed).unwrap();
+        let i = edit(&mut harness, &conflict, "고침 ");
+        fs::write(&conflict, "밖에서\n").unwrap();
+        harness.state_mut().docs[i].on_disk_changed(Indent::Spaces(4));
+        // 그 인코딩으로 쓸 수 없는 글자가 있으면 저장하지 못한다.
+        let i = edit(&mut harness, &failing, "é");
+        harness.state_mut().docs[i].encoding = Encoding::Cp949;
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S);
+        harness.run();
+        assert_eq!([disk(&a), disk(&b)], ["고침 처음\n", "고침 처음\n"]);
+        assert_eq!(disk(&conflict), "밖에서\n", "밖에서 바뀐 것을 덮지 않는다");
+        assert!(!removed.exists(), "지운 파일을 되살리지 않는다");
+        assert_eq!(disk(&failing), "처음\n");
+        let status = &harness.state().status;
+        assert!(
+            status.starts_with("파일 2개를 저장했습니다 · 저장 실패: "),
+            "{status}"
+        );
+        for part in ["못씀.txt", "남긴 파일: 지움.txt, 충돌.txt"] {
+            assert!(status.contains(part), "{status}");
+        }
+        // 남은 것이 없으면 그렇게 알린다.
+        let app = harness.state_mut();
+        app.docs.retain(|d| !d.is_dirty());
+        app.active = Some(0);
+        app.save_all();
+        assert_eq!(app.status, "저장할 파일이 없습니다");
         drop(harness);
         remove_project(&dir);
     }
