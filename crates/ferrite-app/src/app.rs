@@ -10861,6 +10861,43 @@ third"
         definition(&mut harness, 4);
         assert!(run_until_slow(&mut harness, |app| app.status
             == "언어 서버가 준비되지 않았습니다"));
+        // Mapper 메서드에서 참조를 찾으면 매퍼 XML의 문장도 나오고, 이름을 바꾸면 함께 바뀐다(jdt.ls는 Java만 안다).
+        let ask = |harness: &mut Harness<'_, FerriteApp>, kind: LspRequest| {
+            let app = harness.state_mut();
+            app.open_file(mapper.clone());
+            let buffer = &mut app.docs[app.active.unwrap()].buffer;
+            buffer.move_to(buffer.line_start(3) + 9, false);
+            app.request_at_cursor(kind);
+        };
+        harness.state_mut().references = None;
+        ask(&mut harness, LspRequest::References);
+        assert!(run_until_slow(&mut harness, |app| app.references.is_some()));
+        let list = harness.state().references.as_ref().unwrap();
+        let mut found: Vec<_> = list
+            .items
+            .iter()
+            .map(|i| i.target.path.file_name().unwrap().to_string_lossy())
+            .collect();
+        found.sort();
+        let files = [
+            "MemberMapper.java",
+            "MemberServiceImpl.java",
+            "Member_SQL.xml",
+        ];
+        assert_eq!(found, files);
+        ask(&mut harness, LspRequest::Rename("countAll".to_owned()));
+        let renamed = run_until_slow(&mut harness, |app| app.status.contains("이름을 바꿨습니다"));
+        let status = &harness.state().status;
+        assert!(renamed && status.contains("파일 3개, 3곳"), "{status}");
+        for (name, line) in files.iter().zip([
+            "int countAll();",
+            "return memberMapper.countAll();",
+            "<select id=\"countAll\" resultType=\"int\">",
+        ]) {
+            let doc = harness.state().docs.iter().find(|d| d.name() == *name);
+            let text = doc.unwrap().buffer.text();
+            assert!(text.contains(line), "{name}: {text}");
+        }
         drop(harness);
         clean();
     }

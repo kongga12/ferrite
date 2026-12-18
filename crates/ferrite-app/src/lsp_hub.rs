@@ -23,6 +23,7 @@ use ferrite_lsp::json;
 use ferrite_lsp::position::PositionEncoding;
 use ferrite_lsp::problem::{Problem, to_problems};
 use ferrite_lsp::spring;
+use ferrite_lsp::uri::path_to_uri;
 use lsp_types::{
     CallHierarchyServerCapability, CodeActionProviderCapability, Diagnostic,
     HoverProviderCapability, ImplementationProviderCapability, OneOf,
@@ -30,6 +31,7 @@ use lsp_types::{
 use ropey::Rope;
 use serde_json::{Value, json};
 
+use crate::app::real_path;
 use crate::watcher::ProjectWatcher;
 
 /// 입력이 멈춘 뒤 서버에 보내기까지 기다리는 시간(타이핑마다 문서 전체를 보내지 않게).
@@ -89,10 +91,18 @@ const DOCUMENT_SYMBOL: &str = "textDocument/documentSymbol";
 const WORKSPACE_SYMBOL: &str = "workspace/symbol";
 const INLAY_HINT: &str = "textDocument/inlayHint";
 
-/// 이 언어의 문서에서 이 요청을 그 서버에 물을 것인가. egov 서버는 참조와 이름 바꾸기를 매퍼 XML에서만 안다.
-/// Java·JSP에서도 물으면 그 언어의 서버가 없을 때 "참조가 없다"고 틀리게 답한다.
-fn asks(server: &str, method: &str, lang: Lang) -> bool {
-    server != "ferrite-egov" || ![REFERENCES, RENAME].contains(&method) || lang == Lang::Xml
+/// 준비된 서버들에서 이 요청을 물을 서버만 남긴다. egov 서버는 참조와 이름 바꾸기를 매퍼의 이름만 안다. 그래서 Java는
+/// jdt.ls와 함께일 때만 묻는다(혼자 답하면 "참조가 없다"고 하거나 일부만 바꾼다). JSP는 묻지 않는다.
+fn askable(mut ready: Vec<&'static str>, method: &str, lang: Lang) -> Vec<&'static str> {
+    let whole = match lang {
+        Lang::Xml => true,
+        Lang::Java => ready.contains(&"jdtls"),
+        _ => false,
+    };
+    if [REFERENCES, RENAME].contains(&method) && !whole {
+        ready.retain(|name| *name != "ferrite-egov");
+    }
+    ready
 }
 
 fn supports(lsp: &LanguageServer, method: &str) -> bool {
@@ -170,11 +180,74 @@ fn merge_completions(results: &[Value]) -> Value {
     json!({ "isIncomplete": incomplete, "items": items })
 }
 
-/// 이름 바꾸기 응답들(WorkspaceEdit, null)에서 고칠 것이 있는 첫 응답. 이름마다 아는 서버가 하나다(XML은 매퍼의 id를
-/// egov 서버가, 태그를 lemminx가 안다).
-fn first_rename(results: &[Value]) -> Value {
-    let edits = |r: &&Value| parse_workspace_edit(r).iter().any(|f| !f.edits.is_empty());
-    results.iter().find(edits).cloned().unwrap_or(Value::Null)
+/// 이름 바꾸기 응답들(WorkspaceEdit, null)을 하나로 합친다. 고칠 것이 없으면 null. 같은 자리는 앞 서버(주 서버)의 것만
+/// 둔다: Java의 Mapper 메서드는 jdt.ls와 egov 서버가 모두 알고, 매퍼 XML은 egov 서버만 안다.
+fn merge_renames(results: &[Value]) -> Value {
+    let mut files: Vec<FileEdit> = Vec::new();
+    for mut file in results.iter().flat_map(parse_workspace_edit) {
+        // 서버마다 주소의 표기가 다를 수 있다. 다른 파일로 알면 같은 자리를 두 번 고친다.
+        file.path = real_path(&file.path);
+        let Some(known) = files.iter_mut().find(|f| f.path == file.path) else {
+            files.push(file);
+            continue;
+        };
+        for (range, text) in file.edits {
+            let overlaps = |(other, _): &(lsp_types::Range, String)| {
+                *other == range || (other.start < range.end && range.start < other.end)
+            };
+            if !known.edits.iter().any(overlaps) {
+                known.edits.push((range, text));
+            }
+        }
+    }
+    let changes: Vec<Value> = files
+        .iter()
+        .filter(|file| !file.edits.is_empty())
+        .filter_map(|file| {
+            let edits = file.edits.iter();
+            let edits: Vec<_> = edits
+                .map(|(range, text)| json!({ "range": range, "newText": text }))
+                .collect();
+            let document = json!({ "uri": path_to_uri(&file.path).ok()?, "version": file.version });
+            Some(json!({ "textDocument": document, "edits": edits }))
+        })
+        .collect();
+    match changes.is_empty() {
+        true => Value::Null,
+        false => json!({ "documentChanges": changes }),
+    }
+}
+
+/// 여러 서버의 답(주 서버의 것이 먼저)을 요청에 맞게 합친다.
+fn merge_answers(
+    method: &str,
+    lang: Lang,
+    results: &[Value],
+    error: Option<RpcError>,
+) -> Result<Value, RpcError> {
+    let (merged, empty) = match method {
+        "textDocument/completion" => {
+            let merged = merge_completions(results);
+            let empty = merged["items"].as_array().is_some_and(Vec::is_empty);
+            (merged, empty)
+        }
+        RENAME => {
+            let edit = merge_renames(results);
+            let empty = edit.is_null();
+            (edit, empty)
+        }
+        _ => {
+            let merged = merge_locations(results);
+            let empty = merged.as_array().is_some_and(Vec::is_empty);
+            (merged, empty)
+        }
+    };
+    match error {
+        // Java와 매퍼 XML은 함께 바뀌어야 한다. 한쪽이 거절했는데 다른 쪽만 바꾸면 깨진다.
+        Some(error) if empty || (method == RENAME && lang == Lang::Java) => Err(error),
+        // 다른 서버가 찾았으면 주 서버의 오류(내용 바뀜 등)는 묻는다.
+        _ => Ok(merged),
+    }
 }
 
 /// 서버가 연달아 죽은 횟수와 다시 띄울 시각.
@@ -957,7 +1030,6 @@ impl LspHub {
         // 이 요청을 처리한다고 알린 준비된 서버들(목록 순서). 첫 서버가 주 서버다.
         let ready: Vec<&'static str> = catalog::servers_for(language_id(lang, path))
             .map(|spec| spec.name)
-            .filter(|name| asks(name, method, lang))
             .filter(|name| {
                 self.servers.get(name).is_some_and(|s| {
                     s.opened.contains_key(path)
@@ -967,6 +1039,7 @@ impl LspHub {
                 })
             })
             .collect();
+        let ready = askable(ready, method, lang);
         let (&primary, others) = ready.split_first()?;
         let encoding = self.servers[primary].lsp.as_ref()?.encoding();
         let params = params(encoding)?;
@@ -1297,33 +1370,20 @@ impl LspHub {
                     let group = &mut self.fan_outs[i];
                     group.waiting.remove(&(name, id));
                     match result {
+                        // 합칠 때 주 서버의 것이 먼저다(답은 아무 차례로나 온다).
+                        Ok(value) if group.primary == (name, id) => group.results.insert(0, value),
                         Ok(value) => group.results.push(value),
+                        Err(e) if group.primary == (name, id) => group.error = Some(e),
                         // 매퍼 이름을 못 바꾸는 까닭은 보조 서버(egov)가 안다.
-                        Err(e) if group.primary == (name, id) || group.method == RENAME => {
-                            group.error = Some(e)
+                        Err(e) if group.method == RENAME => {
+                            group.error.get_or_insert(e);
                         }
                         Err(_) => {}
                     }
                     if group.waiting.is_empty() {
                         let group = self.fan_outs.swap_remove(i);
-                        let (merged, empty) = if group.method == "textDocument/completion" {
-                            let merged = merge_completions(&group.results);
-                            let empty = merged["items"].as_array().is_some_and(Vec::is_empty);
-                            (merged, empty)
-                        } else if group.method == RENAME {
-                            let edit = first_rename(&group.results);
-                            let empty = edit.is_null();
-                            (edit, empty)
-                        } else {
-                            let merged = merge_locations(&group.results);
-                            let empty = merged.as_array().is_some_and(Vec::is_empty);
-                            (merged, empty)
-                        };
-                        // 다른 서버가 찾았으면 주 서버의 오류(내용 바뀜 등)는 묻는다.
-                        let result = match (empty, group.error) {
-                            (true, Some(error)) => Err(error),
-                            _ => Ok(merged),
-                        };
+                        let result =
+                            merge_answers(group.method, group.lang, &group.results, group.error);
                         updates.push(HubUpdate::Response {
                             lang: group.lang,
                             server: group.primary.0,
@@ -1476,16 +1536,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn egov_서버에는_매퍼_xml에서만_참조를_묻는다() {
-        assert!(asks("ferrite-egov", REFERENCES, Lang::Xml));
-        assert!(!asks("ferrite-egov", REFERENCES, Lang::Java));
-        assert!(!asks("ferrite-egov", REFERENCES, Lang::Jsp));
-        assert!(asks("ferrite-egov", "textDocument/definition", Lang::Java));
-        assert!(asks("jdtls", REFERENCES, Lang::Java));
-        // lemminx가 있어도 egov 서버에 함께 묻는다.
-        assert!(FAN_OUT.contains(&REFERENCES) && FAN_OUT.contains(&RENAME));
-        assert!(asks("ferrite-egov", RENAME, Lang::Xml));
-        assert!(!asks("ferrite-egov", RENAME, Lang::Java));
+    fn egov_서버에는_xml과_jdtls가_있는_java에서만_참조를_묻는다() {
+        let all = || vec!["jdtls", "ferrite-egov"];
+        for method in [REFERENCES, RENAME] {
+            // lemminx·jdt.ls가 있어도 egov 서버에 함께 묻는다.
+            assert!(FAN_OUT.contains(&method));
+            assert_eq!(askable(all(), method, Lang::Java), all());
+            assert!(askable(vec!["ferrite-egov"], method, Lang::Java).is_empty());
+            assert!(askable(vec!["ferrite-egov"], method, Lang::Jsp).is_empty());
+            assert_eq!(
+                askable(vec!["ferrite-egov"], method, Lang::Xml),
+                ["ferrite-egov"]
+            );
+        }
+        let definition = askable(vec!["ferrite-egov"], "textDocument/definition", Lang::Java);
+        assert_eq!(definition, ["ferrite-egov"]);
     }
 
     #[test]
@@ -1648,17 +1713,59 @@ mod tests {
     }
 
     #[test]
-    fn 이름_바꾸기는_고칠_것이_있는_첫_응답을_쓴다() {
-        let edit = json!({ "changes": { "file:///a/Member_SQL.xml": [{
-            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
-            "newText": "x",
-        }] } });
-        let none = json!({ "changes": {} });
+    fn 이름_바꾸기는_두_서버의_편집을_합치고_한쪽이_거절하면_java는_바꾸지_않는다() {
+        let dir = std::env::temp_dir();
+        let uri = |name: &str| path_to_uri(&dir.join(name)).unwrap();
+        let edit = |line: u32, start: u32| {
+            json!({
+                "range": {
+                    "start": { "line": line, "character": start },
+                    "end": { "line": line, "character": start + 5 },
+                },
+                "newText": "count",
+            })
+        };
+        let java = json!({ "documentChanges": [{
+            "textDocument": { "uri": uri("A.java"), "version": 7 },
+            "edits": [edit(3, 8)],
+        }] });
+        // egov 서버는 같은 자리와, 문자열 id와 매퍼 XML을 더 안다.
+        let egov = json!({ "changes": {
+            uri("A.java").to_string(): [edit(3, 8), edit(9, 8)],
+            uri("A.xml").to_string(): [edit(1, 4)],
+        } });
+        let merged =
+            merge_answers(RENAME, Lang::Java, &[java.clone(), egov.clone()], None).unwrap();
+        let files: Vec<_> = parse_workspace_edit(&merged)
+            .into_iter()
+            .map(|f| {
+                let lines: Vec<u32> = f.edits.iter().map(|(r, _)| r.start.line).collect();
+                (f.path.file_name().unwrap().to_owned(), f.version, lines)
+            })
+            .collect();
         assert_eq!(
-            first_rename(&[Value::Null, none.clone(), edit.clone()]),
-            edit
+            files,
+            [
+                ("A.java".into(), Some(7), vec![3, 9]),
+                ("A.xml".into(), None, vec![1])
+            ]
         );
-        assert_eq!(first_rename(&[none]), Value::Null);
+        let error = || {
+            Some(RpcError {
+                code: -32803,
+                message: "이미 있습니다".into(),
+            })
+        };
+        assert!(merge_answers(RENAME, Lang::Java, &[java], error()).is_err());
+        // XML은 매퍼 이름을 egov 서버만 안다. lemminx가 오류를 내도 바꾼다.
+        assert!(merge_answers(RENAME, Lang::Xml, &[egov], error()).is_ok());
+        let none = json!({ "changes": {} });
+        let empty = merge_answers(RENAME, Lang::Java, &[none, Value::Null], None);
+        assert_eq!(empty.unwrap(), Value::Null);
+        // 찾은 것이 있으면 참조의 오류는 묻는다.
+        let places = json!([{ "uri": uri("A.xml"), "range": edit(1, 4)["range"] }]);
+        assert!(merge_answers(REFERENCES, Lang::Java, &[places], error()).is_ok());
+        assert!(merge_answers(REFERENCES, Lang::Java, &[], error()).is_err());
     }
 
     #[test]

@@ -193,6 +193,16 @@ fn outcome(id: &Value, result: Result<Value, String>) -> Value {
     }
 }
 
+/// 커서가 매퍼 이름 위가 아닐 때의 답. Java의 다른 이름은 jdt.ls가 답하므로 보탤 것이 없다고만 한다.
+fn not_mapper_name(params: &Value, what: &str) -> Result<Value, String> {
+    match document_path(params).is_some_and(|path| is_java(&path)) {
+        true => Ok(Value::Null),
+        false => Err(format!(
+            "매퍼 XML의 <sql>·<resultMap>·문장 이름에서만 {what}"
+        )),
+    }
+}
+
 /// 이름의 낱말을 이루는 글자(앱이 커서의 이름을 읽는 것과 같다).
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -285,7 +295,7 @@ impl Server {
                         "implementationProvider": true,
                         // 매퍼 XML 문장과 그것을 부르는 Java 메서드 사이만 안다. Java끼리는 jdt.ls가 잇는다.
                         "callHierarchyProvider": true,
-                        // 매퍼 XML의 이름(조각·resultMap·문장)만 안다.
+                        // 매퍼의 이름(조각·resultMap·문장)만 안다. Java에서는 jdt.ls의 답에 보탠다.
                         "referencesProvider": true,
                         "renameProvider": true,
                         "completionProvider": { "triggerCharacters": ["{", "#", "\"", "."] },
@@ -826,9 +836,9 @@ impl Server {
     /// 커서의 매퍼 이름(`<sql>`·`<resultMap>`·문장의 id, 또는 그것을 가리키는 `refid` 등)이 나오는 자리: 정의와
     /// 쓰는 자리(`uses`).
     fn references(&self, params: &Value) -> Result<Value, String> {
-        let (_, _, defs) = self
-            .name_at(params)
-            .ok_or("매퍼 XML의 <sql>·<resultMap>·문장 이름에서만 참조를 찾습니다")?;
+        let Some((_, _, defs)) = self.name_at(params) else {
+            return not_mapper_name(params, "참조를 찾습니다");
+        };
         let here = defs.iter().map(|(f, d)| ((*f).clone(), d.range.clone()));
         let uses = self.uses(&defs).into_iter().map(|u| u.place);
         Ok(self.locations(here.chain(uses).collect()))
@@ -837,15 +847,15 @@ impl Server {
     /// 커서의 매퍼 이름을 정의와 쓰는 자리에서 한꺼번에 바꾸는 편집. 앱은 커서의 낱말을 보이고 새 이름을 묻으므로 id
     /// 안의 그 낱말만 바꾼다.
     fn rename(&self, params: &Value) -> Result<Value, String> {
+        let Some((offset, name_end, mut defs)) = self.name_at(params) else {
+            return not_mapper_name(params, "바꿉니다");
+        };
         let new = params["newName"].as_str().unwrap_or_default().trim();
         if !new.chars().all(is_word) || new.chars().next().is_none_or(|c| c.is_numeric()) {
             return Err(format!(
                 "매퍼 이름에는 글자·숫자·_만 쓰고 숫자로 시작하지 않습니다: {new}"
             ));
         }
-        let (offset, at, mut defs) = self
-            .name_at(params)
-            .ok_or("매퍼 XML의 <sql>·<resultMap>·문장 이름에서만 바꿉니다")?;
         let Some((_, def)) = defs.first() else {
             return Err("이 이름의 정의를 찾지 못해 바꾸지 않았습니다".into());
         };
@@ -856,22 +866,17 @@ impl Server {
         };
         let start = offset - length(&mut text[..offset].chars().rev());
         let end = offset + length(&mut text[offset..].chars());
-        if start == end || start < at.end - def.id.len() || at.end < end {
+        if start == end || start < name_end - def.id.len() || name_end < end {
             return Err("namespace가 아니라 id 위에 커서를 두세요".into());
         }
         // 이름은 어느 자리에서나 끝이 같다(`id`, `namespace.id`). 그래서 끝에서부터 센다.
-        let (word, from_end) = (&text[start..end], (at.end - start, at.end - end));
+        let (word, from_end) = (&text[start..end], (name_end - start, name_end - end));
         // 쓰는 자리가 다른 정의도 가리키면(같은 namespace를 DB마다 둔 매퍼) 그것도 바꿔야 그쪽이 깨지지 않는다.
         let uses = loop {
             let uses = self.uses(&defs);
             let known = defs.len();
-            for (file, range) in uses.iter().flat_map(|u| &u.targets) {
-                let found = self
-                    .index
-                    .mappers
-                    .get_key_value(file)
-                    .and_then(|(file, m)| Some((file, m.defs.iter().find(|d| d.range == *range)?)));
-                defs.extend(found.filter(|d| !defs.contains(d)));
+            for place in uses.iter().flat_map(|u| &u.targets) {
+                defs.extend(self.def_in(place).filter(|d| !defs.contains(d)));
             }
             if defs.len() == known {
                 break uses;
@@ -922,21 +927,42 @@ impl Server {
         Ok(json!({ "changes": changes }))
     }
 
-    /// 커서의 매퍼 이름: (커서의 바이트 자리, 그 이름의 범위, 정의들). 이름 위가 아니면 None.
-    fn name_at(&self, params: &Value) -> Option<(usize, Range<usize>, Vec<DefIn<'_>>)> {
+    /// 커서의 매퍼 이름: (커서의 바이트 자리, 그 이름이 끝나는 자리, 정의들). 이름 위가 아니면 None.
+    fn name_at(&self, params: &Value) -> Option<(usize, usize, Vec<DefIn<'_>>)> {
         let path = document_path(params)?;
         let position = serde_json::from_value::<Position>(params["position"].clone()).ok()?;
-        let (path, mapper) = self.index.mappers.get_key_value(&path)?;
-        let rope = self.rope(path);
+        let rope = self.rope(&path);
         let offset = rope.char_to_byte(from_lsp(&rope, position, ENCODING));
+        if is_java(&path) {
+            let text = rope.to_string();
+            // 커서가 이름의 끝이면 그 뒤의 괄호를 가리킨다. 낱말의 시작에서 본다.
+            let word = text[..offset].chars().rev().take_while(|c| is_word(*c));
+            let start = offset - word.map(char::len_utf8).sum::<usize>();
+            let target = java::target_at(&text, start)?;
+            let end = match &target {
+                Target::Method { name, .. } => start + name.len(),
+                Target::StatementId(_) => offset + text[offset..].find('"')?,
+            };
+            let found = self.statements(Some(target));
+            let defs: Vec<_> = found.iter().filter_map(|p| self.def_in(p)).collect();
+            return (!defs.is_empty()).then_some((offset, end, defs));
+        }
+        let (path, mapper) = self.index.mappers.get_key_value(&path)?;
         let within = |range: &Range<usize>| range.start <= offset && offset <= range.end;
         if let Some(reference) = mapper.refs.iter().find(|r| within(&r.range)) {
             let targets = self.index.targets(mapper, reference).into_iter();
             let defs = targets.map(|(file, def)| (file.unwrap_or(path), def));
-            return Some((offset, reference.range.clone(), defs.collect()));
+            return Some((offset, reference.range.end, defs.collect()));
         }
         let def = mapper.defs.iter().find(|d| within(&d.range))?;
-        Some((offset, def.range.clone(), vec![(path, def)]))
+        Some((offset, def.range.end, vec![(path, def)]))
+    }
+
+    /// 이 자리의 정의.
+    fn def_in(&self, (file, range): &Place) -> Option<DefIn<'_>> {
+        let (file, mapper) = self.index.mappers.get_key_value(file)?;
+        let def = mapper.defs.iter().find(|d| d.range == *range)?;
+        Some((file, def))
     }
 
     /// 이 정의들을 쓰는 자리: 매퍼 XML들의 참조, 문장이면 Java의 Mapper 메서드(선언·호출)와 문자열 id.
