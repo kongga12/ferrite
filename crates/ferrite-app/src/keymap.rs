@@ -13,6 +13,7 @@ pub enum Command {
     OpenFolder,
     Save,
     SaveAs,
+    SaveAll,
     CloseTab,
     ReopenTab,
     NextTab,
@@ -110,6 +111,14 @@ const TABLE: &[Row] = &[
         "file.saveAs",
         "다른 이름으로 저장",
         &["Ctrl+Shift+S"],
+        &[],
+    ),
+    // Eclipse의 Ctrl+Shift+S는 모두 저장이다(다른 이름으로 저장에는 키가 없다).
+    (
+        Command::SaveAll,
+        "file.saveAll",
+        "모두 저장",
+        &["Ctrl+Alt+S"],
         &["Ctrl+Shift+S"],
     ),
     (
@@ -737,6 +746,7 @@ mod tests {
             [parse("F11").unwrap(), parse("F8").unwrap()]
         );
         assert!(keys(Command::OpenFolder).is_empty());
+        assert_eq!(keys(Command::SaveAll), [parse("Ctrl+Shift+S").unwrap()]);
     }
 
     #[test]
