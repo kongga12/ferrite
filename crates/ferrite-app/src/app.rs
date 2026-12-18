@@ -5167,20 +5167,18 @@ impl FerriteApp {
             false => "editor",
         }));
         ui.scope_builder(scope, |ui| {
-            // 고른 탭이나 창의 폭이 바뀌면 그 탭이 보이게 탭 줄을 민다.
-            let seen = (
-                shown.map(|i| self.docs[i].path.clone()),
-                ui.available_width() as i32,
-            );
-            let last = ui.scope_id().with("shown tab");
-            let scroll_to_tab = ui.data_mut(|d| d.get_temp(last).as_ref() != Some(&seen));
-            ui.data_mut(|d| d.insert_temp(last, seen));
+            let last_seen = ui.scope_id().with("shown tab");
+            let width = ui.available_width();
+            // 스크롤 막대는 마우스를 올리면 굵어져 탭의 아래쪽을 덮고 클릭을 가로챈다. 숨기고 휠로 민다.
+            ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal()
                 .id_salt("tabs")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut rects = Vec::new();
                         let mut dropped = None;
+                        let start = ui.min_rect().left();
                         for (i, doc) in self.docs.iter().enumerate() {
                             let title = match doc.pinned {
                                 true => format!("◆ {}", doc.title()),
@@ -5198,7 +5196,12 @@ impl FerriteApp {
                             }
                             if shown == Some(i) {
                                 active_tab = Some(tab.id);
-                                if scroll_to_tab {
+                                // 고른 탭, 탭 줄 안의 자리와 폭(`●`·`◆`가 붙거나 앞의 탭이 바뀐다), 창의 폭이 바뀌면 그 탭이
+                                // 보이게 민다. 그대로면 휠로 밀어 둔 자리를 둔다.
+                                let place = [tab.rect.left() - start, tab.rect.right() - start, width];
+                                let seen = (doc.path.clone(), place.map(|x| x.round() as i32));
+                                if ui.data_mut(|d| d.get_temp(last_seen).as_ref() != Some(&seen)) {
+                                    ui.data_mut(|d| d.insert_temp(last_seen, seen));
                                     tab.scroll_to_me(None);
                                 }
                             }
@@ -8342,6 +8345,45 @@ mod tests {
     }
 
     #[test]
+    fn alt_단축키의_글자는_본문에_들어가지_않는다() {
+        let dir = real_path(&search_project("alt-text"));
+        let file = dir.join("one.txt");
+        fs::write(&file, "글\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(file);
+        harness.state_mut().focus_editor = true;
+        harness.run_ok();
+        assert!(harness.state().editor_focused);
+        // egui-winit처럼 키 바로 뒤에 글자를 보낸다.
+        let press = |h: &mut Harness<'_, FerriteApp>, modifiers, key, text: &str| {
+            h.input_mut().events.extend([
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Text(text.to_owned()),
+                egui::Event::ModifiersChanged(Modifiers::NONE),
+            ]);
+            h.run_ok();
+            h.state().docs[0].buffer.text().to_string()
+        };
+        let alt_shift = Modifiers::ALT.plus(Modifiers::SHIFT);
+        assert_eq!(press(&mut harness, alt_shift, Key::H, "H"), "글\n");
+        assert_eq!(press(&mut harness, alt_shift, Key::F, "F"), "글\n");
+        // 단축키가 아닌 글자는 그대로 들어간다.
+        assert_eq!(press(&mut harness, Modifiers::SHIFT, Key::H, "H"), "H글\n");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 나눴다_합치면_프로젝트_창의_폭이_그대로다() {
         let dir = real_path(&search_project("split-width"));
         fs::write(dir.join("one.txt"), "글\n").unwrap();
@@ -8401,15 +8443,59 @@ mod tests {
                 .rect();
             let tiles = &h.state().layout.tiles;
             let editor = tiles.rect(tiles.find_pane(&Pane::Editor).unwrap()).unwrap();
-            editor.x_range().expand(1.0).contains(tab.min.x)
-                && editor.x_range().expand(1.0).contains(tab.max.x)
+            // 창의 안쪽 여백을 뺀 탭 줄의 폭.
+            let row = editor.x_range().expand(-8.0);
+            row.contains(tab.min.x) && row.contains(tab.max.x)
         };
         harness.run_ok();
         assert!(visible(&harness, "long-file-name-11.txt"));
         assert!(!visible(&harness, "long-file-name-00.txt"));
+        // 고쳐서 탭이 넓어져도 끝이 잘리지 않는다.
+        harness.state_mut().docs[11]
+            .buffer
+            .insert("고침 ", Instant::now());
+        harness.run_ok();
+        assert!(visible(&harness, "● long-file-name-11.txt"));
+        // 앞의 탭을 고정해 줄이 밀려도 마찬가지다.
+        harness.state_mut().toggle_pin(0);
+        harness.run_ok();
+        assert!(visible(&harness, "● long-file-name-11.txt"));
+        harness.state_mut().toggle_pin(0);
         harness.state_mut().open_file(files[0].clone());
         harness.run_ok();
         assert!(visible(&harness, "long-file-name-00.txt"));
+        // 스크롤 막대가 탭을 덮지 않는다: 마우스를 올려 둔 탭의 아래쪽을 오른쪽 클릭해도 메뉴가 뜬다.
+        let tab = harness
+            .get_all_by_label("long-file-name-01.txt")
+            .last()
+            .unwrap()
+            .rect();
+        let pos = egui::pos2(tab.center().x, tab.max.y - 3.0);
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run_ok();
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        harness.run_ok();
+        assert!(harness.query_by_label("탭 고정").is_some());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        // 막대가 없는 대신 휠로 민다.
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_ok();
+        assert!(!visible(&harness, "long-file-name-00.txt"));
         drop(harness);
         remove_project(&dir);
     }
