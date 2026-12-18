@@ -68,6 +68,9 @@ impl LspRequest {
     }
 }
 
+/// 요청은 맞지만 할 수 없다는 답(LSP RequestFailed). 고장이 아니라 사용자에게 할 말이다("이미 있는 이름" 등).
+const REQUEST_FAILED: i64 = -32803;
+
 /// 서버가 버린 요청(ContentModified 등)을 다시 보내는 최대 횟수.
 const MAX_LSP_RETRIES: u8 = 3;
 
@@ -1040,12 +1043,24 @@ impl FerriteApp {
         let modal = egui::Modal::new(egui::Id::unique("name_prompt")).show(ctx, |ui| {
             ui.heading(title);
             let label = ui.label(label);
-            let field = ui
-                .add(egui::TextEdit::singleline(&mut prompt.name).desired_width(320.0))
-                .labelled_by(label.id);
+            let mut field = egui::TextEdit::singleline(&mut prompt.name)
+                .desired_width(320.0)
+                .show(ui);
             if std::mem::take(&mut prompt.focus) {
-                field.request_focus();
+                field.response.request_focus();
+                // 처음 열면 원래 이름을 골라 두어 바로 치면 바뀐다. 파일은 확장자를 뺀다. 틀려서 돌아왔으면 친 것을 둔다.
+                if prompt.error.is_none() {
+                    let dot = match prompt.target {
+                        NameTarget::Rename(_) => prompt.name.rfind('.').filter(|&dot| dot > 0),
+                        _ => None,
+                    };
+                    let picked = &prompt.name[..dot.unwrap_or(prompt.name.len())];
+                    let range = egui::text::CCursorRange::select_all_str(picked);
+                    field.state.cursor.set_char_range(Some(range));
+                    field.state.store(ui.ctx(), field.response.id);
+                }
             }
+            let field = field.response.response.labelled_by(label.id);
             submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if let Some(e) = &prompt.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
@@ -2788,7 +2803,10 @@ impl FerriteApp {
             Err(e) => {
                 // 호버·자동완성 실패는 흔하고(위치가 맞지 않음 등) 알릴 필요가 없다.
                 if !matches!(pending, Pending::Hover { .. } | Pending::Completion { .. }) {
-                    self.status = format!("언어 서버 오류: {e}");
+                    self.status = match e.code {
+                        REQUEST_FAILED => e.to_string(),
+                        _ => format!("언어 서버 오류: {e}"),
+                    };
                 }
                 return;
             }
@@ -8345,6 +8363,37 @@ mod tests {
     }
 
     #[test]
+    fn 이름_창은_원래_이름을_골라_두어_바로_치면_바뀐다() {
+        let dir = real_path(&search_project("name-prompt"));
+        let file = dir.join("회원.목록.txt");
+        fs::write(&file, "이름 = 1\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(file.clone());
+        harness.run_ok();
+        let typed = |h: &mut Harness<'_, FerriteApp>| {
+            h.run_ok();
+            h.event(egui::Event::Text("새".to_owned()));
+            h.run_ok();
+            h.state().name_prompt.as_ref().unwrap().name.clone()
+        };
+        harness.state_mut().open_symbol_rename();
+        assert_eq!(typed(&mut harness), "새");
+        // 이어 치면 고른 것이 없으니 뒤에 붙는다.
+        assert_eq!(typed(&mut harness), "새새");
+        harness.state_mut().name_prompt = None;
+        harness.run_ok();
+        // 파일 이름은 확장자를 남긴다.
+        let rename = TreeAction::Rename(file);
+        harness.state_mut().handle_tree_action(rename);
+        assert_eq!(typed(&mut harness), "새.txt");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn alt_단축키의_글자는_본문에_들어가지_않는다() {
         let dir = real_path(&search_project("alt-text"));
         let file = dir.join("one.txt");
@@ -10696,6 +10745,9 @@ third"
         assert!(run_until_slow(&mut harness, |app| app
             .status
             .contains("문장 이름에서만")));
+        // 고장이 아니라 안내이므로 "언어 서버 오류"라고 하지 않는다.
+        let status = &harness.state().status;
+        assert!(status.starts_with("매퍼 XML"), "{status}");
         // Java는 묻지 않는다(jdt.ls가 없으면 참조를 다 알 수 없다).
         harness.state_mut().open_file(java);
         harness.run_ok();
