@@ -219,7 +219,30 @@ fn insert_beside(
 
 pub fn hide(layout: &mut Layout, pane: Pane) {
     if let Some(id) = layout.tiles.find_pane(&pane) {
+        give_share_to_neighbor(layout, id);
         layout.remove_recursively(id);
+    }
+}
+
+/// 없앨 창의 몫을 같은 줄의 옆 창에 준다. 나눈 에디터는 프로젝트 창과 한 줄로 합쳐지므로(egui_tiles), 그냥 없애면 그
+/// 몫이 프로젝트 창에도 나뉘어 나눴다 합칠 때마다 에디터가 좁아진다.
+fn give_share_to_neighbor(layout: &mut Layout, id: egui_tiles::TileId) {
+    let mut gone = id;
+    while let Some(parent) = layout.tiles.parent_of(gone) {
+        match layout.tiles.get_mut(parent) {
+            Some(Tile::Container(Container::Linear(linear))) => {
+                let at = linear.children.iter().position(|&c| c == gone);
+                let neighbor =
+                    at.and_then(|at| linear.children.get(at.checked_sub(1).unwrap_or(1)));
+                if let Some(&neighbor) = neighbor {
+                    linear.shares[neighbor] += linear.shares[gone];
+                }
+                return;
+            }
+            // 이 창만 든 탭 묶음은 함께 없어진다.
+            Some(Tile::Container(container)) if container.num_children() == 1 => gone = parent,
+            _ => return,
+        }
     }
 }
 

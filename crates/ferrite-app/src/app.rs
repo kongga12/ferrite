@@ -1746,6 +1746,7 @@ impl FerriteApp {
         }
         std::mem::swap(&mut self.active, &mut split.other);
         split.right = second;
+        self.focus_editor = true;
         // 같은 문서면 문서의 커서·화면 상태도 새로 포커스를 받은 쪽의 것으로 바꾼다.
         if let Some(i) = self.active.filter(|_| split.other == self.active) {
             self.swap_aside(i);
@@ -3649,7 +3650,7 @@ impl FerriteApp {
             return;
         };
         let encoding = tree.encoding;
-        let beside = ui.input(|i| i.modifiers.command);
+        let beside = editor_view::click_modifiers(ui).command;
         match tree.ui(ui, root.as_deref()) {
             Some(CallAction::Expand(node)) => self.expand_call(node),
             Some(CallAction::Jump(target)) => {
@@ -3695,7 +3696,7 @@ impl FerriteApp {
         if let Some(jump) = self.find_in_files.ui(ui, root.as_deref()) {
             let at = lsp_types::Position::new(jump.line as u32, jump.column as u32);
             // 검색과 버퍼가 같은 방식(UTF-8·CP949, CRLF → LF)으로 읽으므로 바이트 위치가 맞는다.
-            let beside = ui.input(|i| i.modifiers.command);
+            let beside = editor_view::click_modifiers(ui).command;
             self.open_listed(
                 beside,
                 &jump.path,
@@ -4920,7 +4921,7 @@ impl FerriteApp {
         }
         if let Some(action) = tree_action {
             // Ctrl(macOS는 Cmd)을 누른 채 연 파일은 옆 에디터에 연다(나눠 있지 않으면 나눠서).
-            if matches!(action, TreeAction::Open(_)) && ui.input(|i| i.modifiers.command) {
+            if matches!(action, TreeAction::Open(_)) && editor_view::click_modifiers(ui).command {
                 self.focus_other_pane();
             }
             self.handle_tree_action(action);
@@ -5087,7 +5088,7 @@ impl FerriteApp {
             let item = &list.items[n];
             let (path, range, encoding) =
                 (item.target.path.clone(), item.target.range, list.encoding);
-            let beside = ui.input(|i| i.modifiers.command);
+            let beside = editor_view::click_modifiers(ui).command;
             self.open_listed(beside, &path, range, encoding);
         }
     }
@@ -5139,6 +5140,14 @@ impl FerriteApp {
             false => "editor",
         }));
         ui.scope_builder(scope, |ui| {
+            // 고른 탭이나 창의 폭이 바뀌면 그 탭이 보이게 탭 줄을 민다.
+            let seen = (
+                shown.map(|i| self.docs[i].path.clone()),
+                ui.available_width() as i32,
+            );
+            let last = ui.scope_id().with("shown tab");
+            let scroll_to_tab = ui.data_mut(|d| d.get_temp(last).as_ref() != Some(&seen));
+            ui.data_mut(|d| d.insert_temp(last, seen));
             egui::ScrollArea::horizontal()
                 .id_salt("tabs")
                 .show(ui, |ui| {
@@ -5162,6 +5171,9 @@ impl FerriteApp {
                             }
                             if shown == Some(i) {
                                 active_tab = Some(tab.id);
+                                if scroll_to_tab {
+                                    tab.scroll_to_me(None);
+                                }
                             }
                             if tab.clicked() {
                                 picked = Some(i);
@@ -5429,12 +5441,14 @@ impl FerriteApp {
                 ui.ctx().request_repaint();
             }
             let focused = output.response.has_focus();
+            let gained = output.response.gained_focus();
             if let Some(tab) = active_tab {
                 output.response.labelled_by(tab);
             }
             if !focus {
-                // 다른 쪽 에디터가 포커스를 받으면(누르거나 Tab) 다음 프레임부터 그쪽이 `active`다.
-                grabbed = focused;
+                // 다른 쪽 에디터가 포커스를 받으면(누르거나 Tab) 다음 프레임부터 그쪽이 `active`다. 단축키로 포커스를
+                // 옮긴 프레임에는 떠난 쪽에 아직 포커스가 남아 있으므로 새로 받은 것만 본다.
+                grabbed = gained;
                 return;
             }
             if focused {
@@ -5756,7 +5770,11 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
             Some(egui_tiles::Tile::Pane(Pane::Search)) => self.0.find_in_files.stop(),
             Some(egui_tiles::Tile::Pane(Pane::References)) => self.0.references = None,
             Some(egui_tiles::Tile::Pane(Pane::Calls)) => self.0.calls = None,
-            Some(egui_tiles::Tile::Pane(Pane::Editor2)) => self.0.split = None,
+            Some(egui_tiles::Tile::Pane(Pane::Editor2)) => {
+                // 창은 다 그린 뒤 `dock::hide`가 없앤다(에디터에 폭을 돌려준다).
+                self.0.split = None;
+                return false;
+            }
             _ => {}
         }
         true
@@ -5878,8 +5896,9 @@ impl eframe::App for FerriteApp {
         self.layout = layout;
         // 창을 그리는 동안 배치는 빌려 나가 있어, 그 안에서 나눈 에디터(목록·트리·탭에서 옆에 열기)와 앞으로
         // 가져오게 한 창은 여기서 배치에 넣는다.
-        if self.split.is_some() {
-            dock::split_editor(&mut self.layout);
+        match self.split {
+            Some(_) => dock::split_editor(&mut self.layout),
+            None => dock::hide(&mut self.layout, Pane::Editor2),
         }
         if let Some(pane) = self.show_later.take() {
             dock::show(&mut self.layout, pane);
@@ -8296,6 +8315,79 @@ mod tests {
     }
 
     #[test]
+    fn 나눴다_합치면_프로젝트_창의_폭이_그대로다() {
+        let dir = real_path(&search_project("split-width"));
+        fs::write(dir.join("one.txt"), "글\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(dir.join("one.txt"));
+        harness.run_ok();
+        let width = |h: &Harness<'_, FerriteApp>| {
+            let tiles = &h.state().layout.tiles;
+            let project = tiles.find_pane(&Pane::Project).unwrap();
+            tiles.rect(project).unwrap().width()
+        };
+        let before = width(&harness);
+        // 명령으로 합칠 때와 둘째 에디터 탭의 ×로 닫을 때.
+        for close in [false, true] {
+            harness.state_mut().toggle_split();
+            harness.run_ok();
+            assert!((width(&harness) - before).abs() < 2.0, "나눌 때");
+            match close {
+                true => harness.get_by_label("Close").click(),
+                false => harness.state_mut().toggle_split(),
+            }
+            harness.run_ok();
+            let editor2 = harness.state().layout.tiles.find_pane(&Pane::Editor2);
+            assert!(harness.state().split.is_none() && editor2.is_none());
+            let after = width(&harness);
+            assert!((after - before).abs() < 2.0, "{close}: {before} → {after}");
+        }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 탭이_넘치면_고른_탭이_보이게_탭_줄을_민다() {
+        let dir = real_path(&search_project("tabs-overflow"));
+        let files: Vec<_> = (0..12)
+            .map(|i| dir.join(format!("long-file-name-{i:02}.txt")))
+            .collect();
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in &files {
+            harness.state_mut().open_file(path.clone());
+        }
+        // 고른 탭은 에디터의 이름이라 이름으로는 찾지 못한다. 트리의 이름 다음에 나오는 단추를 찾는다.
+        let visible = |h: &Harness<'_, FerriteApp>, name: &str| {
+            let tab = h
+                .get_all_by_role(egui::accesskit::Role::Button)
+                .rfind(|n| n.accesskit_node().label().as_deref() == Some(name))
+                .unwrap()
+                .rect();
+            let tiles = &h.state().layout.tiles;
+            let editor = tiles.rect(tiles.find_pane(&Pane::Editor).unwrap()).unwrap();
+            editor.x_range().expand(1.0).contains(tab.min.x)
+                && editor.x_range().expand(1.0).contains(tab.max.x)
+        };
+        harness.run_ok();
+        assert!(visible(&harness, "long-file-name-11.txt"));
+        assert!(!visible(&harness, "long-file-name-00.txt"));
+        harness.state_mut().open_file(files[0].clone());
+        harness.run_ok();
+        assert!(visible(&harness, "long-file-name-00.txt"));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 나눈_양쪽이_같은_파일이면_커서를_따로_두고_편집을_따라간다() {
         let dir = real_path(&search_project("split-same"));
         let file = dir.join("long.txt");
@@ -8828,6 +8920,47 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_클릭과_ctrl을_뗀_것이_한_프레임에_와도_옆_에디터에_연다() {
+        let dir = real_path(&search_project("quick-ctrl-click"));
+        let files = ["one.txt", "two.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_file(files[0].clone());
+        harness.run_ok();
+        let pos = harness.get_by_label("two.txt").rect().center();
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run_ok();
+        // 네 이벤트를 한 프레임에 넣는다. 프레임이 끝난 상태는 이미 Ctrl을 뗀 뒤다.
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::COMMAND,
+        };
+        harness.input_mut().events.extend([
+            egui::Event::ModifiersChanged(Modifiers::COMMAND),
+            button(true),
+            button(false),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+        ]);
+        harness.run_ok();
+        let app = harness.state();
+        assert_eq!(app.docs[app.active.unwrap()].name(), "two.txt");
+        let other = app.split.as_ref().and_then(|s| s.other);
+        assert_eq!(
+            other.map(|i| app.docs[i].name()).as_deref(),
+            Some("one.txt")
+        );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 트리에서_ctrl을_누른_채_파일을_누르면_옆_에디터에_연다() {
         let dir = real_path(&search_project("tree-beside"));
         let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
@@ -8958,6 +9091,59 @@ mod tests {
             Some((Some("three.txt".to_owned()), false)),
         );
         assert_eq!(state(&harness), both);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 에디터에서_치던_중에_옆에_열면_포커스도_그쪽으로_가서_머문다() {
+        let dir = real_path(&search_project("beside-focus"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1400.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        for path in [&files[2], &files[0]] {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.state_mut().toggle_split();
+        harness.state_mut().focus_pane(false);
+        harness.state_mut().focus_editor = true;
+        harness.run_ok();
+        assert!(harness.state().editor_focused);
+        let start = lsp_types::Range::default();
+        // 왼쪽에 키보드 포커스가 있는 채(단축키로) 오른쪽에 열고, 다시 왼쪽에 연다.
+        for (file, right) in [(&files[1], true), (&files[0], false)] {
+            let app = harness.state_mut();
+            app.beside = true;
+            app.navigate_to(file, start, PositionEncoding::Utf16);
+            harness.run_ok();
+            assert_eq!(harness.state().split.as_ref().map(|s| s.right), Some(right));
+            harness.event(egui::Event::Text("가".to_owned()));
+            harness.run_ok();
+            let app = harness.state();
+            let text = app.docs[app.active.unwrap()].buffer.text();
+            assert_eq!(
+                (app.docs[app.active.unwrap()].path.clone(), &*text),
+                (real_path(file), "가글\n")
+            );
+        }
+        // 다른 쪽(오른쪽)의 탭을 눌러도 그쪽에 바로 친다(트리의 이름, 왼쪽 탭, 오른쪽 탭 순).
+        harness
+            .get_all_by_label("three.txt")
+            .nth(2)
+            .unwrap()
+            .click();
+        harness.run_ok();
+        harness.event(egui::Event::Text("가".to_owned()));
+        harness.run_ok();
+        let app = harness.state();
+        assert_eq!(app.split.as_ref().map(|s| s.right), Some(true));
+        let three = app.docs.iter().find(|d| d.path == real_path(&files[2]));
+        assert_eq!(&*three.unwrap().buffer.text(), "가글\n");
         drop(harness);
         remove_project(&dir);
     }
