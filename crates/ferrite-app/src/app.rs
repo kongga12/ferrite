@@ -415,6 +415,8 @@ struct Document {
     disk_hash: u64,
     /// 저장하지 않은 변경이 있는데 디스크 파일이 밖에서 바뀌었다(사용자 선택 대기).
     external_change: bool,
+    /// 고정한 탭. 앞쪽에 모이고 "다른 탭 모두 닫기"에서 닫지 않는다.
+    pinned: bool,
     /// 언어 서버 동기화 상태와 진단.
     lsp: DocSync,
     /// git 인덱스 대비 줄 변경(거터 표시).
@@ -460,6 +462,7 @@ impl Document {
             view: EditorState::default(),
             disk_hash: 0,
             external_change: false,
+            pinned: false,
             lsp: DocSync::default(),
             git_marks: Vec::new(),
             git_key: None,
@@ -1517,6 +1520,18 @@ impl FerriteApp {
         }
     }
 
+    /// 탭을 고정하면 고정한 탭들의 끝으로, 풀면 고정한 탭들 바로 뒤로 옮긴다.
+    fn toggle_pin(&mut self, i: usize) {
+        let pinned = self.docs.iter().filter(|d| d.pinned).count();
+        let doc = &mut self.docs[i];
+        doc.pinned = !doc.pinned;
+        let to = match doc.pinned {
+            true => pinned,
+            false => pinned - 1,
+        };
+        self.move_tab(i, to);
+    }
+
     /// 탭의 자리를 옮긴다. 양쪽 에디터가 보이던 문서는 그대로 보인다.
     fn move_tab(&mut self, from: usize, to: usize) {
         if from == to || from >= self.docs.len() || to >= self.docs.len() {
@@ -1571,6 +1586,9 @@ impl FerriteApp {
         let mut kept = 0;
         // 뒤에서부터 닫아 앞 탭의 번호가 그대로다.
         for i in (0..self.docs.len()).rev().filter(|&i| i != keep) {
+            if self.docs[i].pinned {
+                continue;
+            }
             if self.docs[i].is_dirty() {
                 kept += 1;
             } else {
@@ -5128,7 +5146,11 @@ impl FerriteApp {
                         let mut rects = Vec::new();
                         let mut dropped = None;
                         for (i, doc) in self.docs.iter().enumerate() {
-                            let tab = egui::Button::selectable(shown == Some(i), doc.title())
+                            let title = match doc.pinned {
+                                true => format!("◆ {}", doc.title()),
+                                false => doc.title(),
+                            };
+                            let tab = egui::Button::selectable(shown == Some(i), title)
                                 .sense(egui::Sense::click_and_drag());
                             let tab = ui.add(tab).on_hover_text(doc.path.display().to_string());
                             rects.push(tab.rect);
@@ -5148,8 +5170,13 @@ impl FerriteApp {
                                 close = Some(i);
                             }
                             tab.context_menu(|ui| {
+                                let pin = match doc.pinned {
+                                    true => "고정 풀기",
+                                    false => "탭 고정",
+                                };
                                 let items = [
                                     ("닫기", TabMenu::Close),
+                                    (pin, TabMenu::Pin),
                                     ("다른 탭 모두 닫기", TabMenu::CloseOthers),
                                     ("옆 에디터에 열기", TabMenu::Beside),
                                     ("트리에서 보기", TabMenu::Reveal),
@@ -5442,6 +5469,7 @@ impl FerriteApp {
             let path = self.docs[i].path.clone();
             match item {
                 TabMenu::Close => close = Some(i),
+                TabMenu::Pin => self.toggle_pin(i),
                 TabMenu::CloseOthers => self.close_others(i),
                 // 이 탭이 든 쪽의 반대쪽에 연다.
                 TabMenu::Beside => {
@@ -5594,6 +5622,7 @@ fn plugin_snapshot(docs: &[Document], active: Option<usize>) -> Option<crate::pl
 #[derive(Clone, Copy)]
 enum TabMenu {
     Close,
+    Pin,
     CloseOthers,
     Beside,
     Reveal,
@@ -8401,6 +8430,67 @@ mod tests {
         harness.run_ok();
         let names: Vec<String> = harness.state().docs.iter().map(Document::name).collect();
         assert_eq!(names, ["one.txt"]);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 고정한_탭은_앞으로_모이고_다른_탭_모두_닫기에서_남는다() {
+        let dir = real_path(&search_project("pin-tab"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|n| dir.join(n));
+        for path in &files {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        // one.txt를 고른 탭으로 둔다(고른 탭은 에디터의 이름이 되어 이름으로 찾지 못한다).
+        for path in files.iter().chain([&files[0]]) {
+            harness.state_mut().open_file(path.clone());
+        }
+        harness.run_ok();
+        // 트리의 이름 다음에 탭이 나온다.
+        let menu = |h: &mut Harness<'_, FerriteApp>, tab: &str, item: &str| {
+            h.get_all_by_label(tab).last().unwrap().click_secondary();
+            h.run_ok();
+            h.get_by_label(item).click();
+            h.run_ok();
+        };
+        let state = |h: &Harness<'_, FerriteApp>| -> Vec<(String, bool)> {
+            h.state()
+                .docs
+                .iter()
+                .map(|d| (d.name(), d.pinned))
+                .collect()
+        };
+        let row = |name: &str, pinned: bool| (name.to_owned(), pinned);
+        // 고정한 탭에는 ◆가 붙는다(트리의 이름은 그대로).
+        menu(&mut harness, "three.txt", "탭 고정");
+        assert_eq!(
+            state(&harness),
+            [
+                row("three.txt", true),
+                row("one.txt", false),
+                row("two.txt", false)
+            ]
+        );
+        assert_eq!(
+            harness.state().docs[harness.state().active.unwrap()].name(),
+            "one.txt"
+        );
+        // 고정한 탭은 다른 탭 모두 닫기에서 남는다.
+        menu(&mut harness, "two.txt", "다른 탭 모두 닫기");
+        assert_eq!(
+            state(&harness),
+            [row("three.txt", true), row("two.txt", false)]
+        );
+        // 풀면 고정한 탭들 바로 뒤(여기서는 맨 앞)에 남는다.
+        menu(&mut harness, "◆ three.txt", "고정 풀기");
+        assert_eq!(
+            state(&harness),
+            [row("three.txt", false), row("two.txt", false)]
+        );
         drop(harness);
         remove_project(&dir);
     }
