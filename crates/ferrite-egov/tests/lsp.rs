@@ -1241,16 +1241,13 @@ fn 매퍼_이름을_db마다_둔_매퍼와_java까지_한꺼번에_바꾼다() {
     let other = mappers.join("Other_SQL.xml");
     let other_text = "<mapper namespace=\"egov.member.OtherMapper\">\n  <select id=\"selectList\">SELECT <include refid=\"egov.member.MemberMapper.columns\"/></select>\n</mapper>\n";
     fs::write(&other, other_text).unwrap();
-    fs::write(
-        java_dir.join("MemberMapper.java"),
-        "package egov.member;\n\npublic interface MemberMapper {\n    List<?> selectList();\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        java_dir.join("MemberService.java"),
-        "package egov.member;\n\npublic class MemberService {\n    private MemberMapper memberMapper;\n    private OtherMapper otherMapper;\n\n    void run() {\n        memberMapper.selectList();\n        otherMapper.selectList();\n        list(\"egov.member.MemberMapper.selectList\");\n    }\n}\n",
-    )
-    .unwrap();
+    let interface = java_dir.join("MemberMapper.java");
+    let interface_text =
+        "package egov.member;\n\npublic interface MemberMapper {\n    List<?> selectList();\n}\n";
+    fs::write(&interface, interface_text).unwrap();
+    let service = java_dir.join("MemberService.java");
+    let service_text = "package egov.member;\n\npublic class MemberService {\n    private MemberMapper memberMapper;\n    private OtherMapper otherMapper;\n\n    void run() {\n        memberMapper.selectList();\n        otherMapper.selectList();\n        list(\"egov.member.MemberMapper.selectList\");\n    }\n}\n";
+    fs::write(&service, service_text).unwrap();
 
     let command = ServerCommand {
         program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
@@ -1302,21 +1299,39 @@ fn 매퍼_이름을_db마다_둔_매퍼와_java까지_한꺼번에_바꾼다() {
     };
     // 문장: Java가 두 DB의 문장을 모두 가리키므로 Mysql 것도 바꾼다. 다른 Mapper의 같은 이름은 그대로다.
     let statement = "<select id=\"findList\">SELECT <include refid=\"columns\"/> FROM T</select>";
+    let everywhere = files(&[
+        ("Member_Oracle.xml", &[(3, statement)]),
+        ("Member_Mysql.xml", &[(3, statement)]),
+        ("MemberMapper.java", &[(4, "List<?> findList();")]),
+        (
+            "MemberService.java",
+            &[
+                (8, "memberMapper.findList();"),
+                (10, "list(\"egov.member.MemberMapper.findList\");"),
+            ],
+        ),
+    ]);
     assert_eq!(
         rename(&oracle, &oracle_text, "id=\"select", "findList"),
-        files(&[
-            ("Member_Oracle.xml", &[(3, statement)]),
-            ("Member_Mysql.xml", &[(3, statement)]),
-            ("MemberMapper.java", &[(4, "List<?> findList();")]),
-            (
-                "MemberService.java",
-                &[
-                    (8, "memberMapper.findList();"),
-                    (10, "list(\"egov.member.MemberMapper.findList\");"),
-                ]
-            ),
-        ])
+        everywhere
     );
+    // Java의 호출(이름 가운데와 끝)·선언·문자열 id에서도 같다.
+    for needle in [
+        "memberMapper.sel",
+        "memberMapper.selectList",
+        "\"egov.member.MemberMapper.sel",
+    ] {
+        let found = rename(&service, service_text, needle, "findList");
+        assert_eq!(found, everywhere, "{needle}");
+    }
+    let found = rename(&interface, interface_text, "List<?> sel", "findList");
+    assert_eq!(found, everywhere);
+    // 매퍼의 문장이 아닌 Java 이름은 jdt.ls의 일이다. 거절하면 그쪽까지 막는다.
+    assert_eq!(rename(&service, service_text, "void r", "go"), files(&[]));
+    let taken = rename(&service, service_text, "memberMapper.sel", "selectOne").unwrap_err();
+    assert!(taken.contains("이미 'selectOne'"), "{taken}");
+    let error = rename(&service, service_text, "list(\"eg", "kr").unwrap_err();
+    assert!(error.contains("namespace가 아니라"), "{error}");
     // 조각: 다른 매퍼가 namespace로 쓰면 그 자리의 이름만 바꾸고, 그것이 가리키는 다른 DB의 조각도 바꾼다.
     let fragment = |db: &str| format!("<sql id=\"cols\">/* 회원 {db} */ ID</sql>");
     let user = "<select id=\"selectList\">SELECT <include refid=\"cols\"/> FROM T</select>";
