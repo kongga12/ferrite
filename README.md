@@ -67,7 +67,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
   - TypeScript 서버는 라이브러리 파일 이름(`jquery-*.js` 등)을 보고 타입 정보(`@types`)를 npm으로 사용자 캐시(Windows `%LOCALAPPDATA%\Microsoft\TypeScript\7.0`)에 받는다(VS Code와 같다). 인터넷이 막힌 PC는 프로젝트의 `node_modules/@types`에 넣는다.
   - Java: jdt.ls를 Lombok 에이전트와 함께 띄운다. 서버 실행에 Java 21 이상이 필요하다(JAVA_HOME 또는 PATH). 프로젝트는 Java 8·11이어도 된다.
   - Spring: Spring Boot LS를 설치하면 jdt.ls와 함께 붙는다. Java 진단을 보태고, `application.properties`·`yml`을 검사한다.
-  - egov(내장, 설치 불필요): MyBatis·iBatis 매퍼에서 SQL Injection 위험(`${}`, `$prop$`), 정의 안 된 refid·resultMap, 중복 id를 진단한다. `<sql>` 조각·resultMap·문장의 참조를 매퍼와 Java(Mapper 메서드, 문자열 id)에서 찾고, 이름을 한꺼번에 바꾼다(DB마다 둔 매퍼도 함께). Java의 Mapper 메서드에서 부를 때는 jdt.ls가 있어야 한다.
+  - egov(내장, 설치 불필요): MyBatis·iBatis 매퍼에서 SQL Injection 위험(`${}`, `$prop$`), 정의 안 된 refid·resultMap, 중복 id를 진단한다. `<sql>` 조각·resultMap·문장의 참조를 매퍼와 Java(Mapper 메서드, 문자열 id, 상수로 쓰거나 이은 id)에서 찾고, 이름을 한꺼번에 바꾼다(DB마다 둔 매퍼도 함께). Java의 Mapper 메서드에서 부를 때는 jdt.ls가 있어야 한다.
     - Mapper 인터페이스·DAO 문자열 id ↔ XML 문장을 정의로 이동(F12)하고, XML 문장이 없는 Mapper 메서드를 경고한다.
     - 자동완성: `#{}`(iBatis `#…#`) 안의 VO 필드·`@Param` 이름, resultType·parameterType 클래스 이름(별칭 포함), resultMap의 property.
     - JSP 자동완성: taglib의 태그 이름(`<c:`), 사용자 정의 태그의 속성(필수 먼저, 이미 쓴 것 제외), EL 함수(`${fn:`). TLD는 프로젝트, `WEB-INF/lib`, 로컬 Maven 저장소(JSTL·Spring·egov `ui:`·Tiles)에서 읽는다.

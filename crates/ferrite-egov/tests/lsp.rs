@@ -1219,11 +1219,278 @@ fn 매퍼의_조각과_resultmap과_문장을_쓰는_자리를_찾는다() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// 파일 이름 → 바뀐 줄들(줄 번호, 바꾼 뒤의 줄).
+type Changed = std::collections::BTreeMap<String, Vec<(usize, String)>>;
+
+fn files(rows: &[(&str, &[(usize, &str)])]) -> Result<Changed, String> {
+    let lines = |l: &[(usize, &str)]| l.iter().map(|(n, t)| (*n, (*t).to_owned())).collect();
+    Ok(rows
+        .iter()
+        .map(|(f, l)| ((*f).to_owned(), lines(l)))
+        .collect())
+}
+
+/// `needle`의 끝에 커서를 두고 이름을 바꾼 결과.
+fn renamed(
+    lsp: &mut LanguageServer,
+    path: &std::path::Path,
+    text: &str,
+    needle: &str,
+    new: &str,
+) -> Result<Changed, String> {
+    use ferrite_lsp::edits::{parse_workspace_edit, rename_params};
+
+    let encoding = lsp.encoding();
+    let rope = Rope::from_str(text);
+    let char_idx = rope.byte_to_char(text.find(needle).unwrap()) + needle.chars().count();
+    let params = rename_params(path, &rope, char_idx, encoding, new).unwrap();
+    let id = lsp.request("textDocument/rename", params);
+    let edit = answer(lsp, id).map_err(|e| e.message)?;
+    let mut changed = Changed::new();
+    for file in parse_workspace_edit(&edit) {
+        let before = fs::read_to_string(&file.path).unwrap();
+        let mut after = Rope::from_str(&before);
+        let mut edits = file.edits;
+        edits
+            .sort_by_key(|(range, _)| std::cmp::Reverse((range.start.line, range.start.character)));
+        for (range, new) in edits {
+            let start = from_lsp(&after, range.start, encoding);
+            let end = from_lsp(&after, range.end, encoding);
+            after.remove(start..end);
+            after.insert(start, &new);
+        }
+        let after = after.to_string();
+        let lines = before.lines().zip(after.lines()).enumerate();
+        let lines = lines
+            .filter(|(_, (a, b))| a != b)
+            .map(|(n, (_, b))| (n + 1, b.trim().to_owned()));
+        let name = file.path.file_name().unwrap().to_string_lossy();
+        changed.insert(name.into_owned(), lines.collect());
+    }
+    Ok(changed)
+}
+
+#[test]
+fn 상수로_쓰거나_이은_문장_id도_찾고_이름을_바꾼다() {
+    use ferrite_lsp::features::{
+        parse_call_items, parse_calls, parse_locations, position_params, references_params,
+    };
+    use serde_json::json;
+
+    let root = project("constant-ids");
+    let java_dir = root.join("src/main/java/egov");
+    let mappers = root.join("src/main/resources/mapper");
+    let xml = mappers.join("Member_SQL.xml");
+    let xml_text = "<mapper namespace=\"egov.Member\">\n  <select id=\"selectList\">SELECT 1</select>\n  <select id=\"selectOne\">SELECT 2</select>\n  <select id=\"count\">SELECT 3</select>\n</mapper>\n";
+    fs::write(&xml, xml_text).unwrap();
+    fs::write(
+        mappers.join("Other_SQL.xml"),
+        "<mapper namespace=\"egov.Other\">\n  <select id=\"selectList\">SELECT 1</select>\n</mapper>\n",
+    )
+    .unwrap();
+    let write = |dir: &str, name: &str, text: &str| {
+        fs::create_dir_all(java_dir.join(dir)).unwrap();
+        fs::write(java_dir.join(dir).join(name), text).unwrap();
+    };
+    write(
+        "member",
+        "Ids.java",
+        "package egov.member;\n\npublic interface Ids {\n    String NS = \"egov.Member.\";\n    String LIST = NS + \"selectList\";\n    String COUNT = \"count\";\n}\n",
+    );
+    let dao_text = r#"package egov.member;
+
+public class MemberDAO extends EgovAbstractMapper {
+    private static final String NAMESPACE = "egov.Member.";
+    private final String ns = "egov.Member";
+
+    public List<?> list(MemberVO vo) {
+        return selectList(Ids.LIST, vo);
+    }
+
+    public List<?> joined(MemberVO vo) {
+        return selectList(NAMESPACE + "selectList", vo);
+    }
+
+    public MemberVO one(MemberVO vo) {
+        return selectOne((this.ns + ".selectOne"), vo);
+    }
+
+    public int count() {
+        return selectOne(NAMESPACE + Ids.COUNT);
+    }
+}
+"#;
+    write("member", "MemberDAO.java", dao_text);
+    let dao = java_dir.join("member/MemberDAO.java");
+    // 이은 것도 id의 글자도 없이 상수만 쓰는 파일.
+    write(
+        "member",
+        "MemberJob.java",
+        "package egov.member;\n\npublic class MemberJob {\n    void run() {\n        dao.selectList(Ids.LIST);\n    }\n}\n",
+    );
+    // iBatis: id에 namespace까지 쓰고 Java는 앞을 상수로 잇는다.
+    let board = mappers.join("Board_SQL.xml");
+    let board_text =
+        "<sqlMap namespace=\"Board\">\n  <select id=\"Board.rows\">SELECT 1</select>\n</sqlMap>\n";
+    fs::write(&board, board_text).unwrap();
+    write(
+        "board",
+        "BoardDAO.java",
+        "package egov.board;\n\npublic class BoardDAO {\n    static final String BOARD = \"Board.\";\n\n    List<?> rows() {\n        return list(BOARD + \"rows\");\n    }\n}\n",
+    );
+    // 클래스와 상수의 이름이 같아도 다른 패키지의 것은 다른 매퍼다.
+    let admin_text = "package egov.admin;\n\npublic class MemberDAO {\n    private static final String NAMESPACE = \"egov.Other.\";\n\n    List<?> list() {\n        return selectList(NAMESPACE + \"selectList\");\n    }\n}\n";
+    write("admin", "MemberDAO.java", admin_text);
+    let admin = java_dir.join("admin/MemberDAO.java");
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&xml, "xml", 1, xml_text);
+    lsp.did_open(&dao, "java", 1, dao_text);
+    lsp.did_open(&admin, "java", 1, admin_text);
+    let place = |t: &ferrite_lsp::features::Target| {
+        let path = t.path.strip_prefix(&root).unwrap_or(&t.path);
+        let name = path.to_string_lossy().replace('\\', "/");
+        let short = name.rsplitn(3, '/').take(2).collect::<Vec<_>>();
+        let (line, column) = (t.range.start.line + 1, t.range.start.character);
+        format!("{}/{}:{line}:{column}", short[1], short[0])
+    };
+    let mut ask = |method: &str, path: &std::path::Path, text: &str, needle: &str| {
+        let rope = Rope::from_str(text);
+        let at = rope.byte_to_char(text.find(needle).unwrap()) + needle.chars().count();
+        let params = match method {
+            "textDocument/references" => references_params(path, &rope, at, encoding),
+            _ => position_params(path, &rope, at, encoding),
+        };
+        let id = lsp.request(method, params.unwrap());
+        let found = answer(&lsp, id).unwrap();
+        parse_locations(&found)
+            .iter()
+            .map(place)
+            .collect::<Vec<_>>()
+    };
+
+    // 정의로 이동: 상수 위, 이은 식의 어느 조각에서나 그 문장이다.
+    let definition = "textDocument/definition";
+    for (needle, line) in [
+        ("Ids.LI", 2),
+        ("NAMESPACE + \"sel", 2),
+        ("selectList(NAME", 2),
+        (".selectO", 3),
+        ("Ids.COU", 4),
+    ] {
+        let column = 14;
+        assert_eq!(
+            ask(definition, &dao, dao_text, needle),
+            [format!("mapper/Member_SQL.xml:{line}:{column}")],
+            "{needle}"
+        );
+    }
+    assert_eq!(
+        ask(definition, &admin, admin_text, "NAMESPACE + \"sel"),
+        ["mapper/Other_SQL.xml:2:14"]
+    );
+
+    // 참조: 상수의 값, 상수를 쓴 자리, 이은 자리. Java에서는 문장 이름의 글자 위에서만 답한다.
+    let references = "textDocument/references";
+    let uses = [
+        "mapper/Member_SQL.xml:2:14",
+        "member/Ids.java:5:24",
+        "member/MemberDAO.java:8:26",
+        "member/MemberDAO.java:12:39",
+        "member/MemberJob.java:5:23",
+    ];
+    assert_eq!(ask(references, &xml, xml_text, "id=\"selectL"), uses);
+    assert_eq!(
+        ask(references, &dao, dao_text, "NAMESPACE + \"selectList"),
+        uses
+    );
+    for needle in ["Ids.LI", "selectList(NAME"] {
+        let found = ask(references, &dao, dao_text, needle);
+        assert!(found.is_empty(), "상수의 참조는 jdt.ls의 일: {needle}");
+    }
+
+    // 호출 계층: 상수로 부르는 메서드도 부르는 쪽이고, 그 메서드에서 문장으로 내려간다.
+    let rope = Rope::from_str(xml_text);
+    let at = rope.byte_to_char(xml_text.find("SELECT 1").unwrap());
+    let params = position_params(&xml, &rope, at, encoding).unwrap();
+    let id = lsp.request("textDocument/prepareCallHierarchy", params);
+    let item = parse_call_items(&response(&lsp, id)).remove(0);
+    let id = lsp.request("callHierarchy/incomingCalls", json!({ "item": item.raw }));
+    let callers = parse_calls(&response(&lsp, id), true);
+    let names: Vec<_> = callers.iter().map(|(c, _)| c.name.as_str()).collect();
+    assert_eq!(names, ["list()", "joined()", "run()"]);
+    for (caller, _) in &callers {
+        let params = json!({ "item": caller.raw });
+        let id = lsp.request("callHierarchy/outgoingCalls", params);
+        let down = parse_calls(&response(&lsp, id), false);
+        assert_eq!(down.len(), 1, "{}", caller.name);
+        assert_eq!(down[0].0.name, "selectList");
+    }
+
+    // 이름 바꾸기: 글자로 적힌 자리(상수의 값, 이은 조각)만 고친다.
+    let everywhere = files(&[
+        (
+            "Member_SQL.xml",
+            &[(2, "<select id=\"findList\">SELECT 1</select>")],
+        ),
+        ("Ids.java", &[(5, "String LIST = NS + \"findList\";")]),
+        (
+            "MemberDAO.java",
+            &[(12, "return selectList(NAMESPACE + \"findList\", vo);")],
+        ),
+    ]);
+    let found = renamed(&mut lsp, &xml, xml_text, "id=\"selectL", "findList");
+    assert_eq!(found, everywhere);
+    let found = renamed(&mut lsp, &dao, dao_text, "NAMESPACE + \"sel", "findList");
+    assert_eq!(found, everywhere);
+    let found = renamed(&mut lsp, &dao, dao_text, "Ids.LI", "ALL");
+    assert_eq!(found, files(&[]), "상수의 이름은 jdt.ls의 일이다");
+    assert_eq!(
+        renamed(&mut lsp, &xml, xml_text, "id=\"selectO", "findOne"),
+        files(&[
+            (
+                "Member_SQL.xml",
+                &[(3, "<select id=\"findOne\">SELECT 2</select>")]
+            ),
+            (
+                "MemberDAO.java",
+                &[(16, "return selectOne((this.ns + \".findOne\"), vo);")]
+            ),
+        ])
+    );
+    lsp.did_open(&board, "xml", 1, board_text);
+    assert_eq!(
+        renamed(&mut lsp, &board, board_text, "Board.ro", "list"),
+        files(&[
+            (
+                "Board_SQL.xml",
+                &[(2, "<select id=\"Board.list\">SELECT 1</select>")]
+            ),
+            ("BoardDAO.java", &[(7, "return list(BOARD + \"list\");")]),
+        ])
+    );
+    let error = renamed(&mut lsp, &board, board_text, "id=\"Boa", "Notice").unwrap_err();
+    assert!(
+        error.contains("BoardDAO.java") && error.contains("나눠"),
+        "{error}"
+    );
+    // 이름만 담은 상수는 다른 문장에도 쓸 수 있다. 매퍼만 바꾸면 그 호출이 깨지므로 거절한다.
+    let error = renamed(&mut lsp, &xml, xml_text, "id=\"cou", "total").unwrap_err();
+    assert!(
+        error.contains("MemberDAO.java") && error.contains("나눠"),
+        "{error}"
+    );
+    drop(lsp);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn 매퍼_이름을_db마다_둔_매퍼와_java까지_한꺼번에_바꾼다() {
-    use ferrite_lsp::edits::{parse_workspace_edit, rename_params};
-    use std::collections::BTreeMap;
-
     let root = project("rename");
     let java_dir = root.join("src/main/java/egov/member");
     fs::create_dir_all(&java_dir).unwrap();
@@ -1254,48 +1521,9 @@ fn 매퍼_이름을_db마다_둔_매퍼와_java까지_한꺼번에_바꾼다() {
         ..Default::default()
     };
     let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
-    let encoding = lsp.encoding();
     lsp.did_open(&oracle, "xml", 1, &oracle_text);
-    // 파일 이름 → 바뀐 줄들(줄 번호, 바꾼 뒤의 줄).
     let mut rename = |path: &std::path::Path, text: &str, needle: &str, new: &str| {
-        let rope = Rope::from_str(text);
-        let char_idx = rope.byte_to_char(text.find(needle).unwrap()) + needle.chars().count();
-        let params = rename_params(path, &rope, char_idx, encoding, new).unwrap();
-        let id = lsp.request("textDocument/rename", params);
-        let edit = answer(&lsp, id).map_err(|e| e.message)?;
-        let mut changed: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-        for file in parse_workspace_edit(&edit) {
-            let before = fs::read_to_string(&file.path).unwrap();
-            let mut after = Rope::from_str(&before);
-            let mut edits = file.edits;
-            edits.sort_by_key(|(range, _)| {
-                std::cmp::Reverse((range.start.line, range.start.character))
-            });
-            for (range, new) in edits {
-                let start = from_lsp(&after, range.start, encoding);
-                let end = from_lsp(&after, range.end, encoding);
-                after.remove(start..end);
-                after.insert(start, &new);
-            }
-            let after = after.to_string();
-            let lines = before.lines().zip(after.lines()).enumerate();
-            let lines = lines
-                .filter(|(_, (a, b))| a != b)
-                .map(|(n, (_, b))| (n + 1, b.trim().to_owned()));
-            let name = file
-                .path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            changed.insert(name, lines.collect());
-        }
-        Ok::<_, String>(changed)
-    };
-    let files = |rows: &[(&str, &[(usize, &str)])]| {
-        let lines = |l: &[(usize, &str)]| l.iter().map(|(n, t)| (*n, (*t).to_owned())).collect();
-        let rows = rows.iter().map(|(f, l)| ((*f).to_owned(), lines(l)));
-        Ok(rows.collect::<BTreeMap<String, Vec<(usize, String)>>>())
+        renamed(&mut lsp, path, text, needle, new)
     };
     // 문장: Java가 두 DB의 문장을 모두 가리키므로 Mysql 것도 바꾼다. 다른 Mapper의 같은 이름은 그대로다.
     let statement = "<select id=\"findList\">SELECT <include refid=\"columns\"/> FROM T</select>";

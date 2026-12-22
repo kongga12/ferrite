@@ -55,7 +55,7 @@ pub struct TypeDecl {
     /// 컨트롤러의 요청 매핑(`@RequestMapping` 계열). 클래스의 공통 경로를 붙였다. 상수로 쓴 경로는 자리
     /// 표시(`Constants::resolve`)로 남아 있다.
     pub endpoints: Vec<Endpoint>,
-    /// 문자열 상수(`static final String`, 인터페이스는 모든 `String` 필드): (이름, 값). 값에 다른 상수가
+    /// 문자열 상수(`final String`, 인터페이스는 모든 `String` 필드): (이름, 값). 값에 다른 상수가
     /// 들어 있으면 자리 표시로 남아 있다.
     pub constants: Vec<(String, String)>,
 }
@@ -63,13 +63,16 @@ pub struct TypeDecl {
 /// 경로에서 상수 이름을 감싸는 글자. URL에는 없는 제어 문자다.
 const REF: char = '\u{1}';
 
-/// 프로젝트의 문자열 상수. 요청 매핑에 상수로 쓴 경로(`@RequestMapping(Urls.LIST)`)를 푼다.
+/// 상수를 둔 타입의 FQN과 값.
+type Constant<'a> = (&'a str, &'a str);
+
+/// 프로젝트의 문자열 상수. 상수로 쓴 요청 경로(`@RequestMapping(Urls.LIST)`), 뷰 이름, 매퍼 문장 id를 푼다.
 #[derive(Default)]
 pub struct Constants<'a> {
-    /// `타입 단순 이름.상수` → 값.
-    qualified: HashMap<String, &'a str>,
-    /// `상수` → 값들(정적 import로 쓴 이름은 이름이 하나뿐일 때만 푼다).
-    bare: HashMap<&'a str, Vec<&'a str>>,
+    /// `타입 단순 이름.상수` → 상수들. 단순 이름이 같은 타입이 여러 패키지에 있을 수 있다.
+    qualified: HashMap<String, Vec<Constant<'a>>>,
+    /// `상수` → 상수들(정적 import로 쓴 이름은 이름이 하나뿐일 때만 푼다).
+    bare: HashMap<&'a str, Vec<Constant<'a>>>,
 }
 
 impl<'a> Constants<'a> {
@@ -78,36 +81,53 @@ impl<'a> Constants<'a> {
         for ty in files.into_iter().flat_map(|f| &f.types) {
             let simple = ty.fqn.rsplit('.').next().unwrap_or(&ty.fqn);
             for (name, value) in &ty.constants {
-                found.qualified.insert(format!("{simple}.{name}"), value);
-                found.bare.entry(name).or_default().push(value);
+                let constant = (ty.fqn.as_str(), value.as_str());
+                let qualified = found.qualified.entry(format!("{simple}.{name}"));
+                qualified.or_default().push(constant);
+                found.bare.entry(name).or_default().push(constant);
             }
         }
         found
     }
 
-    /// 자리 표시를 상수 값으로 바꾼 경로. 모르는 상수(라이브러리, 같은 이름이 여럿인 정적 import)가 있으면 None.
-    pub fn resolve(&self, path: &str) -> Option<String> {
-        self.expand(path, 0, None).map(|p| join_path("", &p))
+    /// 타입 `owner`(FQN)에 쓴 경로의 자리 표시를 상수 값으로 바꾼 것. 모르는 상수가 있으면 None.
+    pub fn resolve(&self, path: &str, owner: &str) -> Option<String> {
+        self.value_in(path, owner).map(|p| join_path("", &p))
     }
 
-    /// 문자열(뷰 이름 등)의 값. 상수로 쓴 것(`return VIEW_LIST;`)은 그 메서드가 든 타입의 상수를 먼저 본다.
-    /// 모르는 상수가 있으면 None.
+    /// 문자열(뷰 이름 등)의 값. 모르는 상수가 있으면 None.
     pub fn value_of(&self, arg: &StringArg) -> Option<String> {
-        let simple = arg.owner.rsplit('.').next().unwrap_or(&arg.owner);
-        self.expand(&arg.value, 0, Some(simple))
+        self.value_in(&arg.value, &arg.owner)
+    }
+
+    /// 타입 `owner`(FQN)에 쓴 문자열의 값. 모르는 상수(라이브러리의 것, 어느 것인지 가릴 수 없는 이름)가 있으면 None.
+    pub fn value_in(&self, value: &str, owner: &str) -> Option<String> {
+        self.expand(value, 0, owner)
     }
 
     /// 값에 `needle`이 든 상수의 이름들(앞을 붙이지 않은 이름). 그 이름을 쓰는 파일만 읽으려고 쓴다.
     pub fn names_containing(&self, needle: &str) -> Vec<&'a str> {
         let found = self.bare.iter();
         found
-            .filter(|(_, values)| values.iter().any(|v| v.contains(needle)))
+            .filter(|(_, values)| values.iter().any(|(_, v)| v.contains(needle)))
             .map(|(name, _)| *name)
             .collect()
     }
 
-    /// `owner`가 있으면 앞을 붙이지 않은 상수를 그 타입의 것부터 찾는다(겉 단계만, 상수 안의 상수는 아니다).
-    fn expand(&self, value: &str, depth: usize, owner: Option<&str>) -> Option<String> {
+    /// 푼 값이 `end`로 끝나는 상수의 이름들. `names_containing`처럼 쓴다.
+    pub fn names_ending(&self, end: &str) -> Vec<&'a str> {
+        let ends = |(owner, value): &Constant| {
+            let value = self.value_in(value, owner);
+            value.is_some_and(|v| v.ends_with(end))
+        };
+        let found = self.bare.iter();
+        found
+            .filter(|(_, values)| values.iter().any(ends))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    fn expand(&self, value: &str, depth: usize, owner: &str) -> Option<String> {
         if !value.contains(REF) {
             return Some(value.to_owned());
         }
@@ -121,19 +141,27 @@ impl<'a> Constants<'a> {
                 out.push_str(piece);
                 continue;
             }
-            let own = owner
-                .filter(|_| !piece.contains('.'))
-                .and_then(|o| self.qualified.get(&format!("{o}.{piece}")));
-            let found = match own.or_else(|| self.qualified.get(piece)) {
-                Some(value) => Some(*value),
-                None => match self.bare.get(piece.rsplit('.').next()?).map(Vec::as_slice) {
-                    Some([one]) if !piece.contains('.') => Some(*one),
-                    _ => None,
-                },
-            };
-            out.push_str(&self.expand(found?, depth + 1, None)?);
+            // 상수 안의 상수는 그 상수를 둔 타입에서 본다.
+            let (from, found) = self.constant(piece, owner)?;
+            out.push_str(&self.expand(found, depth + 1, from)?);
         }
         Some(out)
+    }
+
+    /// 타입 `owner`에 쓴 이름의 상수. 자기 타입의 것이 먼저다.
+    fn constant(&self, name: &str, owner: &str) -> Option<Constant<'a>> {
+        let own = |all: &Vec<Constant<'a>>| all.iter().find(|(ty, _)| *ty == owner).copied();
+        if name.contains('.') {
+            let all = self.qualified.get(name)?;
+            // 단순 이름이 같은 다른 타입의 것이면 값이 모두 같을 때만 안다.
+            let same = || all.iter().all(|(_, v)| *v == all[0].1).then(|| all[0]);
+            return own(all).or_else(same);
+        }
+        let all = self.bare.get(name)?;
+        own(all).or(match all.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        })
     }
 }
 
@@ -243,6 +271,9 @@ fn string_value(node: Node<'_>, text: &str, own: &Own) -> Option<String> {
         // `egov.web.Urls.LIST`도 `Urls.LIST`로 찾는다.
         "field_access" => {
             let full = node.utf8_text(text.as_bytes()).ok()?;
+            if let Some(field) = full.strip_prefix("this.") {
+                return name(field);
+            }
             let mut last = full.rsplitn(3, '.').take(2).collect::<Vec<_>>();
             last.reverse();
             name(&last.join("."))
@@ -258,7 +289,8 @@ fn string_value(node: Node<'_>, text: &str, own: &Own) -> Option<String> {
     }
 }
 
-/// 타입 몸통의 문자열 상수: 클래스는 `static final String`, 인터페이스는 모든 `String` 필드.
+/// 타입 몸통의 문자열 상수: 클래스는 `final String`(값이 정해져 있어 `static`이 아니어도 같다), 인터페이스는 모든
+/// `String` 필드.
 fn constants_of(
     body: Node<'_>,
     text: &str,
@@ -269,11 +301,7 @@ fn constants_of(
         .filter(|n| matches!(n.kind(), "field_declaration" | "constant_declaration"))
         .filter(|n| field_text(*n, "type", text) == Some("String"))
         .filter(|n| {
-            is_interface
-                || modifiers(*n).is_some_and(|m| {
-                    let has = |k| children(m).any(|c| c.kind() == k);
-                    has("static") && has("final")
-                })
+            is_interface || modifiers(*n).is_some_and(|m| children(m).any(|c| c.kind() == "final"))
         })
         .collect();
     let declarators = || {
@@ -441,11 +469,18 @@ pub struct StringArg {
     pub owner: String,
 }
 
-impl StringArg {
-    /// 상수로 쓴 값(`return VIEW_LIST;`)이라 [`Constants::value_of`]로 풀어야 하는가.
-    pub fn uses_constants(&self) -> bool {
-        self.value.contains(REF)
-    }
+/// 상수로 쓰거나 `+`로 이은 문자열 식(`SELECT_LIST`, `NS + "selectList"`). 이은 것은 전체가 하나다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Composed {
+    /// [`Constants::value_in`]으로 푼다.
+    pub value: String,
+    pub range: Range<usize>,
+    /// 식이 든 타입의 FQN.
+    pub owner: String,
+    /// 마지막 조각의 바이트 범위(글자면 따옴표를 뺀 것).
+    pub tail: Range<usize>,
+    /// 마지막 조각이 상수면 그 값(`value`처럼 푼다).
+    pub tail_constant: Option<String>,
 }
 
 impl JavaFile {
@@ -783,16 +818,15 @@ fn collect_string_args<'a>(
                 });
             }
         }
-        // 상수로 돌려주는 값(`return VIEW_LIST;`, `return Views.LIST;`, `return PREFIX + "list";`)은 자리 표시로 낸다.
+        // 상수로 쓴 값(`return VIEW_LIST;`, `list(Ids.LIST)`, `return PREFIX + "list";`)은 자리 표시로 낸다.
         "identifier" | "field_access" | "binary_expression" | "parenthesized_expression"
             if node
                 .parent()
-                .is_some_and(|p| p.kind() == "return_statement") =>
+                .is_some_and(|p| matches!(p.kind(), "argument_list" | "return_statement")) =>
         {
             let simple = owner.map(|(ty, _)| ty.rsplit('.').next().unwrap_or(ty));
             if let (Some((ty, Some(method))), Some(simple)) = (owner, simple)
                 && let Some(value) = string_value(node, text, &(simple, Vec::new()))
-                && value.contains(REF)
                 && let Ok(name) = method.utf8_text(text.as_bytes())
             {
                 found.push(StringArg {
@@ -808,6 +842,63 @@ fn collect_string_args<'a>(
     }
     for child in children(node) {
         collect_string_args(child, text, package, owner, found);
+    }
+}
+
+/// 글에 든 [`Composed`]들. 메서드 밖(상수의 값)도 본다.
+pub fn composed(text: &str) -> Vec<Composed> {
+    let mut found = Vec::new();
+    if let Some(tree) = parse(text) {
+        let root = tree.root_node();
+        collect_composed(root, text, package(root, text).as_deref(), "", &mut found);
+    }
+    found
+}
+
+fn collect_composed(
+    node: Node<'_>,
+    text: &str,
+    package: Option<&str>,
+    owner: &str,
+    found: &mut Vec<Composed>,
+) {
+    let declared = matches!(node.kind(), "class_declaration" | "interface_declaration")
+        .then(|| field_text(node, "name", text))
+        .flatten()
+        .map(|simple| qualify(package, simple));
+    let owner = declared.as_deref().unwrap_or(owner);
+    let joins = |n: Node<'_>| matches!(n.kind(), "binary_expression" | "parenthesized_expression");
+    let whole = node.parent().is_some_and(|p| match node.kind() {
+        "identifier" | "field_access" => match p.kind() {
+            "argument_list" | "return_statement" | "ternary_expression" => true,
+            "variable_declarator" => p.child_by_field_name("value") == Some(node),
+            "assignment_expression" => p.child_by_field_name("right") == Some(node),
+            _ => false,
+        },
+        _ => joins(node) && !joins(p),
+    });
+    let own = (owner, Vec::new());
+    if whole && let Some(value) = string_value(node, text, &own) {
+        let mut last = node;
+        while joins(last)
+            && let Some(inner) = last
+                .child_by_field_name("right")
+                .or_else(|| children(last).find(|c| c.is_named()))
+        {
+            last = inner;
+        }
+        let literal = last.kind() == "string_literal";
+        let fragment = children(last).find(|n| literal && n.kind() == "string_fragment");
+        found.push(Composed {
+            value,
+            range: node.byte_range(),
+            owner: owner.to_owned(),
+            tail: fragment.unwrap_or(last).byte_range(),
+            tail_constant: (!literal).then(|| string_value(last, text, &own)).flatten(),
+        });
+    }
+    for child in children(node) {
+        collect_composed(child, text, package, owner, found);
     }
 }
 
@@ -1320,18 +1411,18 @@ public class MemberController {
         let controller = parse_file(source);
         let args = string_args(source);
         let constants = Constants::collect([&views, &controller]);
-        let found: Vec<(&str, bool, Option<String>)> = args
+        let found: Vec<(&str, Option<String>)> = args
             .iter()
-            .map(|a| (a.method.as_str(), a.uses_constants(), constants.value_of(a)))
+            .map(|a| (a.method.as_str(), constants.value_of(a)))
             .collect();
         assert_eq!(
             found,
             [
-                ("list", true, Some("member/list".into())),
-                ("same", true, Some("member/same".into())),
-                ("joined", true, Some("member/view".into())),
-                ("local", true, None),
-                ("literal", false, Some("member/raw".into())),
+                ("list", Some("member/list".into())),
+                ("same", Some("member/same".into())),
+                ("joined", Some("member/view".into())),
+                ("local", None),
+                ("literal", Some("member/raw".into())),
             ],
             "자기 타입의 상수가 먼저, 지역 변수는 모름"
         );
@@ -1348,7 +1439,7 @@ public class MemberController {
             "package egov.web;\n\npublic interface Urls {\n    String BASE = \"/member\";\n    String LIST = BASE + \"/list.do\";\n    int SIZE = 10;\n}\n",
         );
         let other = parse_file(
-            "package egov.a;\n\npublic class Paths {\n    public static final String VIEW = \"/view.do\";\n    public static final String TWICE = \"/1.do\";\n    static final String SAME = \"/a.do\";\n    private final String NOT_STATIC = \"/x.do\";\n    public static String NOT_FINAL = \"/y.do\";\n}\n",
+            "package egov.a;\n\npublic class Paths {\n    public static final String VIEW = \"/view.do\";\n    public static final String TWICE = \"/1.do\";\n    static final String SAME = \"/a.do\";\n    private final String INSTANCE = \"/x.do\";\n    public static String NOT_FINAL = \"/y.do\";\n}\n",
         );
         let third = parse_file(
             "package egov.b;\n\npublic class More {\n    public static final String SAME = \"/b.do\";\n    public static final String TWICE = \"/2.do\";\n}\n",
@@ -1376,7 +1467,7 @@ public class MemberController {
     @RequestMapping(Lib.PATH)
     public String library() { return "x"; }
 
-    @RequestMapping(NOT_STATIC)
+    @RequestMapping(NOT_FINAL)
     public String field() { return "x"; }
 
     @RequestMapping(TWICE)
@@ -1395,15 +1486,15 @@ public class MemberController {
                 .iter()
                 .map(|(n, _)| n.as_str())
                 .collect::<Vec<_>>(),
-            ["VIEW", "TWICE", "SAME"],
-            "static final만"
+            ["VIEW", "TWICE", "SAME", "INSTANCE"],
+            "final만"
         );
         let files = [&urls, &other, &third, &controller];
         let constants = Constants::collect(files);
         let paths: Vec<Option<String>> = controller.types[0]
             .endpoints
             .iter()
-            .map(|e| constants.resolve(&e.path))
+            .map(|e| constants.resolve(&e.path, &controller.types[0].fqn))
             .collect();
         let some = |p: &str| Some(p.to_owned());
         assert_eq!(
@@ -1430,6 +1521,9 @@ public class MemberController {
             "class L {\n    static final String A = B;\n    static final String B = A;\n    @RequestMapping(A) void a() {}\n}\n",
         );
         let constants = Constants::collect([&looped]);
-        assert_eq!(constants.resolve(&looped.types[0].constants[0].1), None);
+        assert_eq!(
+            constants.resolve(&looped.types[0].constants[0].1, "L"),
+            None
+        );
     }
 }
