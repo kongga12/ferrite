@@ -186,7 +186,14 @@ impl EventedReadWrite for Pty {
     ) -> io::Result<()> {
         self.poller = Some(poll.clone());
         // SAFETY: 호출자가 지켜야 할 조건을 그대로 넘긴다(`inner`는 `self`와 수명이 같다).
-        unsafe { self.inner.register(poll, interest, mode) }
+        unsafe { self.inner.register(poll, interest, mode) }?;
+        // 감시를 걸기 앞에 끝났으면 alacritty_terminal은 이벤트 루프를 깨우지 않아 종료를 영영 모른다.
+        if !self.shell.runs_after(Duration::ZERO) {
+            poll.post(CompletionPacket::new(Event::readable(
+                tty::PTY_CHILD_EVENT_TOKEN,
+            )))?;
+        }
+        Ok(())
     }
 
     fn reregister(
@@ -297,5 +304,46 @@ mod tests {
     #[test]
     fn 갓_띄운_셸이_먼저_끝나도_남은_자식을_끝낸다() {
         close_young("child", "start /b ping -n 20 127.0.0.1");
+    }
+
+    /// 바쁜 PC에서는 짧은 명령이 읽기 스레드가 감시를 걸기 앞에 끝난다.
+    #[test]
+    fn 감시를_걸기_앞에_끝난_명령의_종료도_알린다() {
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(
+                "cmd.exe".to_owned(),
+                ["/d", "/c", "exit 4"].map(String::from).to_vec(),
+            )),
+            ..Default::default()
+        };
+        let size = WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 1,
+            cell_height: 1,
+        };
+        let (mut pty, _closing) = Pty::new(tty::new(&options, size, 0).unwrap());
+        assert!(!pty.shell.runs_after(Duration::from_secs(10)));
+        // 끝난 것을 알리는 스레드가 돌 때까지.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let poller = Arc::new(Poller::new().unwrap());
+        // SAFETY: 아래에서 `pty`를 버리기 앞에 뗀다.
+        unsafe { pty.register(&poller, Event::readable(0), PollMode::Level) }.unwrap();
+        let started = Instant::now();
+        let mut exit = None;
+        while exit.is_none() && started.elapsed() < Duration::from_secs(5) {
+            let mut events = polling::Events::new();
+            let timeout = Some(Duration::from_secs(1));
+            poller.wait(&mut events, timeout).unwrap();
+            if events.iter().any(|e| e.key == tty::PTY_CHILD_EVENT_TOKEN) {
+                exit = pty.next_child_event();
+            }
+        }
+        pty.deregister(&poller).unwrap();
+        let Some(ChildEvent::Exited(status)) = exit else {
+            panic!("종료를 알리지 않음");
+        };
+        assert_eq!(status.and_then(|s| s.code()), Some(4));
     }
 }
