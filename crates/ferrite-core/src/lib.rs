@@ -3,6 +3,7 @@
 pub mod buffer;
 pub mod cargo;
 pub mod cmake;
+pub mod console_link;
 pub mod debug_config;
 pub mod editorconfig;
 pub mod egov_pmd;

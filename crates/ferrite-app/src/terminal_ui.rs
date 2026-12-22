@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke, Vec2,
 };
+use ferrite_core::console_link;
 use ferrite_core::run::RunConfig;
-use ferrite_term::{Cell, Mods, Options, Paint, Snapshot, Terminal};
+use ferrite_core::test_report::Frame;
+use ferrite_term::{Cell, Mods, Options, Paint, Snapshot, Spot, Terminal};
 
 /// 처음 띄울 때의 크기(그린 뒤 패널 크기에 맞춘다).
 const INITIAL: (u16, u16) = (100, 20);
@@ -17,6 +19,8 @@ const TITLE_CHARS: usize = 24;
 struct Tab {
     terminal: Terminal,
     number: usize,
+    /// 띄운 폴더. 출력에 적힌 상대 경로의 기준이다(셸에서 폴더를 옮기면 모른다).
+    dir: PathBuf,
     /// 실행 구성 탭이면 그 구성 이름(탭 이름으로 쓰고, 다시 실행할 때 이 탭을 바꾼다).
     run: Option<String>,
 }
@@ -108,12 +112,14 @@ impl TerminalPanel {
             lines: INITIAL.1,
             ..options
         };
+        let dir = options.working_directory.clone();
         match Terminal::spawn(&options, move || wake.request_repaint()) {
             Ok(terminal) => {
                 self.next_number += 1;
                 self.tabs.push(Tab {
                     terminal,
                     number: self.next_number,
+                    dir,
                     run,
                 });
                 self.active = self.tabs.len() - 1;
@@ -128,8 +134,8 @@ impl TerminalPanel {
         }
     }
 
-    /// 터미널 창을 그린다. 창을 닫아도(숨겨도) 셸은 그대로 둔다.
-    pub fn ui(&mut self, ui: &mut egui::Ui, cwd: Option<&Path>) {
+    /// 터미널 창을 그린다. 창을 닫아도(숨겨도) 셸은 그대로 둔다. Ctrl+클릭한 소스 자리와 그 기준 폴더를 돌려준다.
+    pub fn ui(&mut self, ui: &mut egui::Ui, cwd: Option<&Path>) -> Option<(Frame, PathBuf)> {
         let ctx = ui.ctx().clone();
         // 저장된 배치로 처음부터 열려 있어도 같다. 탭을 모두 닫은 뒤에는 "+"로 띄운다.
         if !std::mem::replace(&mut self.started, true) {
@@ -143,7 +149,9 @@ impl TerminalPanel {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if self.active < self.tabs.len() {
-            self.screen_ui(ui);
+            self.screen_ui(ui)
+        } else {
+            None
         }
     }
 
@@ -175,7 +183,7 @@ impl TerminalPanel {
         }
     }
 
-    fn screen_ui(&mut self, ui: &mut egui::Ui) {
+    fn screen_ui(&mut self, ui: &mut egui::Ui) -> Option<(Frame, PathBuf)> {
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let (cell_width, cell_height) =
             ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -231,6 +239,26 @@ impl TerminalPanel {
             font,
         };
         paint(ui, rect, &snapshot, &geometry, focused);
+        let link = (response.contains_pointer() && crate::editor_view::click_modifiers(ui).command)
+            .then(|| response.interact_pointer_pos().or(response.hover_pos()))
+            .flatten()
+            .and_then(|pos| link_at(&snapshot, cell_at(pos)));
+        if let Some((cells, _)) = &link {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+            let stroke = Stroke::new(1.0, ui.visuals().hyperlink_color);
+            for &(line, column) in cells {
+                let width = if snapshot.line(line)[column].wide {
+                    2
+                } else {
+                    1
+                };
+                let r = geometry.cell_rect(line, column, width);
+                ui.painter_at(rect).line_segment(
+                    [r.left_bottom() - Vec2::Y, r.right_bottom() - Vec2::Y],
+                    stroke,
+                );
+            }
+        }
         if let Some(code) = tab.terminal.exited() {
             let code = code.map(|c| format!("(코드 {c})")).unwrap_or_default();
             let note = if tab.run.is_some() {
@@ -267,7 +295,32 @@ impl TerminalPanel {
             current_text_value: Some(snapshot.text()),
             ..egui::WidgetInfo::labeled(egui::accesskit::Role::Terminal, true, &label)
         });
+        let (_, frame) = link.filter(|_| response.clicked())?;
+        Some((frame, tab.dir.clone()))
     }
+}
+
+/// 화면의 `at`(줄, 열)에 적힌 소스 자리와 그 글자들의 칸.
+fn link_at(snapshot: &Snapshot, at: Spot) -> Option<(Vec<Spot>, Frame)> {
+    let (text, places) = snapshot.whole_line(at.0);
+    console_link::links(&text)
+        .into_iter()
+        .find_map(|(range, frame)| {
+            let cells: Vec<_> = places
+                .iter()
+                .filter(|(byte, _)| range.contains(byte))
+                .map(|&(_, cell)| cell)
+                .collect();
+            let hit = cells.iter().any(|&(line, column)| {
+                let width = if snapshot.line(line)[column].wide {
+                    2
+                } else {
+                    1
+                };
+                line == at.0 && (column..column + width).contains(&at.1)
+            });
+            hit.then_some((cells, frame))
+        })
 }
 
 fn tab_title(tab: &Tab) -> String {

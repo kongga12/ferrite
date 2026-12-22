@@ -169,6 +169,37 @@ fn 고른_글자를_꺼낸다() {
     assert_eq!(terminal.selection_text(), None);
 }
 
+#[test]
+fn 폭에서_접힌_줄을_잇는다() {
+    let long = format!("start-{}-가나다-end", "0123456789".repeat(12));
+    let line = format!("echo {long}& echo next& echo last");
+    let args: &[&str] = if cfg!(windows) {
+        &["/c", &line]
+    } else {
+        &["-c", &line.replace("& ", "; ")]
+    };
+    let mut terminal = spawn(shell(args));
+    wait(&mut terminal, "종료", |t| {
+        t.exited().is_some() && t.snapshot().text().contains("last")
+    });
+    let snapshot = terminal.snapshot();
+    let rows: Vec<_> = (0..snapshot.lines)
+        .filter(|&l| snapshot.whole_line(l).0.trim_end() == long)
+        .collect();
+    assert_eq!(rows.len(), 2, "{}", snapshot.text());
+    let (text, places) = snapshot.whole_line(rows[1]);
+    let at = |word: &str| {
+        let byte = text.find(word).unwrap();
+        places.iter().find(|(b, _)| *b == byte).unwrap().1
+    };
+    assert_eq!(at("start"), (rows[0], 0));
+    // `start-`와 숫자 120개, `-` 다음. 화면은 80칸이고 한글은 두 칸씩이다.
+    assert_eq!(at("가"), (rows[1], 127 - 80));
+    assert_eq!(at("-end"), (rows[1], 127 - 80 + 6));
+    assert_eq!(snapshot.whole_line(rows[1] + 1).0.trim_end(), "next");
+    assert_eq!(snapshot.whole_line(snapshot.lines).0, "");
+}
+
 /// 셸이 남으면 작업 폴더를 쥐고 있어 지우지 못한다. 띄운 지 0.1초 안에 닫으면 ConPTY를 닫아도 셸이 끝나지 않는다.
 #[cfg(windows)]
 #[test]

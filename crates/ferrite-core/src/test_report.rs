@@ -1467,34 +1467,37 @@ pub fn frames(case: &Case) -> Vec<Frame> {
             class: None,
         });
     }
-    for text in case.detail.lines() {
-        let frame = if let Some(c) = JAVA_FRAME.captures(text) {
-            let class = c[1].split('$').next().unwrap_or(&c[1]).to_owned();
-            Some((c[2].to_owned(), c[3].parse().ok(), Some(class)))
-        } else if let Some(c) = PYTHON_FRAME.captures(text) {
-            let (file, line) = match c.get(1) {
-                Some(file) => (file.as_str(), &c[2]),
-                None => (&c[3], &c[4]),
-            };
-            Some((file.to_owned(), line.parse().ok(), None))
-        } else {
-            // 표준 라이브러리의 프레임(`/rustc/…`)은 열 수 없다.
-            GO_FRAME
-                .captures(text)
-                .or_else(|| RUST_FRAME.captures(text))
-                .filter(|c| !c[1].starts_with("/rustc/"))
-                .map(|c| (c[1].to_owned(), c[2].parse().ok(), None))
-        };
-        if let Some((file, Some(line), class)) = frame {
-            frames.push(Frame {
-                text: text.trim().to_owned(),
-                file,
-                line,
-                class,
-            });
-        }
-    }
+    frames.extend(
+        case.detail
+            .lines()
+            .filter_map(|text| Some(frame_in(text)?.1)),
+    );
     frames
+}
+
+/// 줄 하나의 스택 프레임과, 그 안에서 파일과 줄 번호가 적힌 범위(바이트).
+pub(crate) fn frame_in(text: &str) -> Option<(std::ops::Range<usize>, Frame)> {
+    let (file, line, class) = if let Some(c) = JAVA_FRAME.captures(text) {
+        let class = c[1].split('$').next().unwrap_or(&c[1]).to_owned();
+        (c.get(2)?, c.get(3)?, Some(class))
+    } else if let Some(c) = PYTHON_FRAME.captures(text) {
+        let (file, line) = c.get(1).zip(c.get(2)).or(c.get(3).zip(c.get(4)))?;
+        (file, line, None)
+    } else {
+        // 표준 라이브러리의 프레임(`/rustc/…`)은 열 수 없다.
+        let c = GO_FRAME
+            .captures(text)
+            .or_else(|| RUST_FRAME.captures(text))
+            .filter(|c| !c[1].starts_with("/rustc/"))?;
+        (c.get(1)?, c.get(2)?, None)
+    };
+    let frame = Frame {
+        text: text.trim().to_owned(),
+        file: file.as_str().to_owned(),
+        line: line.as_str().parse().ok()?,
+        class,
+    };
+    Some((file.start()..line.end(), frame))
 }
 
 /// 명령 줄의 ASCII 밖 글자(한글 테스트 이름)가 테스트 도구에 그대로 가는지. Windows의 Java는 명령 줄을 ANSI 코드
