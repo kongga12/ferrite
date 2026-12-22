@@ -296,6 +296,9 @@ fn recent_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ferrite").join("recent.json"))
 }
 
+/// 최근 파일 목록에 둘 개수.
+const VISITED_MAX: usize = 50;
+
 /// 최근 폴더 목록에 둘 개수.
 const RECENT_MAX: usize = 10;
 
@@ -787,6 +790,8 @@ pub struct FerriteApp {
     inlay_seen: Option<(InlayAsk, Instant)>,
     /// 지난 프레임의 활성 문서 경로. 자동 저장이 탭을 떠난 것을 알아챈다.
     auto_save_last: Option<PathBuf>,
+    /// 본 파일들(최근 것이 먼저, `VISITED_MAX`개까지). 닫은 파일도 남는다.
+    visited: Vec<PathBuf>,
     /// 설정 파일을 저장해 다음 프레임에 다시 적용해야 한다.
     settings_changed: bool,
     /// 자동 업데이트(새 판 확인, 받기, 닫을 때 설치).
@@ -901,6 +906,7 @@ impl FerriteApp {
             focus_retry: 0,
             settings,
             auto_save_last: None,
+            visited: Vec::new(),
             inlay_seen: None,
             settings_changed: false,
             updater: Default::default(),
@@ -1978,6 +1984,7 @@ impl FerriteApp {
                 }
             }
             Command::QuickOpen => self.open_quick_open(ctx),
+            Command::RecentFiles => self.open_recent_files(),
             Command::SymbolSearch => self.symbol_search.show(),
             Command::Outline => self.show_outline(),
             Command::Terminal => self.toggle_terminal(),
@@ -3293,6 +3300,39 @@ impl FerriteApp {
         }
     }
 
+    /// 지금 보는 파일을 최근 파일의 맨 앞에 둔다. 프레임마다 한 번 보므로, 이름 바꾸기처럼 잠깐 열었다 돌아온 파일은
+    /// 들지 않는다.
+    fn note_visited(&mut self) {
+        let Some(path) = self.active.and_then(|i| self.docs.get(i)).map(|d| &d.path) else {
+            return;
+        };
+        if self.visited.first() != Some(path) {
+            let path = path.clone();
+            self.visited.retain(|p| *p != path);
+            self.visited.insert(0, path);
+            self.visited.truncate(VISITED_MAX);
+        }
+    }
+
+    /// 최근에 본 파일을 골라 연다. 아직 보지 않은 탭(되살린 것 등)은 뒤에 붙이고, 없어진 파일은 뺀다.
+    fn open_recent_files(&mut self) {
+        self.note_visited();
+        let mut files = self.visited.clone();
+        for doc in &self.docs {
+            if !files.contains(&doc.path) {
+                files.push(doc.path.clone());
+            }
+        }
+        files.retain(|p| p.is_file());
+        if files.is_empty() {
+            self.status = "최근에 본 파일이 없습니다".into();
+            return;
+        }
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        self.quick_open
+            .show_recent(&root.unwrap_or_default(), &files);
+    }
+
     fn open_quick_open(&mut self, ctx: &egui::Context) {
         match self.tree.as_ref().map(|t| t.root().to_path_buf()) {
             Some(root) => self.quick_open.show(&root, ctx),
@@ -4038,6 +4078,12 @@ impl FerriteApp {
                     if ui.add_enabled(project, item).clicked() {
                         ui.close();
                         self.open_quick_open(&ctx);
+                    }
+                    let item = egui::Button::new("최근 파일…")
+                        .shortcut_text(self.keys.text(&ctx, Command::RecentFiles));
+                    if ui.add(item).clicked() {
+                        ui.close();
+                        self.open_recent_files();
                     }
                     let item = egui::Button::new("파일에서 찾기…")
                         .shortcut_text(self.keys.text(&ctx, Command::FindInFiles));
@@ -5962,6 +6008,7 @@ impl eframe::App for FerriteApp {
             self.settings = settings;
         }
         self.auto_save(ctx);
+        self.note_visited();
         self.intercept_close(ctx);
         // 확인 대화상자가 떠 있는 동안에는 단축키로 탭 목록이 바뀌지 않게 한다.
         if !self.modal_open() {
@@ -8251,6 +8298,88 @@ mod tests {
         assert!(!a.exists());
         drop(harness);
         remove_project(&dir);
+    }
+
+    #[test]
+    fn 최근_파일을_본_차례로_띄워_고른다() {
+        let dir = real_path(&search_project("recent-files"));
+        let outside = real_path(&search_project("recent-files-outside")).join("밖.txt");
+        let files = ["one.txt", "two.txt", "three.txt", "unseen.txt", "tab.txt"];
+        let path = |name: &str| dir.join(name);
+        for path in files.iter().map(|n| path(n)).chain([outside.clone()]) {
+            fs::write(path, "글\n").unwrap();
+        }
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        harness.state_mut().open_recent_files();
+        assert_eq!(harness.state().status, "최근에 본 파일이 없습니다");
+        // tab.txt는 열렸지만 보지는 않았다(같은 프레임에 다른 탭으로 넘어갔다).
+        harness.state_mut().open_file(path("tab.txt"));
+        for path in [
+            path("one.txt"),
+            outside.clone(),
+            path("two.txt"),
+            path("three.txt"),
+        ] {
+            harness.state_mut().open_file(path);
+            harness.run_ok();
+        }
+        let recent = |h: &mut Harness<'_, FerriteApp>| {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+            h.run_ok();
+            let (files, selected) = h.state().quick_open.shown();
+            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+            (files, selected)
+        };
+        let active = |h: &Harness<'_, FerriteApp>| h.state().docs[h.state().active.unwrap()].name();
+        let far = outside.to_string_lossy().replace('\\', "/");
+        let (shown, selected) = recent(&mut harness);
+        assert_eq!(
+            shown,
+            ["three.txt", "two.txt", far.as_str(), "one.txt", "tab.txt"]
+        );
+        assert_eq!(selected, 1);
+        // 바로 Enter를 누르면 앞에 본 파일로, 다시 하면 되돌아온다.
+        harness.key_press(Key::Enter);
+        harness.run_ok();
+        assert_eq!(active(&harness), "two.txt");
+        recent(&mut harness);
+        harness.key_press(Key::Enter);
+        harness.run_ok();
+        assert_eq!(active(&harness), "three.txt");
+        // 닫은 파일도 글자로 걸러 다시 열고, 프로젝트 밖의 파일도 연다.
+        for (path, query) in [(path("one.txt"), "one"), (outside.clone(), "밖")] {
+            let app = harness.state_mut();
+            let i = app.docs.iter().position(|d| d.path == path).unwrap();
+            app.close_tab(i);
+            recent(&mut harness);
+            harness.event(egui::Event::Text(query.to_owned()));
+            harness.run_ok();
+            harness.key_press(Key::Enter);
+            harness.run_ok();
+            let app = harness.state();
+            assert_eq!(app.docs[app.active.unwrap()].path, path);
+        }
+        // 지워진 파일은 뺀다.
+        fs::remove_file(path("two.txt")).unwrap();
+        let (shown, _) = recent(&mut harness);
+        assert_eq!(shown, [far.as_str(), "one.txt", "three.txt", "tab.txt"]);
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        // 파일로 이동은 그대로 프로젝트의 모든 파일에서 찾는다.
+        let ctx = harness.ctx.clone();
+        harness.state_mut().open_quick_open(&ctx);
+        // 새 목록이 오기 전에도 최근 파일이 남아 보이지 않는다.
+        assert!(harness.state().quick_open.shown().0.is_empty());
+        assert!(run_until_slow(&mut harness, |app| {
+            let (files, _) = app.quick_open.shown();
+            files.contains(&"unseen.txt") && !files.contains(&far.as_str())
+        }));
+        drop(harness);
+        remove_project(&dir);
+        remove_project(outside.parent().unwrap());
     }
 
     #[test]
