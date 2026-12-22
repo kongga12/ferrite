@@ -181,6 +181,36 @@ struct Use {
     place: Place,
     /// 이 자리가 가리키는 정의들의 자리. DB마다 매퍼를 따로 두면(`_Oracle.xml`, `_Mysql.xml`) 여럿이다.
     targets: Vec<Place>,
+    text: Text,
+}
+
+/// 쓰는 자리에 적힌 글. 이름을 바꿀 때 무엇을 고칠지 가린다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// 매퍼 이름의 글자(이어 붙인 식이면 마지막 조각이라 이름의 일부일 수 있다).
+    Name,
+    /// 문장 id 전체를 담은 상수. 그 상수의 값이 따로 쓰는 자리가 되므로 여기는 고치지 않는다.
+    Constant,
+    /// 이름만 담은 상수(`NS + LIST`). 다른 문장의 id에도 쓸 수 있어 함께 바꿀 수 없다.
+    Part,
+}
+
+/// 문장 id의 마지막 마디. iBatis는 id에 namespace까지 쓰기도 하는데(`Member.selectList`) Java는 앞을 상수로 이을 수
+/// 있어, 읽을 파일은 이 마디로 거른다.
+fn last_word(id: &str) -> &str {
+    id.rsplit('.').next().unwrap_or(id)
+}
+
+/// Java 글의 `offset`을 품은, 상수로 쓰거나 이은 식과 그 값. 모르는 상수가 들었으면 None.
+fn composed_at(
+    text: &str,
+    offset: usize,
+    constants: &java::Constants<'_>,
+) -> Option<(String, java::Composed)> {
+    java::composed(text)
+        .into_iter()
+        .filter(|c| c.range.start <= offset && offset <= c.range.end)
+        .find_map(|c| Some((constants.value_in(&c.value, &c.owner)?, c)))
 }
 
 /// 결과를 응답으로, 못 하는 까닭은 오류 응답으로 바꾼다. 빈 결과로 답하면 "참조가 없다"는 틀린 말이 된다.
@@ -438,7 +468,7 @@ impl Server {
         for (path, file) in &self.java {
             for ty in &file.types {
                 for endpoint in &ty.endpoints {
-                    if let Some(resolved) = constants.resolve(&endpoint.path) {
+                    if let Some(resolved) = constants.resolve(&endpoint.path, &ty.fqn) {
                         let endpoint = Endpoint {
                             path: resolved,
                             ..endpoint.clone()
@@ -866,7 +896,7 @@ impl Server {
         };
         let start = offset - length(&mut text[..offset].chars().rev());
         let end = offset + length(&mut text[offset..].chars());
-        if start == end || start < name_end - def.id.len() || name_end < end {
+        if start == end || start < name_end.saturating_sub(def.id.len()) || name_end < end {
             return Err("namespace가 아니라 id 위에 커서를 두세요".into());
         }
         // 이름은 어느 자리에서나 끝이 같다(`id`, `namespace.id`). 그래서 끝에서부터 센다.
@@ -902,7 +932,20 @@ impl Server {
         }
         let mut places: BTreeMap<PathBuf, BTreeSet<(usize, usize)>> = BTreeMap::new();
         let here = defs.iter().map(|(f, d)| ((*f).clone(), d.range.clone()));
-        for (file, range) in here.chain(uses.into_iter().map(|u| u.place)) {
+        let mut there = Vec::new();
+        for Use { place, text, .. } in uses {
+            match text {
+                Text::Constant => {}
+                Text::Name if place.1.len() >= from_end.0 => there.push(place),
+                Text::Name | Text::Part => {
+                    let name = place.0.file_name().unwrap_or_default().to_string_lossy();
+                    return Err(format!(
+                        "{name}에서 문장 id를 나눠 써서 함께 바꿀 수 없습니다. 아무것도 바꾸지 않았습니다"
+                    ));
+                }
+            }
+        }
+        for (file, range) in here.chain(there) {
             let word_at = (range.end.saturating_sub(from_end.0), range.end - from_end.1);
             places.entry(file).or_default().insert(word_at);
         }
@@ -938,10 +981,19 @@ impl Server {
             // 커서가 이름의 끝이면 그 뒤의 괄호를 가리킨다. 낱말의 시작에서 본다.
             let word = text[..offset].chars().rev().take_while(|c| is_word(*c));
             let start = offset - word.map(char::len_utf8).sum::<usize>();
-            let target = java::target_at(&text, start)?;
-            let end = match &target {
-                Target::Method { name, .. } => start + name.len(),
-                Target::StatementId(_) => offset + text[offset..].find('"')?,
+            let constants = java::Constants::collect(self.java.values());
+            let (target, end) = match composed_at(&text, start, &constants) {
+                // 상수의 이름과 앞에 이은 namespace는 매퍼의 이름이 아니다.
+                Some((id, at)) => (at.tail_constant.is_none() && at.tail.contains(&start))
+                    .then_some((Target::StatementId(id), at.tail.end))?,
+                None => {
+                    let target = java::target_at(&text, start)?;
+                    let end = match &target {
+                        Target::Method { name, .. } => start + name.len(),
+                        Target::StatementId(_) => offset + text[offset..].find('"')?,
+                    };
+                    (target, end)
+                }
             };
             let found = self.statements(Some(target));
             let defs: Vec<_> = found.iter().filter_map(|p| self.def_in(p)).collect();
@@ -972,10 +1024,14 @@ impl Server {
             .map(|(file, def)| ((*file).clone(), def.range.clone()))
             .collect();
         let mut found = Vec::new();
-        let mut push = |file: &Path, range: Range<usize>, targets: Vec<Place>| {
+        let mut push = |file: &Path, range: Range<usize>, targets: Vec<Place>, text: Text| {
             if targets.iter().any(|t| places.contains(t)) {
                 let place = (file.to_path_buf(), range);
-                found.push(Use { place, targets });
+                found.push(Use {
+                    place,
+                    targets,
+                    text,
+                });
             }
         };
         let mut mappers: Vec<_> = self.index.mappers.iter().collect();
@@ -990,7 +1046,7 @@ impl Server {
                     let targets = self.index.targets(mapper, reference).into_iter();
                     let targets = targets
                         .map(|(target, d)| (target.unwrap_or(file).clone(), d.range.clone()));
-                    push(file, reference.range.clone(), targets.collect());
+                    push(file, reference.range.clone(), targets.collect(), Text::Name);
                 }
             }
         }
@@ -1008,6 +1064,11 @@ impl Server {
         if statements.is_empty() {
             return found;
         }
+        let constants = java::Constants::collect(self.java.values());
+        let statements: Vec<_> = statements
+            .into_iter()
+            .map(|(id, interface)| (id, interface, constants.names_ending(last_word(id))))
+            .collect();
         let mut sources: Vec<PathBuf> = self.java.keys().cloned().collect();
         sources.sort();
         let uses = in_parallel(&sources, &|source| {
@@ -1015,28 +1076,69 @@ impl Server {
                 Some(rope) => rope.to_string(),
                 None => read_text(source)?,
             };
-            let uses: Vec<_> = statements
+            let mut uses: Vec<_> = statements
                 .iter()
-                .flat_map(|(id, interface)| self.statement_uses(&text, id, *interface))
+                .flat_map(|(id, interface, names)| {
+                    let mut found = self.composed_uses(&text, id, names, &constants);
+                    let whole: Vec<_> = found.iter().map(|(range, ..)| range.clone()).collect();
+                    found.extend(self.statement_uses(&text, id, *interface, &whole));
+                    found
+                })
                 .collect();
+            uses.sort_by_key(|(range, ..)| range.start);
             (!uses.is_empty()).then(|| (source.clone(), uses))
         });
         for (source, uses) in uses {
-            for (range, targets) in uses {
-                push(&source, range, targets);
+            for (range, targets, text) in uses {
+                push(&source, range, targets, text);
             }
         }
         found
     }
 
+    /// Java 글에서 매퍼 문장 `id`를 상수로 쓰거나 이어 쓴 자리(`list(SELECT_LIST)`, `NS + "selectList"`)와 그것이
+    /// 가리키는 문장들. `names`는 값이 id의 마지막 마디로 끝나는 상수들이다. 자리는 식의 마지막 조각이다.
+    fn composed_uses(
+        &self,
+        text: &str,
+        id: &str,
+        names: &[&str],
+        constants: &java::Constants<'_>,
+    ) -> Vec<(Range<usize>, Vec<Place>, Text)> {
+        let quoted = || text.contains('+') && text.contains(&format!("{}\"", last_word(id)));
+        if !names.iter().any(|name| text.contains(name)) && !quoted() {
+            return Vec::new();
+        }
+        let resolve = |value: &str, owner: &str| constants.value_in(value, owner);
+        let targets = |id: String| self.statements(Some(Target::StatementId(id)));
+        java::composed(text)
+            .into_iter()
+            .filter_map(|c| {
+                let whole = resolve(&c.value, &c.owner).filter(|v| v.ends_with(id))?;
+                let found = targets(whole);
+                let Some(constant) = c.tail_constant else {
+                    let start = c.tail.end - c.tail.len().min(id.len());
+                    return Some((start..c.tail.end, found, Text::Name));
+                };
+                let alone = resolve(&constant, &c.owner).map(targets);
+                let kind = match alone.as_ref() == Some(&found) {
+                    true => Text::Constant,
+                    false => Text::Part,
+                };
+                Some((c.tail, found, kind))
+            })
+            .collect()
+    }
+
     /// Java 글에서 매퍼 문장을 부르는 이 이름의 자리(Mapper 메서드의 선언·호출, 문자열 id의 끝)와 그것이 가리키는
-    /// 문장들. `interface`는 namespace의 짧은 이름이다.
+    /// 문장들. `interface`는 namespace의 짧은 이름이고, `composed`는 `composed_uses`가 이미 찾은 자리다.
     fn statement_uses(
         &self,
         text: &str,
         id: &str,
         interface: Option<&str>,
-    ) -> Vec<(Range<usize>, Vec<Place>)> {
+        composed: &[Range<usize>],
+    ) -> Vec<(Range<usize>, Vec<Place>, Text)> {
         let typed = interface.is_some_and(|name| text.contains(name));
         text.match_indices(id)
             .map(|(at, _)| at..at + id.len())
@@ -1045,9 +1147,10 @@ impl Server {
                 let rest = &text[range.end..];
                 rest.starts_with('"') || (typed && rest.trim_start().starts_with('('))
             })
+            .filter(|range| !composed.iter().any(|c| c.end == range.end))
             .map(|range| {
                 let targets = self.statements(java::target_at(text, range.start));
-                (range, targets)
+                (range, targets, Text::Name)
             })
             .collect()
     }
@@ -1113,17 +1216,19 @@ impl Server {
             })
             .collect();
         let here = (path.clone(), def.range.clone());
-        // Mapper 인터페이스가 없으면 DAO 방식이다. id로 끝나는 문자열이 든 Java 파일만 분석한다.
+        // Mapper 인터페이스가 없으면 DAO 방식이다. id로 끝나는 문자열이나 상수가 든 Java 파일만 분석한다.
         let dao = callers.is_empty();
-        let quoted = format!("{}\"", def.id);
+        let quoted = format!("{}\"", last_word(&def.id));
+        let constants = java::Constants::collect(self.java.values());
+        let names = constants.names_ending(last_word(&def.id));
         for file in self.java.keys().filter(|_| dao) {
             let text = self.rope(file).to_string();
-            if !text.contains(&quoted) {
+            if !text.contains(&quoted) && !names.iter().any(|name| text.contains(name)) {
                 continue;
             }
             for arg in java::string_args(&text) {
-                let id = Target::StatementId(arg.value.clone());
-                if !self.statements(Some(id)).contains(&here) {
+                let id = constants.value_of(&arg).map(Target::StatementId);
+                if !self.statements(id).contains(&here) {
                     continue;
                 }
                 add_caller(&mut callers, file, &arg);
@@ -1165,10 +1270,11 @@ impl Server {
                 .into_iter()
                 .for_each(|t| push(t, None));
         }
+        let constants = java::Constants::collect(self.java.values());
         let args = java::string_args(&rope.to_string());
         for arg in args.iter().filter(|a| a.method_range.contains(&offset)) {
-            let id = Target::StatementId(arg.value.clone());
-            for target in self.statements(Some(id)) {
+            let id = constants.value_of(arg).map(Target::StatementId);
+            for target in self.statements(id) {
                 push(target, Some(&arg.range));
             }
         }
@@ -1297,22 +1403,17 @@ impl Server {
     /// Java: Mapper 메서드(선언·호출)나 문자열 문장 id → 매퍼 XML 문장, 문자열 뷰 이름 → JSP(Tiles 정의면
     /// 그 정의가 적은 JSP).
     fn java_targets(&self, text: &str, offset: usize) -> Vec<(PathBuf, Range<usize>)> {
-        let target = java::target_at(text, offset);
+        // 상수로 쓰거나 이은 것(`return VIEW_LIST;`, `list(NS + "selectList")`)은 풀어 본다.
+        let constants = java::Constants::collect(self.java.values());
+        let target = match composed_at(text, offset, &constants) {
+            Some((value, _)) => Some(Target::StatementId(value)),
+            None => java::target_at(text, offset),
+        };
         // 컨트롤러가 돌려주는 뷰 이름(`return "sample/list";`, `new ModelAndView("…")`). 파일이
         // 있을 때만 대상이라 다른 문자열에 잘못 붙지 않는다.
         let views = match &target {
             Some(Target::StatementId(name)) => self.view_files(name),
-            // 상수로 돌려주는 뷰 이름(`return VIEW_LIST;`)은 그 상수를 풀어 본다.
-            _ => {
-                let constants = java::Constants::collect(self.java.values());
-                let here = |r: &Range<usize>| r.start <= offset && offset <= r.end;
-                java::string_args(text)
-                    .iter()
-                    .filter(|arg| arg.uses_constants() && here(&arg.range))
-                    .filter_map(|arg| constants.value_of(arg))
-                    .flat_map(|view| self.view_files(&view))
-                    .collect()
-            }
+            _ => Vec::new(),
         };
         self.statements(target)
             .into_iter()
