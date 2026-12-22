@@ -16,8 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use ferrite_core::console_link;
 use ferrite_core::debug_config::{self, CustomAdapter, DebugConfig};
-use ferrite_core::test_report::without_json;
+use ferrite_core::test_report::{Frame, without_json};
 use ferrite_dap::cdp::{self, Proxy};
 use ferrite_dap::page_lines::{self, PageMap};
 use ferrite_dap::{
@@ -469,6 +470,8 @@ pub struct Debugger {
     sources: Option<PathBuf>,
     /// 프로젝트 폴더(화면 스크립트를 만든 JSP를 찾는다).
     root: Option<PathBuf>,
+    /// 대상의 작업 폴더(빌드하는 동안은 프로젝트 폴더). 출력에 적힌 상대 경로의 기준이다.
+    cwd: PathBuf,
     /// js-debug 세션의 JSP 잇기. 다른 어댑터면 None.
     pages: Option<Pages>,
     /// 소스(열쇠)를 알린 세션. js-debug는 다른 사이트의 `<iframe>`을 페이지 세션 아래의 세션으로 따로 열고, 소스
@@ -593,6 +596,7 @@ impl Debugger {
             adapter: config.adapter.clone(),
             console: format!("[디버그 시작: {}]\n", config.name),
             root: Some(root.to_path_buf()),
+            cwd: root.to_path_buf(),
             ..Default::default()
         };
         // JSP 중단점은 js-debug에 보내지 않고 화면 스크립트를 불러올 때 그 줄로 바꿔 건다.
@@ -638,6 +642,9 @@ impl Debugger {
     ) -> Result<(), String> {
         let wake = self.ctx.clone();
         self.scratch = adapters::scratch_of(adapter);
+        if let Some(cwd) = launch.arguments["cwd"].as_str() {
+            self.cwd = self.cwd.join(cwd);
+        }
         let mut session = DebugSession::start(adapter, launch, breakpoints, move || {
             if let Some(ctx) = &wake {
                 ctx.request_repaint();
@@ -2250,7 +2257,8 @@ impl Debugger {
     }
 
     /// "디버그 출력" 창: 대상의 출력과 식 계산.
-    pub fn console_ui(&mut self, ui: &mut egui::Ui) {
+    /// Ctrl+클릭한 소스 자리와 그 기준 폴더를 돌려준다.
+    pub fn console_ui(&mut self, ui: &mut egui::Ui) -> Option<(Frame, PathBuf)> {
         let mut evaluate = false;
         let hint = if self.is_stopped() || !adapters::evaluates_while_running(&self.adapter) {
             "멈춘 자리에서 계산할 식"
@@ -2277,8 +2285,32 @@ impl Debugger {
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&self.console).monospace()).wrap());
-            });
+                // 누른 글자를 찾으려고 글 배치를 먼저 해 둔다(레이블은 받은 배치를 그대로 쓴다).
+                let galley = egui::WidgetText::from(egui::RichText::new(&self.console).monospace())
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Wrap),
+                        ui.available_width(),
+                        egui::TextStyle::Monospace,
+                    );
+                let response = ui.add(egui::Label::new(galley.clone()));
+                if !response.contains_pointer() || !crate::editor_view::click_modifiers(ui).command
+                {
+                    return None;
+                }
+                let pointer = response.interact_pointer_pos().or(response.hover_pos())?;
+                let origin = response.rect.min;
+                let (cells, frame) = link_at(&galley, pointer - origin)?;
+                ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                let stroke = egui::Stroke::new(1.0, ui.visuals().hyperlink_color);
+                for cell in cells {
+                    let cell = cell.translate(origin.to_vec2());
+                    ui.painter()
+                        .line_segment([cell.left_bottom(), cell.right_bottom()], stroke);
+                }
+                response.clicked().then(|| (frame, self.cwd.clone()))
+            })
+            .inner
     }
 
     #[cfg(test)]
@@ -2348,6 +2380,39 @@ pub(crate) fn tail(text: &str, lines: usize) -> String {
         .collect();
     tail.reverse();
     tail.join(" / ")
+}
+
+/// 배치한 출력의 `at`에 적힌 소스 자리와 그 글자들의 네모.
+fn link_at(galley: &egui::Galley, at: egui::Vec2) -> Option<(Vec<egui::Rect>, Frame)> {
+    let text = galley.text();
+    let index = galley.cursor_from_pos(at).index.0;
+    let byte = text
+        .char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte);
+    let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    let line = &text[start..end];
+    let first = text[..start].chars().count();
+    // 접힌 줄에서는 글자의 왼쪽은 다음 행, 오른쪽은 앞 행의 자리다.
+    let edge = |index: usize, prefer_next_row| {
+        galley.pos_from_cursor(egui::text::CCursor {
+            index: index.into(),
+            prefer_next_row,
+        })
+    };
+    console_link::links(line)
+        .into_iter()
+        .find_map(|(range, frame)| {
+            let from = first + line[..range.start].chars().count();
+            let cells: Vec<_> = (from..from + line[range].chars().count())
+                .map(|i| egui::Rect::from_min_max(edge(i, true).min, edge(i + 1, false).max))
+                .collect();
+            cells
+                .iter()
+                .any(|cell| cell.contains(at.to_pos2()))
+                .then_some((cells, frame))
+        })
 }
 
 /// 구성의 어댑터를 띄울 방법. `debug.toml`의 `[[adapter]]`가 먼저이고, 없으면 목록의 어댑터(설치한 것,
@@ -2495,6 +2560,57 @@ impl Debugger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 창이 좁아 접힌 줄에서도 글자마다 제자리를 찾는다. 한글이 앞에 있어도 같다.
+    #[test]
+    fn 접힌_출력에서도_누른_자리를_찾는다() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let text = "시작\n가나다 src/main/java/egov/board/a.js:12 과 web/b.js:3\n끝 c.js:9\n";
+        for width in [f32::INFINITY, 200.0, 60.0] {
+            let galley = ctx.fonts_mut(|f| {
+                f.layout(
+                    text.to_owned(),
+                    egui::FontId::monospace(13.0),
+                    egui::Color32::WHITE,
+                    width,
+                )
+            });
+            assert_eq!(galley.rows.len() > 4, width < 300.0, "{width}");
+            let mut index = 0;
+            let mut read = String::new();
+            for row in &galley.rows {
+                for glyph in &row.glyphs {
+                    let center = row.pos.to_vec2() + glyph.logical_rect().center().to_vec2();
+                    if let Some((cells, frame)) = link_at(&galley, center) {
+                        read.push(glyph.chr);
+                        let shown = format!("{}:{}", frame.file, frame.line);
+                        assert_eq!(cells.len(), shown.chars().count(), "{width}");
+                    } else {
+                        read.push(' ');
+                    }
+                    index += 1;
+                }
+            }
+            assert_eq!(index, text.chars().filter(|&c| c != '\n').count());
+            assert_eq!(
+                read.split_whitespace().collect::<Vec<_>>(),
+                ["src/main/java/egov/board/a.js:12", "web/b.js:3", "c.js:9"],
+                "{width}"
+            );
+        }
+        // 줄 끝 오른쪽의 빈 곳은 자리가 아니다.
+        let galley = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "a.js:1".into(),
+                egui::FontId::monospace(13.0),
+                egui::Color32::WHITE,
+            )
+        });
+        assert!(link_at(&galley, galley.size() + egui::vec2(20.0, -2.0)).is_none());
+    }
 
     #[test]
     fn debug_toml의_사용자_어댑터를_먼저_고른다() {

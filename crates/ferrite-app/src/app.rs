@@ -1477,7 +1477,7 @@ impl FerriteApp {
         }
     }
 
-    /// 터미널에 찍힌 소스 자리를 연다. 없으면 상태 표시줄에 알린다.
+    /// 터미널이나 디버그 출력에 찍힌 소스 자리를 연다. 없으면 상태 표시줄에 알린다.
     fn open_console_link(&mut self, frame: &Frame, dir: &Path) {
         let path = match &self.tree {
             Some(tree) => test_report::resolve(tree.root(), dir, frame),
@@ -5851,7 +5851,11 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
                     app.on_debug_notice(notice);
                 }
             }
-            Pane::DebugConsole => app.debugger.console_ui(ui),
+            Pane::DebugConsole => {
+                if let Some((frame, dir)) = app.debugger.console_ui(ui) {
+                    app.open_console_link(&frame, &dir);
+                }
+            }
             Pane::Sql => app.sql.ui(ui, &app.db),
             Pane::Schema => {
                 if let Some(action) = app.schema.ui(ui, &app.db) {
@@ -12822,6 +12826,143 @@ third"
         click(&mut harness, "tool.js:7", Modifiers::COMMAND);
         assert_eq!(shown(&harness), Some((tool.clone(), 7)));
         // 이어서 치는 글자는 셸이 아니라 에디터로 간다.
+        harness.event(egui::Event::Text("X".into()));
+        harness.run_ok();
+        assert!(
+            harness
+                .state()
+                .docs
+                .iter()
+                .any(|d| d.path == tool && d.is_dirty())
+        );
+        click(&mut harness, "missing.js", Modifiers::COMMAND);
+        assert!(
+            harness.state().status.contains("missing.js"),
+            "{}",
+            harness.state().status
+        );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 디버그_출력의_오류_줄을_ctrl_클릭하면_그_줄을_연다() {
+        let dir = real_path(&std::env::temp_dir())
+            .join(format!("ferrite-console-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let lines = "// line\n".repeat(60);
+        write("src/main/java/egov/admin/Board.java", &lines);
+        let service = write("src/main/java/egov/board/Board.java", &lines);
+        // 이름이 같은 파일이 다른 폴더에도 있다. 상대 경로는 대상의 작업 폴더에서 찾는다.
+        write("admin/tool.js", &lines);
+        write("zone/tool.js", &lines);
+        let tool = write("web/tool.js", &lines);
+        write(
+            "error.log",
+            "\tat egov.board.Board.select(Board.java:42)\ntool.js:7:1 error\nmissing.js:3 error\nlog-done\n",
+        );
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        // 빌드 명령의 출력도 이 창에 적힌다. 어댑터에는 붙지 못하고 끝난다.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap();
+        let config = ferrite_core::debug_config::DebugConfig {
+            name: "로그".into(),
+            adapter: "java".into(),
+            request: "launch".into(),
+            arguments: serde_json::json!({ "cwd": "web" }),
+            build: Some(
+                if cfg!(windows) {
+                    "type error.log"
+                } else {
+                    "cat error.log"
+                }
+                .into(),
+            ),
+        };
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.debugger
+            .start(
+                &config,
+                &dir,
+                None,
+                Default::default(),
+                ferrite_dap::Adapter::Tcp(closed),
+                &ctx,
+            )
+            .unwrap();
+        dock::show(&mut app.layout, Pane::DebugConsole);
+        for _ in 0..600 {
+            harness.run_ok();
+            if harness.state().debugger.console().contains("[오류]") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        harness.run_ok();
+
+        let click = |harness: &mut Harness<'_, FerriteApp>, word: &str, modifiers| {
+            let text = harness.state().debugger.console().to_owned();
+            let (row, column) = text
+                .lines()
+                .enumerate()
+                .find_map(|(row, line)| Some((row, line.find(word)?)))
+                .unwrap_or_else(|| panic!("{word} 없음:\n{text}"));
+            // 탭 글자는 네 칸이다.
+            let line = text.lines().nth(row).unwrap();
+            let column = column + 3 * line[..column].matches('\t').count();
+            let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+            let (width, height) = harness
+                .ctx
+                .fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+            let rect = harness.get_by_label_contains("log-done").rect();
+            let pos =
+                rect.min + egui::vec2((column as f32 + 1.5) * width, (row as f32 + 0.5) * height);
+            harness.hover_at(pos);
+            harness.run_ok();
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                });
+            }
+            harness.run_ok();
+        };
+        let shown = |harness: &Harness<'_, FerriteApp>| {
+            let app = harness.state();
+            let doc = &app.docs[app.active?];
+            let line = doc.buffer.rope().char_to_line(doc.buffer.selection().head);
+            Some((doc.path.clone(), line + 1))
+        };
+        click(&mut harness, "tool.js:7", Modifiers::NONE);
+        // Ctrl을 누르고 올리기만 하면 손가락 커서로 알리고 열지는 않는다.
+        harness.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        harness.run_ok();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        assert_eq!(shown(&harness), None);
+        harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        click(&mut harness, "log-done", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), None);
+        click(&mut harness, "Board.java:42", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), Some((service, 42)));
+        click(&mut harness, "tool.js:7", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), Some((tool.clone(), 7)));
+        // 이어서 치는 글자는 에디터로 간다.
         harness.event(egui::Event::Text("X".into()));
         harness.run_ok();
         assert!(
