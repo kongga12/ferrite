@@ -1539,12 +1539,18 @@ impl FerriteApp {
                 false => notes.push(self.status.clone()),
             }
         }
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped.iter().map(|&i| self.docs[i].name()).collect();
-            notes.push(format!(
-                "밖에서 바뀌거나 지워져 남긴 파일: {}",
-                names.join(", ")
-            ));
+        let (changed, removed): (Vec<&Document>, Vec<&Document>) = skipped
+            .iter()
+            .map(|&i| &self.docs[i])
+            .partition(|doc| doc.path.is_file());
+        for (docs, why) in [
+            (changed, "밖에서 바뀌어 남긴 파일"),
+            (removed, "지워져 남긴 파일(하나씩 저장하면 다시 만듭니다)"),
+        ] {
+            if !docs.is_empty() {
+                let names: Vec<String> = docs.iter().map(|doc| doc.name()).collect();
+                notes.push(format!("{why}: {}", names.join(", ")));
+            }
         }
         if saved > 0 {
             notes.insert(0, format!("파일 {saved}개를 저장했습니다"));
@@ -5686,7 +5692,7 @@ impl FerriteApp {
         };
         let message = match pending {
             PendingClose::Tab(i) => {
-                format!("'{}'의 변경 사항을 저장할까요?", self.docs[*i].title())
+                format!("'{}'의 변경 사항을 저장할까요?", self.docs[*i].name())
             }
             PendingClose::App => format!(
                 "저장하지 않은 파일이 {}개 있습니다. 저장할까요?",
@@ -8403,6 +8409,8 @@ mod tests {
         let choose = |h: &mut Harness<'_, FerriteApp>, pending: PendingClose, choice: &str| {
             h.state_mut().pending_close = Some(pending);
             h.run();
+            // 탭을 닫을 때 묻는 글에는 탭의 `●`가 아니라 파일 이름만 쓴다.
+            assert!(h.query_by_label_contains("'●").is_none());
             h.get_by_label(choice).click();
             h.run();
         };
@@ -8485,7 +8493,11 @@ mod tests {
             status.starts_with("파일 2개를 저장했습니다 · 저장 실패: "),
             "{status}"
         );
-        for part in ["못씀.txt", "남긴 파일: 지움.txt, 충돌.txt"] {
+        for part in [
+            "못씀.txt",
+            "밖에서 바뀌어 남긴 파일: 충돌.txt",
+            "다시 만듭니다): 지움.txt",
+        ] {
             assert!(status.contains(part), "{status}");
         }
         // 단축키로도 부른다.
