@@ -9,6 +9,7 @@ use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use ferrite_core::buffer::{Buffer, Indent, Selection, detect_indent};
 use ferrite_core::settings::{self, Settings, Theme};
 use ferrite_core::syntax::{Lang, MAX_SYNTAX_BYTES, Syntax};
+use ferrite_core::test_report::{self, Frame};
 use ferrite_core::text_file::{self, Encoding, LineEnding, TextContent, TextFileError};
 use ferrite_core::{editorconfig, fs_ops, search};
 
@@ -1473,6 +1474,25 @@ impl FerriteApp {
                 split.other = Some(other);
                 split.right = right;
             }
+        }
+    }
+
+    /// 터미널에 찍힌 소스 자리를 연다. 없으면 상태 표시줄에 알린다.
+    fn open_console_link(&mut self, frame: &Frame, dir: &Path) {
+        let path = match &self.tree {
+            Some(tree) => test_report::resolve(tree.root(), dir, frame),
+            // 연 프로젝트가 없으면 어디서 찾을지 모른다(홈 폴더를 다 뒤지지 않는다).
+            None => Some(dir.join(&frame.file)).filter(|path| path.is_file()),
+        };
+        match path {
+            Some(path) => {
+                self.on_debug_notice(crate::debug_ui::DebugNotice::Reveal(
+                    real_path(&path),
+                    frame.line.saturating_sub(1) as usize,
+                ));
+                self.focus_editor = true;
+            }
+            None => self.status = format!("프로젝트에서 {}을(를) 찾지 못했습니다", frame.file),
         }
     }
 
@@ -5818,7 +5838,9 @@ impl egui_tiles::Behavior<Pane> for Dock<'_> {
             Pane::Editor2 => app.editor(ui, true),
             Pane::Terminal => {
                 let root = app.tree.as_ref().map(|t| t.root().to_path_buf());
-                app.terminal.ui(ui, root.as_deref());
+                if let Some((frame, dir)) = app.terminal.ui(ui, root.as_deref()) {
+                    app.open_console_link(&frame, &dir);
+                }
             }
             Pane::Problems => app.problems_panel(ui),
             Pane::Search => app.find_in_files_panel(ui),
@@ -12694,6 +12716,127 @@ third"
         wait_sql(&mut harness, "읽기 전용", |h| {
             h.query_by_label_contains("읽기 전용").is_some()
         });
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 터미널의_오류_줄을_ctrl_클릭하면_그_줄을_연다() {
+        let dir = real_path(&std::env::temp_dir())
+            .join(format!("ferrite-terminal-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let lines = "// line\n".repeat(60);
+        // 이름이 같은 파일이 다른 패키지에도 있다.
+        write("src/main/java/egov/admin/BoardServiceImpl.java", &lines);
+        let service = write("src/main/java/egov/board/BoardServiceImpl.java", &lines);
+        let page = write("src/main/webapp/WEB-INF/jsp/board/list.jsp", &lines);
+        write("admin/tool.js", &lines);
+        write("zone/tool.js", &lines);
+        let tool = write("web/tool.js", &lines);
+        // 스택 줄은 터미널 폭보다 길어 접힌다.
+        let method = "selectBoardListWithVeryLongName".repeat(6);
+        write(
+            "web/error.log",
+            &format!(
+                "\tat egov.board.BoardServiceImpl.{method}(BoardServiceImpl.java:42) ~[classes/:na]\n\
+                 An exception occurred processing [/WEB-INF/jsp/board/list.jsp] at line [31]\n\
+                 tool.js:7:1 error\n\
+                 missing.js:3 error\n\
+                 log-done\n"
+            ),
+        );
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.run_ok();
+        let config = ferrite_core::run::RunConfig {
+            name: "로그".into(),
+            command: if cfg!(windows) {
+                "type error.log"
+            } else {
+                "cat error.log"
+            }
+            .into(),
+            cwd: Some("web".into()),
+            env: Default::default(),
+        };
+        let ctx = harness.ctx.clone();
+        harness.state_mut().start_run(&config, &ctx);
+        wait_for_terminal(&mut harness, |text| text.contains("log-done"));
+
+        // 그 글자가 적힌 화면 자리를 누른다.
+        let click = |harness: &mut Harness<'_, FerriteApp>, word: &str, modifiers| {
+            let text = terminal_text(harness);
+            let (row, column) = text
+                .lines()
+                .enumerate()
+                .find_map(|(row, line)| Some((row, line.find(word)?)))
+                .unwrap_or_else(|| panic!("{word} 없음:\n{text}"));
+            let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+            let (width, height) = harness
+                .ctx
+                .fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+            let rect = harness.get_by_role(egui::accesskit::Role::Terminal).rect();
+            let pos =
+                rect.min + egui::vec2((column as f32 + 0.5) * width, (row as f32 + 0.5) * height);
+            harness.hover_at(pos);
+            harness.run_ok();
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                });
+            }
+            harness.run_ok();
+        };
+        let shown = |harness: &Harness<'_, FerriteApp>| {
+            let app = harness.state();
+            let doc = &app.docs[app.active?];
+            let line = doc.buffer.rope().char_to_line(doc.buffer.selection().head);
+            Some((doc.path.clone(), line + 1))
+        };
+        // 그냥 누르거나 자리가 아닌 글자를 누르면 열지 않는다.
+        click(&mut harness, "tool.js:7", Modifiers::NONE);
+        click(&mut harness, "log-done", Modifiers::COMMAND);
+        click(&mut harness, "An exception", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), None);
+        // 접힌 줄의 뒤쪽 조각이다. 패키지까지 맞는 파일을 연다.
+        assert!(
+            terminal_text(&harness)
+                .lines()
+                .any(|l| l.contains("ServiceImpl.java:42") && !l.contains("egov.board"))
+        );
+        click(&mut harness, "ServiceImpl.java:42", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), Some((service, 42)));
+        click(&mut harness, "list.jsp", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), Some((page, 31)));
+        // 상대 경로는 명령을 돌린 폴더에서 찾는다.
+        click(&mut harness, "tool.js:7", Modifiers::COMMAND);
+        assert_eq!(shown(&harness), Some((tool.clone(), 7)));
+        // 이어서 치는 글자는 셸이 아니라 에디터로 간다.
+        harness.event(egui::Event::Text("X".into()));
+        harness.run_ok();
+        assert!(
+            harness
+                .state()
+                .docs
+                .iter()
+                .any(|d| d.path == tool && d.is_dirty())
+        );
+        click(&mut harness, "missing.js", Modifiers::COMMAND);
+        assert!(
+            harness.state().status.contains("missing.js"),
+            "{}",
+            harness.state().status
+        );
         drop(harness);
         remove_project(&dir);
     }

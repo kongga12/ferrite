@@ -344,6 +344,7 @@ impl Terminal {
         let (columns, lines) = (self.size.columns, self.size.lines);
         let offset = content.display_offset as i32;
         let mut cells = vec![Cell::default(); columns * lines];
+        let mut wrapped = vec![false; lines];
         for indexed in content.display_iter {
             let line = indexed.point.line.0 + offset;
             let column = indexed.point.column.0;
@@ -352,6 +353,7 @@ impl Terminal {
             }
             let cell = indexed.cell;
             let flags = cell.flags;
+            wrapped[line as usize] |= flags.contains(Flags::WRAPLINE);
             let mut fg = resolve(term.colors(), cell.fg);
             let mut bg = resolve(term.colors(), cell.bg);
             if flags.contains(Flags::INVERSE) {
@@ -383,6 +385,7 @@ impl Terminal {
             columns,
             lines,
             cells,
+            wrapped,
             cursor,
             cursor_shape: content.cursor.shape,
             scrolled: content.display_offset > 0,
@@ -447,11 +450,16 @@ impl Default for Cell {
     }
 }
 
+/// 화면의 (줄, 열).
+pub type Spot = (usize, usize);
+
 pub struct Snapshot {
     pub columns: usize,
     pub lines: usize,
     /// 줄 우선(`line * columns + column`).
     pub cells: Vec<Cell>,
+    /// 폭이 모자라 다음 화면 줄로 이어지는 줄인지.
+    pub wrapped: Vec<bool>,
     /// 보이는 커서(화면 줄, 열).
     pub cursor: Option<(usize, usize)>,
     pub cursor_shape: CursorShape,
@@ -462,6 +470,32 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn line(&self, line: usize) -> &[Cell] {
         &self.cells[line * self.columns..(line + 1) * self.columns]
+    }
+
+    /// `line`이 든 줄 전체. 폭이 모자라 접힌 화면 줄은 이어 붙인다(화면 밖으로 밀려난 부분은 없다). 글자마다
+    /// 바이트 위치와 화면의 (줄, 열)을 함께 준다.
+    pub fn whole_line(&self, line: usize) -> (String, Vec<(usize, Spot)>) {
+        let (mut text, mut places) = (String::new(), Vec::new());
+        if line >= self.lines {
+            return (text, places);
+        }
+        let first = (0..line)
+            .rev()
+            .take_while(|&above| self.wrapped[above])
+            .last()
+            .unwrap_or(line);
+        for line in first..self.lines {
+            for (column, cell) in self.line(line).iter().enumerate() {
+                if !cell.spacer {
+                    places.push((text.len(), (line, column)));
+                    text.push(cell.c);
+                }
+            }
+            if !self.wrapped[line] {
+                break;
+            }
+        }
+        (text, places)
     }
 
     /// 화면 글자(줄 끝 공백은 뺀다). 시험과 화면 읽기 프로그램용.
