@@ -168,3 +168,39 @@ fn 고른_글자를_꺼낸다() {
     terminal.clear_selection();
     assert_eq!(terminal.selection_text(), None);
 }
+
+/// 셸이 남으면 작업 폴더를 쥐고 있어 지우지 못한다. 띄운 지 0.1초 안에 닫으면 ConPTY를 닫아도 셸이 끝나지 않는다.
+#[cfg(windows)]
+#[test]
+fn 띄우자마자_닫아도_셸이_남지_않는다() {
+    let root = std::env::temp_dir().join(format!("ferrite-term-close-{}", std::process::id()));
+    let shells = [None, Some("ping -n 20 127.0.0.1".to_owned())];
+    let mut dirs = Vec::new();
+    for (i, command) in shells.iter().enumerate() {
+        for wait in [0, 20, 30, 40, 60, 300] {
+            let dir = root.join(format!("{i}-{wait}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let options = Options {
+                working_directory: dir.clone(),
+                columns: 80,
+                lines: 24,
+                command: command.clone(),
+                ..Default::default()
+            };
+            let terminal = Terminal::spawn(&options, || {}).unwrap();
+            std::thread::sleep(Duration::from_millis(wait));
+            drop(terminal);
+            dirs.push(dir);
+        }
+    }
+    ferrite_term::wait_closing();
+    // 셸이 띄운 자식(ping)은 조금 늦게 폴더를 놓는다. 남은 셸은 기다려도 놓지 않는다.
+    let started = Instant::now();
+    let mut left = dirs;
+    while !left.is_empty() && started.elapsed() < Duration::from_secs(5) {
+        left.retain(|dir| std::fs::remove_dir(dir).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(left.is_empty(), "셸이 남음: {left:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -38,6 +38,14 @@ pub struct TerminalPanel {
     scroll_rest: f32,
 }
 
+impl Drop for TerminalPanel {
+    /// 앱이 끝날 때 셸을 남기지 않는다.
+    fn drop(&mut self) {
+        self.tabs.clear();
+        ferrite_term::wait_closing();
+    }
+}
+
 impl TerminalPanel {
     #[cfg(test)]
     pub fn tab_count(&self) -> usize {

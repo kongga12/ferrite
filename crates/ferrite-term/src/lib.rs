@@ -148,6 +148,15 @@ pub struct Terminal {
     /// 셸이 끝난 것은 SIGCHLD로 안다.
     #[cfg(unix)]
     _slave: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    _closing: conpty::Closing,
+}
+
+/// 닫은 터미널의 셸이 끝날 때까지 잠깐 기다린다. 앱이 끝나기 앞에 부른다. 셸은 뒤에서 끝나는데, Windows에서
+/// 띄우자마자 닫은 셸은 앱이 먼저 끝나면 남는다. 그런 셸이 없으면 바로 돌아온다.
+pub fn wait_closing() {
+    #[cfg(windows)]
+    conpty::wait_closing();
 }
 
 impl Terminal {
@@ -195,8 +204,8 @@ impl Terminal {
                 slave,
             )
         };
-        #[cfg(not(unix))]
-        let pty = conpty::Pty::new(tty::new(&tty_options, size.window(), 0)?);
+        #[cfg(windows)]
+        let (pty, closing) = conpty::Pty::new(tty::new(&tty_options, size.window(), 0)?);
         let (notices_tx, notices) = channel();
         let pty_sender = Arc::new(OnceLock::new());
         let listener = Listener {
@@ -223,6 +232,8 @@ impl Terminal {
             exited: None,
             #[cfg(unix)]
             _slave: slave,
+            #[cfg(windows)]
+            _closing: closing,
         })
     }
 

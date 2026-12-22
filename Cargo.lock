@@ -1998,6 +1998,7 @@ dependencies = [
  "alacritty_terminal",
  "polling",
  "rustix-openpty",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
