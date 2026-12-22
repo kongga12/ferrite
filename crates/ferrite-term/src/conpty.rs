@@ -5,11 +5,12 @@
 //! 알면 그때까지 온 것만 읽고 끝나 이 출력을 버린다. 그래서 출력이 잠잠해진 뒤에 종료를 알린다.
 //!
 //! 또 ConPTY를 닫으면 셸도 끝나지만, 띄운 지 0.1초쯤 안에 닫으면 셸이 아직 콘솔에 붙지 않아 끝나지 않고
-//! 남는다(앱이 끝나도 남아 폴더와 포트를 쥔다). 그런 셸은 직접 끝낸다([`Shell`]).
+//! 남는다(앱이 끝나도 남아 폴더와 포트를 쥔다). 셸이 끝나도 그때 막 띄우던 자식은 남는다. 그런 것은 직접
+//! 끝낸다([`Shell`]).
 
 use std::io::{self, Read};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, ExitStatus, Stdio};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::process::ExitStatus;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,7 +20,10 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{Event, PollMode, Poller};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
 /// 프로세스가 끝난 뒤 이만큼 출력이 없으면 다 온 것으로 본다. 끝을 알리는 신호가 없어 시간으로 판단한다.
 const QUIET: Duration = Duration::from_millis(250);
@@ -27,8 +31,9 @@ const QUIET: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_secs(2);
 
 /// 띄운 지 이만큼 지난 셸은 콘솔에 붙은 것으로 본다. 재어 보니 0.1초면 붙지만 바쁜 PC를 생각해 넉넉히 둔다.
-/// 붙은 셸은 ConPTY를 닫을 때 Windows가 정리할 시간을 주고 끝내므로 손대지 않는다.
-const YOUNG: Duration = Duration::from_secs(10);
+/// 붙은 셸은 ConPTY를 닫을 때 Windows가 정리할 시간을 주고 끝내므로 손대지 않는다. 너무 길면 셸에서 띄운
+/// 창 프로그램까지 끝내게 되므로 더 늘리지 않는다.
+const YOUNG: Duration = Duration::from_secs(3);
 /// ConPTY를 닫은 뒤 갓 띄운 셸이 스스로 끝나기를 기다리는 시간.
 const GRACE: Duration = Duration::from_secs(1);
 /// 앱을 끌 때 셸들이 끝나기를 기다리는 가장 긴 시간.
@@ -37,16 +42,38 @@ const EXIT_LIMIT: Duration = Duration::from_secs(5);
 /// 띄우자마자 닫아 아직 끝나는 중인 셸들. 다 끝나면 보내는 쪽이 사라진다.
 static CLOSING: Mutex<Vec<Receiver<()>>> = Mutex::new(Vec::new());
 
-/// 띄운 셸 프로세스. 버릴 때 갓 띄운 것이면 끝났는지 보고, 남았으면 자식까지 끝낸다.
+/// 띄운 셸 프로세스. 버릴 때 갓 띄운 것이면 스스로 끝날 틈을 준 뒤, 셸과 그것이 띄운 것 가운데 남은 것을 끝낸다.
 struct Shell {
-    /// alacritty_terminal이 닫지 않는 핸들이라 늘 쓸 수 있고, 그동안 PID도 다시 쓰이지 않는다.
+    /// alacritty_terminal이 닫지 않는 핸들이라 늘 쓸 수 있다.
     handle: isize,
-    pid: Option<u32>,
+    /// 셸과 그 뒤에 셸이 띄우는 모든 프로세스의 묶음. 묶지 못했으면 셸만 끝낸다.
+    job: Option<OwnedHandle>,
+    /// ConPTY를 닫기 앞에 이미 끝났는지. 그러면 일부러 남긴 것(톰캣의 `startup.bat`이 띄운 서버 등)이 있을 수
+    /// 있어 손대지 않는다.
+    finished: bool,
     started: Instant,
     _closed: Sender<()>,
 }
 
 impl Shell {
+    fn new(handle: isize, started: Instant, closed: Sender<()>) -> Self {
+        // SAFETY: 이름과 보안 속성이 없는 묶음을 만들고, 받은 핸들은 `OwnedHandle`이 닫는다. 프로세스
+        // 핸들은 `CreateProcessW`가 준 것이라 묶을 권한이 있다.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            (!job.is_null())
+                .then(|| OwnedHandle::from_raw_handle(job))
+                .filter(|job| AssignProcessToJobObject(job.as_raw_handle(), handle as HANDLE) != 0)
+        };
+        Self {
+            handle,
+            job,
+            finished: false,
+            started,
+            _closed: closed,
+        }
+    }
+
     fn runs_after(&self, limit: Duration) -> bool {
         // SAFETY: 핸들은 프로세스가 끝나도 닫히지 않는다(`handle` 참고).
         let waited =
@@ -57,20 +84,19 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        if self.started.elapsed() > YOUNG || !self.runs_after(GRACE) {
+        if self.finished || self.started.elapsed() > YOUNG {
             return;
         }
-        if let Some(pid) = self.pid {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            // 끝내라는 요청은 바로 돌아온다. 폴더를 놓을 때까지 본다.
-            self.runs_after(GRACE);
-        }
+        self.runs_after(GRACE);
+        // SAFETY: 두 핸들 모두 살아 있다. 이미 끝난 프로세스면 아무 일도 하지 않는다.
+        unsafe {
+            match &self.job {
+                Some(job) => TerminateJobObject(job.as_raw_handle(), 1),
+                None => TerminateProcess(self.handle as HANDLE, 1),
+            }
+        };
+        // 끝내라는 요청은 바로 돌아온다. 폴더를 놓을 때까지 본다.
+        self.runs_after(GRACE);
     }
 }
 
@@ -102,32 +128,33 @@ pub(crate) fn wait_closing() {
 }
 
 pub(crate) struct Pty {
-    /// 먼저 버려져 ConPTY를 닫는다. 그 뒤에 `_shell`이 셸을 본다.
+    /// 먼저 버려져 ConPTY를 닫는다. 그 뒤에 `shell`이 셸을 본다.
     inner: tty::Pty,
     poller: Option<Arc<Poller>>,
     /// 프로세스가 끝났으면 그 종료 상태와 알게 된 때.
     exit: Option<(Option<ExitStatus>, Instant)>,
     last_output: Instant,
-    _shell: Shell,
+    shell: Shell,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.shell.finished = !self.shell.runs_after(Duration::ZERO);
+    }
 }
 
 impl Pty {
     pub(crate) fn new(inner: tty::Pty) -> (Self, Closing) {
         let started = Instant::now();
         let (closing, closed) = channel();
-        let watcher = inner.child_watcher();
-        let shell = Shell {
-            handle: watcher.raw_handle() as isize,
-            pid: watcher.pid().map(|pid| pid.get()),
-            started,
-            _closed: closing,
-        };
+        let handle = inner.child_watcher().raw_handle() as isize;
+        let shell = Shell::new(handle, started, closing);
         let pty = Self {
             inner,
             poller: None,
             exit: None,
             last_output: started,
-            _shell: shell,
+            shell,
         };
         let closing = Closing {
             started,
@@ -221,33 +248,30 @@ impl OnResize for Pty {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     use super::*;
 
-    /// ConPTY를 닫아도 끝나지 않은 셸 대신, 콘솔을 닫아도 끝나지 않는 보통 프로세스로 본다.
-    #[test]
-    fn 스스로_끝나지_않는_갓_띄운_셸은_자식까지_끝내고_기다릴_수_있다() {
-        let dir = std::env::temp_dir().join(format!("ferrite-term-shell-{}", std::process::id()));
+    /// ConPTY를 닫아도 끝나지 않은 프로세스 대신, 거기 붙지 않은 보통 프로세스로 본다.
+    /// `line`을 돌려 `ping`을 띄우게 한 뒤 셸을 버리고 모두 끝났는지 본다.
+    fn close_young(name: &str, line: &str) {
+        let dir = std::env::temp_dir().join(format!("ferrite-term-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // 시험이 실패해도 20초쯤 뒤에는 스스로 끝난다.
         let mut child = Command::new("cmd.exe")
-            .args(["/d", "/c", "ping -n 20 127.0.0.1"])
+            .args(["/d", "/c", line])
             .current_dir(&dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        // cmd가 ping을 띄울 때까지.
-        std::thread::sleep(Duration::from_millis(500));
         let started = Instant::now();
         let (closing, closed) = channel();
-        let shell = Shell {
-            handle: child.as_raw_handle() as isize,
-            pid: Some(child.id()),
-            started,
-            _closed: closing,
-        };
+        let shell = Shell::new(child.as_raw_handle() as isize, started, closing);
+        // cmd가 ping을 띄울 때까지.
+        std::thread::sleep(Duration::from_millis(500));
         drop(Closing {
             started,
             closed: Some(closed),
@@ -257,10 +281,21 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some(), "셸이 남음");
         closer.join().unwrap();
         // 자식(ping)도 이 폴더에서 돌아, 남아 있으면 지우지 못한다.
-        let gone = (0..20).any(|_| {
+        let gone = (0..30).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
             std::fs::remove_dir(&dir).is_ok()
         });
         assert!(gone, "셸이 띄운 자식이 남음");
+    }
+
+    // 시험이 실패해도 ping은 20초쯤 뒤에 스스로 끝난다.
+    #[test]
+    fn 스스로_끝나지_않는_갓_띄운_셸은_자식까지_끝내고_기다릴_수_있다() {
+        close_young("shell", "ping -n 20 127.0.0.1");
+    }
+
+    #[test]
+    fn 갓_띄운_셸이_먼저_끝나도_남은_자식을_끝낸다() {
+        close_young("child", "start /b ping -n 20 127.0.0.1");
     }
 }

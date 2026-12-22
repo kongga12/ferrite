@@ -204,3 +204,33 @@ fn 띄우자마자_닫아도_셸이_남지_않는다() {
     assert!(left.is_empty(), "셸이 남음: {left:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 톰캣의 `startup.bat`처럼 서버를 따로 띄우고 바로 끝나는 명령이 있다.
+#[cfg(windows)]
+#[test]
+fn 스스로_끝난_명령이_따로_띄운_것은_그대로_둔다() {
+    let dir = std::env::temp_dir().join(format!("ferrite-term-detached-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = "Start-Process ping '-n 8 127.0.0.1' -WindowStyle Hidden";
+    let options = Options {
+        working_directory: dir.clone(),
+        columns: 80,
+        lines: 24,
+        command: Some(format!("powershell -NoProfile -Command \"{start}\"")),
+        ..Default::default()
+    };
+    let mut terminal = Terminal::spawn(&options, || {}).unwrap();
+    wait(&mut terminal, "명령이 끝나기", |t| {
+        t.exited().is_some()
+    });
+    assert_eq!(terminal.exited(), Some(Some(0)));
+    drop(terminal);
+    ferrite_term::wait_closing();
+    std::thread::sleep(Duration::from_millis(300));
+    // 돌고 있는 ping이 작업 폴더를 쥐고 있다.
+    assert!(std::fs::remove_dir(&dir).is_err(), "따로 띄운 것이 끝남");
+    let started = Instant::now();
+    while std::fs::remove_dir(&dir).is_err() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

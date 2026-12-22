@@ -12740,8 +12740,14 @@ third"
         // 셸을 띄우자마자 앱이 끝나도 셸이 남지 않는다(남으면 이 폴더를 쥐고 있어 Windows에서 지워지지 않는다).
         harness.key_press_modifiers(Modifiers::CTRL, Key::Backtick);
         harness.run_ok();
-        harness.get_by_label("+").click();
-        harness.run_ok();
+        // 셸이 늦게 보낸 제목으로 탭 이름이 바뀌면 "+"가 밀려 클릭이 빗나간다. 열릴 때까지 누른다.
+        for _ in 0..20 {
+            if harness.state().terminal.tab_count() == 2 {
+                break;
+            }
+            harness.get_by_label("+").click();
+            harness.run_ok();
+        }
         assert_eq!(harness.state().terminal.tab_count(), 2);
         drop(harness);
         // 다른 프로세스(git 등)가 잠깐 쥐고 있을 수 있어 조금만 다시 해 본다.
