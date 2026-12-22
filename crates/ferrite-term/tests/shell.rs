@@ -200,6 +200,100 @@ fn 폭에서_접힌_줄을_잇는다() {
     assert_eq!(snapshot.whole_line(snapshot.lines).0, "");
 }
 
+/// 지난 줄까지 모두, 접힌 줄은 이어서 꺼낸다.
+fn all_lines(terminal: &Terminal) -> Vec<String> {
+    terminal.scroll(100_000);
+    let mut snapshot = terminal.snapshot();
+    let row = |snapshot: &ferrite_term::Snapshot, line: usize| {
+        let cells = snapshot.line(line).iter().filter(|cell| !cell.spacer);
+        (
+            cells.map(|cell| cell.c).collect::<String>(),
+            snapshot.wrapped[line],
+        )
+    };
+    let mut rows: Vec<_> = (0..snapshot.lines).map(|l| row(&snapshot, l)).collect();
+    while snapshot.scrolled {
+        terminal.scroll(-1);
+        snapshot = terminal.snapshot();
+        rows.push(row(&snapshot, snapshot.lines - 1));
+    }
+    let (mut lines, mut line) = (Vec::new(), String::new());
+    for (text, wrapped) in rows {
+        line.push_str(&text);
+        if !wrapped {
+            lines.push(std::mem::take(&mut line).trim_end().to_owned());
+        }
+    }
+    lines.retain(|line| !line.is_empty());
+    lines
+}
+
+/// ConPTY는 크기가 바뀌면 화면 전체를 다시 그린다. 화면 맨 윗줄이 서로 다르면 지난 줄이 사라지거나 겹친다.
+#[test]
+fn 크기를_바꿔도_지난_출력이_사라지거나_겹치지_않는다() {
+    let long = format!("{}가나다라마바사 end", "abcdefg ".repeat(14));
+    let cases: [(usize, &[(u16, u16)]); 9] = [
+        (30, &[(140, 24)]),
+        (30, &[(80, 40)]),
+        (30, &[(51, 24)]),
+        (30, &[(80, 10)]),
+        (30, &[(120, 12)]),
+        (30, &[(51, 9), (131, 33)]),
+        // 화면을 다 채우지 못한 출력.
+        (3, &[(51, 24)]),
+        (3, &[(140, 40)]),
+        (3, &[(51, 10), (80, 24)]),
+    ];
+    let mut terminals = cases.map(|(count, sizes)| {
+        let args = if cfg!(windows) {
+            format!("(for /L %i in (1,1,{count}) do @(echo S%i& echo L%i {long}))& set /p x=")
+        } else {
+            format!("for i in $(seq {count}); do echo S$i; echo \"L$i {long}\"; done; read x")
+        };
+        let flag = if cfg!(windows) { "/c" } else { "-c" };
+        let terminal = spawn(shell(&[flag, &args]));
+        let expected: Vec<_> = (1..=count)
+            .flat_map(|i| [format!("S{i}"), format!("L{i} {long}")])
+            .collect();
+        (terminal, expected, sizes)
+    });
+    for (terminal, expected, _) in &mut terminals {
+        wait(terminal, "출력", |t| all_lines(t) == *expected);
+    }
+    for step in 0..2 {
+        for (terminal, _, sizes) in &mut terminals {
+            if let Some(&(columns, lines)) = sizes.get(step) {
+                terminal.resize(columns, lines);
+            }
+        }
+        // 다시 그릴 때까지. 끝났다는 신호가 없다.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    for (terminal, expected, sizes) in &terminals {
+        // 화면 맨 윗줄이 접힌 줄의 가운데면 거기서 줄이 나뉜다. 글자만 견준다.
+        let letters = |lines: &[String]| lines.concat().replace(' ', "");
+        let lines = all_lines(terminal);
+        assert_eq!(letters(&lines), letters(expected), "{sizes:?}");
+    }
+}
+
+#[test]
+fn 끝난_뒤에_키우면_지난_줄도_보인다() {
+    let args = if cfg!(windows) {
+        ["/c", "for /L %i in (1,1,60) do @echo line%i"]
+    } else {
+        ["-c", "for i in $(seq 60); do echo line$i; done"]
+    };
+    let mut terminal = spawn(shell(&args));
+    wait(&mut terminal, "종료", |t| {
+        t.exited().is_some() && t.snapshot().text().contains("line60")
+    });
+    assert!(!terminal.snapshot().text().contains("line30"));
+    terminal.resize(80, 40);
+    let text = terminal.snapshot().text();
+    assert!(text.contains("line30") && text.contains("line60"), "{text}");
+}
+
 /// 셸이 남으면 작업 폴더를 쥐고 있어 지우지 못한다. 띄운 지 0.1초 안에 닫으면 ConPTY를 닫아도 셸이 끝나지 않는다.
 #[cfg(windows)]
 #[test]

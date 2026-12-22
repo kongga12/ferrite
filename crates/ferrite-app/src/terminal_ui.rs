@@ -2,6 +2,7 @@
 //! 단위로 그리고, 키·글자·IME·붙여넣기를 셸로 보낸다. 앱 단축키(Ctrl+S 등)는 앱이 먼저 받는다.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke, Vec2,
@@ -15,6 +16,8 @@ use ferrite_term::{Cell, Mods, Options, Paint, Snapshot, Spot, Terminal};
 const INITIAL: (u16, u16) = (100, 20);
 /// 탭 이름의 최대 글자 수.
 const TITLE_CHARS: usize = 24;
+/// 크기가 이만큼(초) 그대로면 터미널에 알린다. ConPTY가 다시 그리는 데는 몇 ms가 걸린다.
+const SETTLE: f64 = 0.1;
 
 struct Tab {
     terminal: Terminal,
@@ -23,6 +26,8 @@ struct Tab {
     dir: PathBuf,
     /// 실행 구성 탭이면 그 구성 이름(탭 이름으로 쓰고, 다시 실행할 때 이 탭을 바꾼다).
     run: Option<String>,
+    /// 창에 맞는 크기(칸, 줄)와 그 크기가 된 때.
+    fit: Option<((u16, u16), f64)>,
 }
 
 #[derive(Default)]
@@ -54,6 +59,12 @@ impl TerminalPanel {
     #[cfg(test)]
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// 보이는 터미널의 크기(칸, 줄).
+    #[cfg(test)]
+    pub fn size(&self) -> (usize, usize) {
+        self.tabs[self.active].terminal.size()
     }
 
     /// 시험이 실패했을 때 남길 상태.
@@ -121,6 +132,7 @@ impl TerminalPanel {
                     number: self.next_number,
                     dir,
                     run,
+                    fit: None,
                 });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
@@ -193,7 +205,20 @@ impl TerminalPanel {
         let tab = &mut self.tabs[self.active];
         let columns = (rect.width() / cell_width).floor().max(2.0) as u16;
         let lines = (rect.height() / cell_height).floor().max(1.0) as u16;
-        tab.terminal.resize(columns, lines);
+        // 창을 끄는 동안 잇달아 바꾸면 ConPTY가 앞 크기로 그린 화면이 다음 크기의 화면에 와서 줄이 겹친다.
+        let (size, now) = ((columns, lines), ui.input(|i| i.time));
+        let since = match tab.fit {
+            Some((fit, since)) if fit == size => since,
+            Some(_) => now,
+            None => f64::NEG_INFINITY,
+        };
+        tab.fit = Some((size, since));
+        let wait = since + SETTLE - now;
+        if wait > 0.0 {
+            ui.request_repaint_after(Duration::from_secs_f64(wait));
+        } else {
+            tab.terminal.resize(columns, lines);
+        }
 
         if std::mem::take(&mut self.focus) || response.clicked() {
             response.request_focus();
