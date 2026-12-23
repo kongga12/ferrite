@@ -314,7 +314,7 @@ impl TerminalPanel {
             send_input(ui, id, &tab.terminal);
         }
         if let Some(find) = &mut tab.find
-            && find.ui(ui, field, rect, &tab.terminal)
+            && find.ui(ui, field, rect, cell_height, &tab.terminal)
         {
             tab.find = None;
             // 남겨 두면 Ctrl+C가 돌던 명령을 멈추지 않고 복사한다.
@@ -395,19 +395,34 @@ impl TerminalPanel {
 
 impl Find {
     /// 찾기 줄을 화면 오른쪽 위에 띄운다. 자리를 따로 내면 터미널 높이가 바뀌어 셸이 화면을 다시 그린다. 닫으면 true.
-    fn ui(&mut self, ui: &egui::Ui, id: egui::Id, screen: Rect, terminal: &Terminal) -> bool {
+    fn ui(
+        &mut self,
+        ui: &egui::Ui,
+        id: egui::Id,
+        screen: Rect,
+        row: f32,
+        terminal: &Terminal,
+    ) -> bool {
         let (mut step, mut close) = (None, false);
-        egui::Area::new(id.with("area"))
+        let bar = egui::Area::new(id.with("area"))
             .fixed_pos(screen.right_top() + Vec2::new(-4.0, 4.0))
             .pivot(egui::Align2::RIGHT_TOP)
             .constrain_to(screen)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        // 줄은 오른쪽에 붙어 있다. 길이가 바뀌는 글을 맨 앞에 둬야 누르던 단추가 밀리지 않는다.
+                        let note = egui::RichText::new(&self.note);
+                        ui.label(if self.matches.is_some() {
+                            note
+                        } else {
+                            note.color(ui.visuals().error_fg_color)
+                        });
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut self.query.pattern)
                                 .id(id)
-                                .desired_width(180.0)
+                                // 좁은 터미널에서도 단추와 함께 들어가게 줄인다.
+                                .desired_width((screen.width() - 270.0).clamp(60.0, 180.0))
                                 .hint_text("터미널에서 찾기"),
                         );
                         if std::mem::take(&mut self.focus) {
@@ -433,11 +448,6 @@ impl Find {
                         let down = ui.button("↓").on_hover_text("아래로 (Shift+Enter)");
                         if down.clicked() {
                             step = Some(Step::Down);
-                        }
-                        if self.matches.is_some() {
-                            ui.label(&self.note);
-                        } else if !self.note.is_empty() {
-                            ui.colored_label(ui.visuals().error_fg_color, &self.note);
                         }
                         close |= ui.button("×").on_hover_text("찾기 닫기 (Esc)").clicked();
                     });
@@ -471,7 +481,8 @@ impl Find {
             ui.ctx().request_repaint();
         }
         if let (Some(step), Some(matches)) = (step, &self.matches) {
-            self.note = match terminal.find(matches, step) {
+            let covered = ((bar.response.rect.bottom() - screen.top()) / row).ceil() as usize;
+            self.note = match terminal.find(matches, step, covered) {
                 Some((i, total)) => format!("{i}/{total}"),
                 None => "결과 없음".to_owned(),
             };
