@@ -8,6 +8,7 @@ mod conpty;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -344,6 +345,21 @@ impl Terminal {
             .filter(|t| !t.is_empty())
     }
 
+    /// vim·less처럼 화면 전체를 쓰는 프로그램이 도는지(대체 화면).
+    pub fn alt_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// 지난 줄까지 모두 찾아 `step`이 가리키는 곳을 고르고, 화면 밖이면 보이게 스크롤한다. `matches`는 줄 하나에서
+    /// 찾은 바이트 범위들을 준다. (몇 번째, 모두 몇 개)를 돌려주고, 없으면 고른 것을 푼다.
+    pub fn find(
+        &self,
+        matches: impl Fn(&str) -> Vec<Range<usize>>,
+        step: Step,
+    ) -> Option<(usize, usize)> {
+        find(&mut self.term.lock(), matches, step)
+    }
+
     /// 지금 보이는 화면. 색은 RGB로 풀고, 반전은 앞뒤 색을 바꿔 둔다.
     pub fn snapshot(&self) -> Snapshot {
         let term = self.term.lock();
@@ -369,19 +385,16 @@ impl Terminal {
                 bg = bg.inverted(Paint::Foreground);
             }
             cells[line as usize * columns + column] = Cell {
-                c: if flags.contains(Flags::HIDDEN) {
-                    ' '
-                } else {
-                    cell.c
-                },
+                c: shown(cell),
                 fg,
                 bg,
                 bold: flags.contains(Flags::BOLD),
                 italic: flags.contains(Flags::ITALIC),
                 underline: flags.intersects(Flags::ALL_UNDERLINES),
                 wide: flags.contains(Flags::WIDE_CHAR),
-                spacer: flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+                spacer: flags.intersects(SPACER),
                 selected: content.selection.is_some_and(|s| s.contains(indexed.point)),
+                found: false,
             };
         }
         let cursor_line = content.cursor.point.line.0 + offset;
@@ -400,16 +413,98 @@ impl Terminal {
     }
 }
 
+/// 찾은 것 가운데 어느 것을 고를지. 고른 것이 없으면 보이는 화면에서 센다. 끝에 닿으면 반대쪽 끝으로 간다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// 지금 고른 자리나 그 위의 가장 가까운 것(검색어를 고칠 때).
+    Near,
+    Up,
+    Down,
+}
+
+fn find<T: EventListener>(
+    term: &mut Term<T>,
+    matches: impl Fn(&str) -> Vec<Range<usize>>,
+    step: Step,
+) -> Option<(usize, usize)> {
+    let mut found = Vec::new();
+    // 폭이 모자라 접힌 줄은 이어 붙여 찾는다.
+    let (mut text, mut places) = (String::new(), Vec::new());
+    for line in term.topmost_line().0..=term.bottommost_line().0 {
+        let row = &term.grid()[Line(line)];
+        for (column, cell) in row.into_iter().enumerate() {
+            if !cell.flags.intersects(SPACER) {
+                places.push((text.len(), Point::new(Line(line), Column(column))));
+                text.push(shown(cell));
+            }
+        }
+        if wraps(row) {
+            continue;
+        }
+        for range in matches(text.trim_end()) {
+            let index = |byte| places.partition_point(|&(at, _)| at < byte);
+            found.push((places[index(range.start)].1, places[index(range.end) - 1].1));
+        }
+        text.clear();
+        places.clear();
+    }
+    if found.is_empty() {
+        term.selection = None;
+        return None;
+    }
+    let selected = term.selection.as_ref().and_then(|s| s.to_range(term));
+    let top = Line(-(term.grid().display_offset() as i32));
+    let before = |point| found.partition_point(|&(start, _)| start < point);
+    let through = |point| found.partition_point(|&(start, _)| start <= point);
+    let last = found.len() - 1;
+    let i = match (step, selected.map(|s| s.start)) {
+        (Step::Down, None) => before(Point::new(top, Column(0))),
+        (Step::Down, Some(from)) => through(from),
+        (_, None) => before(Point::new(top + term.screen_lines(), Column(0))).wrapping_sub(1),
+        (Step::Up, Some(from)) => before(from).wrapping_sub(1),
+        (Step::Near, Some(from)) => through(from).wrapping_sub(1),
+    };
+    let i = match step {
+        Step::Down if i > last => 0,
+        _ => i.min(last),
+    };
+    let (start, end) = found[i];
+    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+    selection.update(end, Side::Right);
+    term.selection = Some(selection);
+    let screen = term.screen_lines() as i32;
+    if !(top..top + screen as usize).contains(&start.line) {
+        // 앞뒤 줄도 보이게 가운데에 둔다.
+        let offset = screen / 2 - start.line.0;
+        term.scroll_display(Scroll::Delta(offset + top.0));
+    }
+    Some((i + 1, found.len()))
+}
+
+/// 폭이 모자라 다음 줄로 이어지는 줄인지.
+fn wraps(row: &Row<term::cell::Cell>) -> bool {
+    row.last()
+        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+}
+
+/// 넓은 글자가 차지하고 남긴 빈칸.
+const SPACER: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
+
+/// 보이는 글자. 프로그램이 숨긴 글은 빈칸이다.
+fn shown(cell: &term::cell::Cell) -> char {
+    if cell.flags.contains(Flags::HIDDEN) {
+        ' '
+    } else {
+        cell.c
+    }
+}
+
 /// 화면 맨 윗줄을 그대로 두고 크기를 바꾼다. 커서가 아래로 벗어날 때만 위로 민다.
 ///
 /// ConPTY는 지난 줄을 모른 채 이렇게 크기를 바꾸고 화면 전체를 다시 그린다. `Term::resize`는 커지면 지난 줄을
 /// 화면으로 당겨 오고(ConPTY가 그 위에 덮어 그려 사라진다), 좁아지면 아래가 비어 있어도 줄을 위로 민다(ConPTY가
 /// 또 그려 겹친다).
 fn resize_keeping_top<T: EventListener>(term: &mut Term<T>, size: Size) {
-    fn wraps(row: &Row<term::cell::Cell>) -> bool {
-        row.last()
-            .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
-    }
     let reflow = term.columns() != size.columns;
     let cursor = term.grid().cursor.point.line;
     // 윗줄에서 커서까지의 줄 수. 폭이 바뀌면 접힌 화면 줄이 아니라 이어진 줄로 센다.
@@ -446,8 +541,11 @@ fn resize_keeping_top<T: EventListener>(term: &mut Term<T>, size: Size) {
         }
         top -= 1;
     }
-    grid.scroll_up(&(Line(0)..Line(size.lines as i32)), top.0 as usize);
+    let screen = Line(0)..Line(size.lines as i32);
+    grid.scroll_up(&screen, top.0 as usize);
     grid.cursor.point.line -= top;
+    let selection = term.selection.take();
+    term.selection = selection.and_then(|s| s.rotate(term, &screen, top.0));
 }
 
 impl Drop for Terminal {
@@ -489,6 +587,8 @@ pub struct Cell {
     /// 넓은 글자의 뒤 칸(그리지 않는다).
     pub spacer: bool,
     pub selected: bool,
+    /// 찾은 글자([`Snapshot::mark`]).
+    pub found: bool,
 }
 
 impl Default for Cell {
@@ -503,6 +603,7 @@ impl Default for Cell {
             wide: false,
             spacer: false,
             selected: false,
+            found: false,
         }
     }
 }
@@ -553,6 +654,20 @@ impl Snapshot {
             }
         }
         (text, places)
+    }
+
+    /// 화면에서 찾은 글자들에 표시한다. `matches`는 [`Terminal::find`]의 것과 같다.
+    pub fn mark(&mut self, matches: impl Fn(&str) -> Vec<Range<usize>>) {
+        let mut line = 0;
+        while line < self.lines {
+            let (text, places) = self.whole_line(line);
+            for range in matches(text.trim_end()) {
+                for &(byte, (line, column)) in &places {
+                    self.cells[line * self.columns + column].found |= range.contains(&byte);
+                }
+            }
+            line = places.last().map_or(line, |&(_, (last, _))| last) + 1;
+        }
     }
 
     /// 화면 글자(줄 끝 공백은 뺀다). 시험과 화면 읽기 프로그램용.
@@ -770,6 +885,111 @@ mod tests {
             };
             assert_eq!(row(Line(0)), top, "{to:?}");
             assert_eq!(row(term.grid().cursor.point.line), ">", "{to:?}");
+        }
+    }
+
+    fn filled(size: Size, text: &str) -> Term<VoidListener> {
+        let config = term::Config::default();
+        let mut term = Term::new(config, &size, VoidListener);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+            .advance(&mut term, text.replace('\n', "\r\n").as_bytes());
+        term
+    }
+
+    fn word<'a>(word: &'a str) -> impl Fn(&str) -> Vec<Range<usize>> + 'a {
+        move |text| {
+            let found = text.match_indices(word);
+            found.map(|(at, _)| at..at + word.len()).collect()
+        }
+    }
+
+    #[test]
+    fn 지난_줄까지_찾아_위아래로_옮기고_끝에서_돌아간다() {
+        // 화면 셋째 줄까지가 지난 줄이다. "오류2"는 폭 8에서 접힌다.
+        let size = Size {
+            columns: 8,
+            lines: 4,
+        };
+        let mut term = filled(size, "오류1\n..\nabcd오류2\n..\n..\n오류3\n..\n..");
+        let mut go = |text: &str, step| {
+            let at = find(&mut term, word(text), step);
+            let line = term.selection.as_ref().map(|s| {
+                let start = s.to_range(&term).unwrap().start.line;
+                start.0 + term.grid().display_offset() as i32
+            });
+            (at, term.selection_to_string(), line)
+        };
+        let hit = |i, text: &str, line| (Some((i, 3)), Some(text.to_owned()), Some(line));
+        assert_eq!(go("오류", Step::Near), hit(3, "오류", 1));
+        // 화면 밖이면 가운데로 오고, 맨 위에서는 더 올라가지 않는다.
+        assert_eq!(go("오류", Step::Up), hit(2, "오류", 2));
+        assert_eq!(go("오류", Step::Up), hit(1, "오류", 0));
+        assert_eq!(go("오류", Step::Up), hit(3, "오류", 2));
+        assert_eq!(go("오류", Step::Down), hit(1, "오류", 0));
+        assert_eq!(go("오류", Step::Down), hit(2, "오류", 2));
+        // 검색어를 고치면 그 자리에 머물고, 접힌 줄을 넘는 것도 찾는다.
+        assert_eq!(go("오", Step::Near), hit(2, "오", 2));
+        assert_eq!(
+            go("오류2", Step::Near),
+            (Some((1, 1)), Some("오류2".into()), Some(2))
+        );
+        assert_eq!(go("없음", Step::Near), (None, None, None));
+        // 고른 것이 없으면 보이는 화면에서 센다.
+        assert_eq!(go("오류", Step::Down).0, Some((1, 3)));
+        go("없음", Step::Near);
+        assert_eq!(go("오류", Step::Up).0, Some((2, 3)));
+        go("없음", Step::Near);
+        term.scroll_display(Scroll::Bottom);
+        assert_eq!(find(&mut term, word("오류"), Step::Down), Some((3, 3)));
+    }
+
+    #[test]
+    fn 화면에서_찾은_칸을_표시한다() {
+        // "ab가|나c "처럼 네 칸에서 접힌 줄과 그 아래 줄.
+        let cell = |c, wide| Cell {
+            c,
+            wide,
+            ..Cell::default()
+        };
+        let spacer = Cell {
+            spacer: true,
+            ..Cell::default()
+        };
+        let (a, b, c) = (cell('a', false), cell('b', false), cell('c', false));
+        let (ga, na, blank) = (cell('가', true), cell('나', true), Cell::default());
+        let mut snapshot = Snapshot {
+            columns: 4,
+            lines: 3,
+            cells: vec![a, b, ga, spacer, na, spacer, c, blank, a, blank, b, blank],
+            wrapped: vec![true, false, false],
+            cursor: None,
+            cursor_shape: CursorShape::Block,
+            scrolled: false,
+        };
+        let marked = |snapshot: &Snapshot| {
+            let cells = snapshot.cells.iter().enumerate();
+            let found = cells.filter(|(_, cell)| cell.found).map(|(i, _)| i);
+            found.collect::<Vec<_>>()
+        };
+        snapshot.mark(word("가나"));
+        assert_eq!(marked(&snapshot), [2, 4]);
+        // 줄 끝의 빈칸은 찾지 않는다.
+        snapshot.mark(|text| std::iter::once(text.len() - 1..text.len()).collect());
+        assert_eq!(marked(&snapshot), [2, 4, 6, 10]);
+    }
+
+    #[test]
+    fn 고른_글자는_크기를_바꿔도_그대로다() {
+        let size = |lines| Size { columns: 10, lines };
+        let mut term = filled(size(4), "row1\nrow2\nrow3\nrow4\nrow5\nrow6");
+        find(&mut term, word("row5"), Step::Near);
+        for lines in [6, 3] {
+            resize_keeping_top(&mut term, size(lines));
+            assert_eq!(
+                term.selection_to_string().as_deref(),
+                Some("row5"),
+                "{lines}"
+            );
         }
     }
 

@@ -1,16 +1,19 @@
 //! 통합 터미널 창(Ctrl+`). 셸 탭과 실행 구성 탭을 여러 개 둔다. 화면은 ferrite-term의 스냅샷을 칸
 //! 단위로 그리고, 키·글자·IME·붙여넣기를 셸로 보낸다. 앱 단축키(Ctrl+S 등)는 앱이 먼저 받는다.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, Event, EventFilter, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke, Vec2,
+    self, Color32, Event, EventFilter, FontId, ImeEvent, Key, KeyboardShortcut, Modifiers, Pos2,
+    Rect, Sense, Stroke, Vec2,
 };
 use ferrite_core::console_link;
 use ferrite_core::run::RunConfig;
+use ferrite_core::search::SearchQuery;
 use ferrite_core::test_report::Frame;
-use ferrite_term::{Cell, Mods, Options, Paint, Snapshot, Spot, Terminal};
+use ferrite_term::{Cell, Mods, Options, Paint, Snapshot, Spot, Step, Terminal};
 
 /// 처음 띄울 때의 크기(그린 뒤 패널 크기에 맞춘다).
 const INITIAL: (u16, u16) = (100, 20);
@@ -18,6 +21,8 @@ const INITIAL: (u16, u16) = (100, 20);
 const TITLE_CHARS: usize = 24;
 /// 크기가 이만큼(초) 그대로면 터미널에 알린다. ConPTY가 다시 그리는 데는 몇 ms가 걸린다.
 const SETTLE: f64 = 0.1;
+/// 터미널에서 찾기를 여는 키. 셸이 쓰는 다른 Ctrl+글자와 달리 터미널 창이 먼저 받는다.
+pub const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 
 struct Tab {
     terminal: Terminal,
@@ -28,6 +33,22 @@ struct Tab {
     run: Option<String>,
     /// 창에 맞는 크기(칸, 줄)와 그 크기가 된 때.
     fit: Option<((u16, u16), f64)>,
+    find: Option<Find>,
+}
+
+type Matches = Box<dyn Fn(&str) -> Vec<Range<usize>>>;
+
+/// 터미널에서 찾기. 고른 글자가 지금 자리다.
+#[derive(Default)]
+struct Find {
+    query: SearchQuery,
+    /// 마지막으로 찾은 검색어.
+    searched: SearchQuery,
+    /// 검색어를 줄 하나에 대 보는 함수. 검색어가 비었거나 틀리면 없다.
+    matches: Option<Matches>,
+    /// 찾은 결과(`3/12`)나 틀린 정규식의 오류.
+    note: String,
+    focus: bool,
 }
 
 #[derive(Default)]
@@ -40,6 +61,8 @@ pub struct TerminalPanel {
     focus: bool,
     /// 이번 프레임에 화면이 키보드 포커스를 가졌는지(앱이 단축키를 거를 때 다음 프레임에 본다).
     focused: bool,
+    /// 이번 프레임에 [`FIND`]를 이 창이 받는지(앱이 에디터의 찾기로 가로채지 않게 다음 프레임에 본다).
+    takes_find: bool,
     error: Option<String>,
     /// 끌어서 고르기 시작한 칸(줄, 열).
     drag_from: Option<(usize, usize)>,
@@ -67,6 +90,18 @@ impl TerminalPanel {
         self.tabs[self.active].terminal.size()
     }
 
+    /// 보이는 터미널이 대체 화면(vim 등)인지.
+    #[cfg(test)]
+    pub fn alt_screen(&self) -> bool {
+        self.tabs[self.active].terminal.alt_screen()
+    }
+
+    /// 보이는 터미널에서 고른 글자.
+    #[cfg(test)]
+    pub fn selection(&self) -> Option<String> {
+        self.tabs[self.active].terminal.selection_text()
+    }
+
     /// 시험이 실패했을 때 남길 상태.
     #[cfg(test)]
     pub fn describe(&self) -> String {
@@ -81,6 +116,11 @@ impl TerminalPanel {
     /// 지난 프레임에 화면이 키보드 포커스를 가졌는지(읽으면 지운다).
     pub fn take_focused(&mut self) -> bool {
         std::mem::take(&mut self.focused)
+    }
+
+    /// 지난 프레임에 [`FIND`]를 이 창이 받았는지(읽으면 지운다).
+    pub fn take_takes_find(&mut self) -> bool {
+        std::mem::take(&mut self.takes_find)
     }
 
     /// 다음에 그릴 때 화면에 키보드 포커스를 준다.
@@ -133,6 +173,7 @@ impl TerminalPanel {
                     dir,
                     run,
                     fit: None,
+                    find: None,
                 });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
@@ -230,8 +271,9 @@ impl TerminalPanel {
                 (offset.x / cell_width).max(0.0) as usize,
             )
         };
+        // 조금 움직인 뒤에야 끌기로 치므로, 지금 자리가 아니라 누른 자리에서 고른다.
         if response.drag_started()
-            && let Some(pos) = response.interact_pointer_pos()
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
             self.drag_from = Some(cell_at(pos));
         }
@@ -253,11 +295,37 @@ impl TerminalPanel {
         }
         let focused = response.has_focus();
         self.focused = focused;
+        let field = id.with("find");
+        // vim·less 같은 프로그램은 이 키로 다음 쪽을 본다.
+        self.takes_find = !tab.terminal.alt_screen()
+            && (focused || tab.find.is_some() && ui.memory(|m| m.has_focus(field)));
+        if self.takes_find && ui.input_mut(|i| i.consume_shortcut(&FIND)) {
+            let find = tab.find.get_or_insert_default();
+            // 끌어서 고른 글자가 한 줄이면 그것을 찾는다.
+            if focused
+                && let Some(text) = tab.terminal.selection_text()
+                && !text.contains('\n')
+            {
+                find.query.pattern = text;
+            }
+            find.focus = true;
+        }
         if focused {
             send_input(ui, id, &tab.terminal);
         }
+        if let Some(find) = &mut tab.find
+            && find.ui(ui, field, rect, &tab.terminal)
+        {
+            tab.find = None;
+            // 남겨 두면 Ctrl+C가 돌던 명령을 멈추지 않고 복사한다.
+            tab.terminal.clear_selection();
+            self.focus = true;
+        }
 
-        let snapshot = tab.terminal.snapshot();
+        let mut snapshot = tab.terminal.snapshot();
+        if let Some(matches) = tab.find.as_ref().and_then(|f| f.matches.as_ref()) {
+            snapshot.mark(matches);
+        }
         let geometry = Geometry {
             origin: rect.min,
             cell: Vec2::new(cell_width, cell_height),
@@ -322,6 +390,93 @@ impl TerminalPanel {
         });
         let (_, frame) = link.filter(|_| response.clicked())?;
         Some((frame, tab.dir.clone()))
+    }
+}
+
+impl Find {
+    /// 찾기 줄을 화면 오른쪽 위에 띄운다. 자리를 따로 내면 터미널 높이가 바뀌어 셸이 화면을 다시 그린다. 닫으면 true.
+    fn ui(&mut self, ui: &egui::Ui, id: egui::Id, screen: Rect, terminal: &Terminal) -> bool {
+        let (mut step, mut close) = (None, false);
+        egui::Area::new(id.with("area"))
+            .fixed_pos(screen.right_top() + Vec2::new(-4.0, 4.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .constrain_to(screen)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.query.pattern)
+                                .id(id)
+                                .desired_width(180.0)
+                                .hint_text("터미널에서 찾기"),
+                        );
+                        if std::mem::take(&mut self.focus) {
+                            field.request_focus();
+                        }
+                        if field.lost_focus() {
+                            let (enter, escape, shift) = ui.input(|i| {
+                                let pressed = |key| i.key_pressed(key);
+                                (pressed(Key::Enter), pressed(Key::Escape), i.modifiers.shift)
+                            });
+                            if enter {
+                                step = Some(if shift { Step::Down } else { Step::Up });
+                            }
+                            close = escape;
+                        }
+                        ui.toggle_value(&mut self.query.case_sensitive, "Aa")
+                            .on_hover_text("대소문자 구분");
+                        ui.toggle_value(&mut self.query.regex, ".*")
+                            .on_hover_text("정규식");
+                        if ui.button("↑").on_hover_text("위로 (Enter)").clicked() {
+                            step = Some(Step::Up);
+                        }
+                        let down = ui.button("↓").on_hover_text("아래로 (Shift+Enter)");
+                        if down.clicked() {
+                            step = Some(Step::Down);
+                        }
+                        if self.matches.is_some() {
+                            ui.label(&self.note);
+                        } else if !self.note.is_empty() {
+                            ui.colored_label(ui.visuals().error_fg_color, &self.note);
+                        }
+                        close |= ui.button("×").on_hover_text("찾기 닫기 (Esc)").clicked();
+                    });
+                });
+            });
+        if self.query != self.searched {
+            self.searched = self.query.clone();
+            self.matches = None;
+            self.note.clear();
+            step = Some(Step::Near);
+            if self.query.pattern.is_empty() {
+                terminal.clear_selection();
+            } else {
+                match self.query.compile() {
+                    Ok(regex) => {
+                        self.matches = Some(Box::new(move |text| {
+                            let found = regex.find_iter(text).map(|m| m.range());
+                            found.filter(|range| !range.is_empty()).collect()
+                        }));
+                    }
+                    Err(e) => {
+                        let reason = e.lines().last().unwrap_or(&e);
+                        self.note = format!("정규식 오류: {reason}");
+                    }
+                }
+            }
+        }
+        if step.is_some() {
+            // Enter나 단추를 누르면 입력칸이 포커스를 잃는다. 다시 잡아 이어서 찾게 한다.
+            self.focus = true;
+            ui.ctx().request_repaint();
+        }
+        if let (Some(step), Some(matches)) = (step, &self.matches) {
+            self.note = match terminal.find(matches, step) {
+                Some((i, total)) => format!("{i}/{total}"),
+                None => "결과 없음".to_owned(),
+            };
+        }
+        close
     }
 }
 
@@ -490,6 +645,8 @@ fn paint(ui: &egui::Ui, rect: Rect, snapshot: &Snapshot, geometry: &Geometry, fo
     let fill = |cell: &Cell| {
         if cell.selected {
             visuals.selection.bg_fill
+        } else if cell.found {
+            color(cell.bg, foreground, background).blend(crate::editor_view::match_fill())
         } else {
             color(cell.bg, foreground, background)
         }
