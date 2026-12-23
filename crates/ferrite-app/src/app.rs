@@ -1877,6 +1877,7 @@ impl FerriteApp {
         // 포커스가 있으면 셸이 쓰는 Ctrl+글자는 터미널에 둔다.
         let editor = std::mem::take(&mut self.editor_focused);
         let terminal = self.terminal.take_focused();
+        let terminal_find = self.terminal.take_takes_find();
         let finding = self.find.is_some();
         let pressed = self.keys.pressed(ctx, |command, shortcut| {
             // `.http` 요청 보내기는 에디터가 그 파일에서 받는다.
@@ -1884,6 +1885,7 @@ impl FerriteApp {
                 && (editor || !command.editor_only())
                 && (finding || !matches!(command, Command::FindNext | Command::FindPrevious))
                 && !(terminal && crate::keymap::is_terminal_control(shortcut))
+                && !(terminal_find && *shortcut == crate::terminal_ui::FIND)
         });
         for command in pressed {
             self.run_command(ctx, command);
@@ -13006,6 +13008,156 @@ third"
         // 다른 일로 프레임이 이어져도 0.1초 뒤에는 바꾼다.
         harness.run_steps(4);
         assert!(harness.state().terminal.size().1 > before.1);
+    }
+
+    #[test]
+    fn 터미널의_지난_출력에서_찾아_위아래로_옮긴다() {
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, None));
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Backtick);
+        wait_for_terminal(&mut harness, |text| !text.trim().is_empty());
+        let type_line = |harness: &mut Harness<'_, FerriteApp>, line: &str| {
+            let screen = harness.query_by_role(egui::accesskit::Role::Terminal);
+            screen.unwrap().type_text(line);
+            harness.key_press(Key::Enter);
+        };
+        let rows = match cfg!(windows) {
+            true => "1..60 | % { \"row$_\" }",
+            false => "for i in $(seq 60); do echo \"row$i\"; done",
+        };
+        type_line(&mut harness, rows);
+        wait_for_terminal(&mut harness, |text| {
+            text.lines().any(|line| line.trim() == "row60")
+        });
+
+        let find = |harness: &mut Harness<'_, FerriteApp>| {
+            harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+            harness.run_ok();
+            assert!(harness.state().find.is_none(), "에디터의 찾기가 아니다");
+        };
+        let screen = |harness: &Harness<'_, FerriteApp>| {
+            let screen = harness.query_by_role(egui::accesskit::Role::Terminal);
+            screen.unwrap().value().unwrap_or_default()
+        };
+        let has = |harness: &Harness<'_, FerriteApp>, row: &str| {
+            screen(harness).lines().any(|line| line.trim() == row)
+        };
+        let size = harness.state().terminal.size();
+        // row5, row50~row59 가운데 가장 아래 것부터.
+        find(&mut harness);
+        harness.event(egui::Event::Text("Row5".into()));
+        harness.run_ok();
+        // 찾기 줄은 화면 오른쪽 위에 겹치고 터미널 크기는 그대로다.
+        let bar = harness.get_by_label("↓").rect();
+        let note = harness.get_by_label("11/11").rect();
+        let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
+        let terminal = terminal.unwrap().rect();
+        assert!(terminal.contains_rect(bar) && terminal.contains_rect(note));
+        assert!(terminal.right() - note.right() < 60.0 && bar.top() - terminal.top() < 20.0);
+        assert_eq!(harness.state().terminal.size(), size);
+        assert_eq!(
+            harness.state().terminal.selection().as_deref(),
+            Some("row5")
+        );
+        assert!(!has(&harness, "row5"), "{}", screen(&harness));
+        // 고르지 않은 것도 화면에서 모두 칠한다.
+        let marked = |harness: &Harness<'_, FerriteApp>| {
+            let visuals = harness.ctx.global_style().visuals.clone();
+            let fill = visuals.extreme_bg_color.blend(editor_view::match_fill());
+            let shapes = &harness.output().shapes;
+            let cells = shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Rect(rect) if rect.fill == fill));
+            cells.count()
+        };
+        let text = screen(&harness);
+        let rows = text.lines().filter(|line| line.starts_with("row5"));
+        assert_eq!(marked(&harness), (rows.count() - 1) * 4, "{text}");
+
+        harness.key_press(Key::Enter);
+        harness.run_ok();
+        harness.get_by_label("10/11");
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+        harness.run_ok();
+        harness.get_by_label("11/11");
+        // 아래로 더 가면 맨 위로 돌아가고, 화면 밖이면 스크롤한다.
+        harness.get_by_label("↓").click();
+        harness.run_ok();
+        harness.get_by_label("1/11");
+        assert!(has(&harness, "row5"), "{}", screen(&harness));
+
+        harness.get_by_label("Aa").click();
+        harness.run_ok();
+        harness.get_by_label("결과 없음");
+        harness.get_by_label(".*").click();
+        harness.run_ok();
+        // 단추를 눌러도 입력칸에 머문다.
+        find(&mut harness);
+        harness.event(egui::Event::Text("(".into()));
+        harness.run_ok();
+        harness.get_by_label_contains("정규식 오류");
+
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.query_by_label("↓").is_none());
+        // 끌어서 고른 글자는 바로 찾는다. 닫으면 고른 것도 풀리고, 키는 다시 셸로 간다.
+        let screen_node = harness.query_by_role(egui::accesskit::Role::Terminal);
+        let from = screen_node.unwrap().rect().left_top() + egui::vec2(2.0, 4.0);
+        let to = from + egui::vec2(20.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            egui::Event::PointerMoved(from),
+            button(from, true),
+            egui::Event::PointerMoved(to),
+            button(to, false),
+        ] {
+            harness.event(event);
+            harness.step();
+        }
+        let dragged = harness.state().terminal.selection().unwrap();
+        assert!(screen(&harness).starts_with(&dragged), "{dragged}");
+        find(&mut harness);
+        assert_eq!(harness.state().terminal.selection(), Some(dragged.clone()));
+        let mut fields = harness.query_all_by_role(egui::accesskit::Role::TextInput);
+        assert!(fields.any(|field| field.value() == Some(dragged.clone())));
+        drop(fields);
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert_eq!(harness.state().terminal.selection(), None);
+        // 검색어를 지워도 풀린다.
+        find(&mut harness);
+        harness.event(egui::Event::Text("row5".into()));
+        harness.run_ok();
+        assert!(harness.state().terminal.selection().is_some());
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.key_press(Key::Backspace);
+        harness.run_ok();
+        assert_eq!(harness.state().terminal.selection(), None);
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        // vim 같은 프로그램의 화면에서는 그 프로그램이 받는다.
+        let alternate = match cfg!(windows) {
+            true => "[Console]::Write([char]27 + '[?1049h')",
+            false => "printf '\\033[?1049h'",
+        };
+        type_line(&mut harness, alternate);
+        let started = Instant::now();
+        while !harness.state().terminal.alt_screen() {
+            assert!(started.elapsed().as_secs() < 20, "{}", screen(&harness));
+            harness.run_ok();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        harness.run_ok();
+        assert!(harness.query_by_label("↓").is_none());
     }
 
     #[test]

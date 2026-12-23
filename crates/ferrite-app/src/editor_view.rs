@@ -972,6 +972,11 @@ pub fn severity_color(visuals: &egui::Visuals, severity: Severity) -> Color32 {
 }
 
 /// 진단 위치 밑의 물결선.
+/// 찾은 글자의 바탕 위에 칠할 색.
+pub fn match_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(230, 180, 0, 70)
+}
+
 fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
     const AMPLITUDE: f32 = 1.5;
     const STEP: f32 = 2.0;
@@ -1005,7 +1010,7 @@ fn paint(
         return;
     };
     let visuals = ui.visuals();
-    let match_fill = Color32::from_rgba_unmultiplied(230, 180, 0, 70);
+    let match_fill = match_fill();
     let matches = opts.search_matches;
     // 진단은 여러 줄에 걸칠 수 있어 끝 위치로 이분 탐색할 수 없다. 보이는 범위에 걸친 것만 미리 고른다.
     let visible_end = if last + 1 >= buffer.line_count() {
