@@ -13027,15 +13027,24 @@ third"
             text.lines()
                 .position(|line| line.trim_end() == "at B.java:42 end")
         };
-        wait_for_terminal(&mut harness, |text| output(text).is_some());
+        // 다음 프롬프트가 뜨며 화면이 밀리면 아래에서 잡은 줄이 어긋나니 프롬프트까지 기다린다.
+        wait_for_terminal(&mut harness, |text| {
+            output(text).is_some_and(|row| {
+                let mut below = text.lines().skip(row + 1);
+                below.any(|line| !line.trim().is_empty())
+            })
+        });
 
         let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
         let terminal = terminal.unwrap();
         let row = output(&terminal.value().unwrap()).unwrap();
-        let (rect, (columns, lines)) = (terminal.rect(), harness.state().terminal.size());
-        let cell = rect.size() / egui::vec2(columns as f32, lines as f32);
+        // 화면 아래에는 한 줄이 못 되는 틈이 있어, 높이를 줄 수로 나누면 아래쪽 줄이 어긋난다.
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        let cell = harness
+            .ctx
+            .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
         // `B.java:42`의 가운데.
-        let pos = rect.min + cell * egui::vec2(7.0, row as f32 + 0.5);
+        let pos = terminal.rect().min + cell * egui::vec2(7.0, row as f32 + 0.5);
         harness.event(egui::Event::PointerMoved(pos));
         for expected in [None, Some("B.java:42"), Some("at B.java:42 end")] {
             for pressed in [true, false] {
