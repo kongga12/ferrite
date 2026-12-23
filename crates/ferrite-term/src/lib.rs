@@ -351,13 +351,15 @@ impl Terminal {
     }
 
     /// 지난 줄까지 모두 찾아 `step`이 가리키는 곳을 고르고, 화면 밖이면 보이게 스크롤한다. `matches`는 줄 하나에서
-    /// 찾은 바이트 범위들을 준다. (몇 번째, 모두 몇 개)를 돌려주고, 없으면 고른 것을 푼다.
+    /// 찾은 바이트 범위들을 준다. 화면 위쪽 `covered`줄은 찾기 줄에 가려 보이지 않는 것으로 친다. (몇 번째, 모두 몇
+    /// 개)를 돌려주고, 없으면 고른 것을 푼다.
     pub fn find(
         &self,
         matches: impl Fn(&str) -> Vec<Range<usize>>,
         step: Step,
+        covered: usize,
     ) -> Option<(usize, usize)> {
-        find(&mut self.term.lock(), matches, step)
+        find(&mut self.term.lock(), matches, step, covered)
     }
 
     /// 지금 보이는 화면. 색은 RGB로 풀고, 반전은 앞뒤 색을 바꿔 둔다.
@@ -426,6 +428,7 @@ fn find<T: EventListener>(
     term: &mut Term<T>,
     matches: impl Fn(&str) -> Vec<Range<usize>>,
     step: Step,
+    covered: usize,
 ) -> Option<(usize, usize)> {
     let mut found = Vec::new();
     // 폭이 모자라 접힌 줄은 이어 붙여 찾는다.
@@ -472,10 +475,11 @@ fn find<T: EventListener>(
     let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
     selection.update(end, Side::Right);
     term.selection = Some(selection);
-    let screen = term.screen_lines() as i32;
-    if !(top..top + screen as usize).contains(&start.line) {
+    let screen = term.screen_lines();
+    if !(top + covered..top + screen).contains(&start.line) {
         // 앞뒤 줄도 보이게 가운데에 둔다.
-        let offset = screen / 2 - start.line.0;
+        let middle = (screen / 2).max(covered).min(screen - 1);
+        let offset = middle as i32 - start.line.0;
         term.scroll_display(Scroll::Delta(offset + top.0));
     }
     Some((i + 1, found.len()))
@@ -912,7 +916,7 @@ mod tests {
         };
         let mut term = filled(size, "오류1\n..\nabcd오류2\n..\n..\n오류3\n..\n..");
         let mut go = |text: &str, step| {
-            let at = find(&mut term, word(text), step);
+            let at = find(&mut term, word(text), step, 0);
             let line = term.selection.as_ref().map(|s| {
                 let start = s.to_range(&term).unwrap().start.line;
                 start.0 + term.grid().display_offset() as i32
@@ -940,7 +944,30 @@ mod tests {
         assert_eq!(go("오류", Step::Up).0, Some((2, 3)));
         go("없음", Step::Near);
         term.scroll_display(Scroll::Bottom);
-        assert_eq!(find(&mut term, word("오류"), Step::Down), Some((3, 3)));
+        assert_eq!(find(&mut term, word("오류"), Step::Down, 0), Some((3, 3)));
+    }
+
+    #[test]
+    fn 가려진_윗줄에_있는_것은_내려_보인다() {
+        // 화면은 row5~row8이다.
+        let rows: Vec<_> = (1..=8).map(|i| format!("row{i}")).collect();
+        let size = |lines| Size { columns: 8, lines };
+        for (lines, text, covered, line) in [
+            (4, "row6", 1, 1),
+            (4, "row6", 2, 2),
+            (4, "row5", 1, 2),
+            (4, "row5", 3, 3),
+            // 모두 가려도 화면 안에 둔다.
+            (4, "row7", 9, 3),
+            // 더 올릴 지난 줄이 없으면 그대로다.
+            (8, "row1", 2, 0),
+        ] {
+            let mut term = filled(size(lines), &rows.join("\n"));
+            find(&mut term, word(text), Step::Near, covered);
+            let start = term.selection.as_ref().unwrap().to_range(&term).unwrap();
+            let at = start.start.line.0 + term.grid().display_offset() as i32;
+            assert_eq!(at, line, "{lines} {text} {covered}");
+        }
     }
 
     #[test]
@@ -982,7 +1009,7 @@ mod tests {
     fn 고른_글자는_크기를_바꿔도_그대로다() {
         let size = |lines| Size { columns: 10, lines };
         let mut term = filled(size(4), "row1\nrow2\nrow3\nrow4\nrow5\nrow6");
-        find(&mut term, word("row5"), Step::Near);
+        find(&mut term, word("row5"), Step::Near, 0);
         for lines in [6, 3] {
             resize_keeping_top(&mut term, size(lines));
             assert_eq!(

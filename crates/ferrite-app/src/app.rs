@@ -13055,7 +13055,9 @@ third"
         let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
         let terminal = terminal.unwrap().rect();
         assert!(terminal.contains_rect(bar) && terminal.contains_rect(note));
-        assert!(terminal.right() - note.right() < 60.0 && bar.top() - terminal.top() < 20.0);
+        let close = harness.get_all_by_label("×").map(|b| b.rect().right());
+        assert!(terminal.right() - close.fold(0.0, f32::max) < 20.0);
+        assert!(note.right() < bar.left() && bar.top() - terminal.top() < 20.0);
         assert_eq!(harness.state().terminal.size(), size);
         assert_eq!(
             harness.state().terminal.selection().as_deref(),
@@ -13079,8 +13081,25 @@ third"
         harness.key_press(Key::Enter);
         harness.run_ok();
         harness.get_by_label("10/11");
+        assert!((harness.get_by_label("↓").rect().left() - bar.left()).abs() < 2.0);
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
         harness.run_ok();
+        harness.get_by_label("11/11");
+        // 화면 맨 윗줄에 이미 있어도 찾기 줄에 가려지지 않게 내린다.
+        for i in (2..11).rev() {
+            harness.key_press(Key::Enter);
+            harness.run_ok();
+            harness.get_by_label(&format!("{i}/11"));
+            let (text, row) = (screen(&harness), format!("row{}", 48 + i));
+            let line = text.lines().position(|line| line.trim() == row);
+            assert!(line.is_some_and(|line| line > 2), "{row}\n{text}");
+        }
+        harness.get_by_label("↓").click();
+        harness.run_ok();
+        for _ in 0..8 {
+            harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+            harness.run_ok();
+        }
         harness.get_by_label("11/11");
         // 아래로 더 가면 맨 위로 돌아가고, 화면 밖이면 스크롤한다.
         harness.get_by_label("↓").click();
@@ -13098,6 +13117,8 @@ third"
         harness.event(egui::Event::Text("(".into()));
         harness.run_ok();
         harness.get_by_label_contains("정규식 오류");
+        // 글이 길어져도 단추는 그 자리에 있다.
+        assert!((harness.get_by_label("↓").rect().left() - bar.left()).abs() < 2.0);
 
         harness.key_press(Key::Escape);
         harness.run_ok();
@@ -13141,6 +13162,24 @@ third"
         harness.run_ok();
         assert_eq!(harness.state().terminal.selection(), None);
         harness.key_press(Key::Escape);
+        harness.run_ok();
+        // 좁은 터미널에서도 입력칸과 단추가 모두 화면 안에 있다.
+        harness.set_size(egui::vec2(420.0, 800.0));
+        harness.run_ok();
+        find(&mut harness);
+        harness.event(egui::Event::Text("row5".into()));
+        harness.run_ok();
+        let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
+        let terminal = terminal.unwrap().rect();
+        assert!(terminal.width() < 340.0, "{terminal}");
+        let mut fields = harness.query_all_by_role(egui::accesskit::Role::TextInput);
+        let field = fields.find(|field| field.value().as_deref() == Some("row5"));
+        let field = field.unwrap().rect();
+        assert!(terminal.contains_rect(field), "{field} {terminal}");
+        assert!(terminal.contains_rect(harness.get_by_label("↓").rect()));
+        drop(fields);
+        harness.key_press(Key::Escape);
+        harness.set_size(egui::vec2(1200.0, 800.0));
         harness.run_ok();
         // vim 같은 프로그램의 화면에서는 그 프로그램이 받는다.
         let alternate = match cfg!(windows) {
