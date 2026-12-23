@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
@@ -266,7 +266,14 @@ impl Terminal {
             return;
         }
         self.size = size;
-        self.term.lock().resize(size);
+        let mut term = self.term.lock();
+        // 셸이 끝났으면 ConPTY가 다시 그리지 않는다. 대체 화면(vim 등)은 지난 줄이 없다.
+        if cfg!(windows) && self.exited.is_none() && !term.mode().contains(TermMode::ALT_SCREEN) {
+            resize_keeping_top(&mut term, size);
+        } else {
+            term.resize(size);
+        }
+        drop(term);
         let _ = self.pty.send(Msg::Resize(size.window()));
     }
 
@@ -391,6 +398,56 @@ impl Terminal {
             scrolled: content.display_offset > 0,
         }
     }
+}
+
+/// 화면 맨 윗줄을 그대로 두고 크기를 바꾼다. 커서가 아래로 벗어날 때만 위로 민다.
+///
+/// ConPTY는 지난 줄을 모른 채 이렇게 크기를 바꾸고 화면 전체를 다시 그린다. `Term::resize`는 커지면 지난 줄을
+/// 화면으로 당겨 오고(ConPTY가 그 위에 덮어 그려 사라진다), 좁아지면 아래가 비어 있어도 줄을 위로 민다(ConPTY가
+/// 또 그려 겹친다).
+fn resize_keeping_top<T: EventListener>(term: &mut Term<T>, size: Size) {
+    fn wraps(row: &Row<term::cell::Cell>) -> bool {
+        row.last()
+            .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+    }
+    let reflow = term.columns() != size.columns;
+    let cursor = term.grid().cursor.point.line;
+    // 윗줄에서 커서까지의 줄 수. 폭이 바뀌면 접힌 화면 줄이 아니라 이어진 줄로 센다.
+    let above = if reflow {
+        // ConPTY는 화면 위로 이어지는 줄을 모른다. 화면에 남은 부분을 새 줄로 다시 접는다.
+        if term.history_size() > 0 {
+            let last = term.last_column();
+            term.grid_mut()[Line(-1)][last]
+                .flags
+                .remove(Flags::WRAPLINE);
+        }
+        (0..cursor.0)
+            .filter(|&line| !wraps(&term.grid()[Line(line)]))
+            .count()
+    } else {
+        cursor.0 as usize
+    };
+    // 커서 아래의 빈 줄을 먼저 치우면 접혀 늘어난 줄이 커서 위로만 쌓인다.
+    term.resize(Size {
+        lines: cursor.0 as usize + 1,
+        ..size
+    });
+    term.resize(size);
+    // 커서에서 위로 세어 앞의 윗줄을 찾는다. 당겨 온 지난 줄이 그 위에 있으면 다시 위로 민다.
+    let grid = term.grid_mut();
+    let mut left = above;
+    let mut top = grid.cursor.point.line;
+    while top > 0 {
+        if !reflow || !wraps(&grid[top - 1]) {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+        }
+        top -= 1;
+    }
+    grid.scroll_up(&(Line(0)..Line(size.lines as i32)), top.0 as usize);
+    grid.cursor.point.line -= top;
 }
 
 impl Drop for Terminal {
@@ -684,7 +741,37 @@ pub fn key_bytes(key: Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::Processor;
+
     use super::*;
+
+    /// ConPTY가 다시 그리기 앞에도 화면과 커서가 맞아야 그사이에 온 출력이 제자리에 찍힌다.
+    #[test]
+    fn 크기를_바꿔도_윗줄과_커서가_같은_글자에_있다() {
+        let size = |columns, lines| Size { columns, lines };
+        for (count, to, top) in [
+            (9, size(10, 12), "row6-abcde"),
+            (9, size(20, 5), "row6-abcdefgh"),
+            (9, size(20, 9), "row6-abcdefgh"),
+            (2, size(7, 5), "row1-ab"),
+            (2, size(4, 9), "row1"),
+        ] {
+            let from = size(10, 9);
+            let mut term = Term::new(term::Config::default(), &from, VoidListener);
+            let text: Vec<_> = (1..=count).map(|i| format!("row{i}-abcdefgh")).collect();
+            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+                .advance(&mut term, (text.join("\r\n") + "\r\n>").as_bytes());
+            resize_keeping_top(&mut term, to);
+            let row = |line: Line| {
+                let cells = &term.grid()[line];
+                let text: String = cells.into_iter().map(|cell| cell.c).collect();
+                text.trim_end().to_owned()
+            };
+            assert_eq!(row(Line(0)), top, "{to:?}");
+            assert_eq!(row(term.grid().cursor.point.line), ">", "{to:?}");
+        }
+    }
 
     fn bytes(key: Key, mods: Mods) -> Vec<u8> {
         key_bytes(key, mods, false).unwrap()

@@ -1486,6 +1486,8 @@ impl FerriteApp {
         };
         match path {
             Some(path) => {
+                // 앞에서 누른 것을 못 찾았다는 안내가 남지 않게 한다.
+                self.status.clear();
                 self.on_debug_notice(crate::debug_ui::DebugNotice::Reveal(
                     real_path(&path),
                     frame.line.saturating_sub(1) as usize,
@@ -12841,6 +12843,9 @@ third"
             "{}",
             harness.state().status
         );
+        // 다시 연 뒤에는 못 찾았다는 안내가 남지 않는다.
+        click(&mut harness, "list.jsp", Modifiers::COMMAND);
+        assert!(!harness.state().status.contains("missing.js"));
         drop(harness);
         remove_project(&dir);
     }
@@ -12980,6 +12985,27 @@ third"
         );
         drop(harness);
         remove_project(&dir);
+    }
+
+    /// 창을 끄는 동안 ConPTY가 다시 그리기를 거듭하면 줄이 겹친다.
+    #[test]
+    fn 터미널_크기는_창_크기가_그대로일_때_바꾼다() {
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_step_dt(0.05)
+            .build_eframe(|cc| FerriteApp::new(cc, None));
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Backtick);
+        wait_for_terminal(&mut harness, |text| !text.trim().is_empty());
+        let before = harness.state().terminal.size();
+        for height in [900.0, 1000.0, 1100.0] {
+            harness.set_size(egui::vec2(1200.0, height));
+            harness.step();
+            assert_eq!(harness.state().terminal.size(), before);
+        }
+        // 다른 일로 프레임이 이어져도 0.1초 뒤에는 바꾼다.
+        harness.run_steps(4);
+        assert!(harness.state().terminal.size().1 > before.1);
     }
 
     #[test]
