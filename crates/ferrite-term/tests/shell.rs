@@ -206,9 +206,9 @@ fn 폭에서_접힌_줄을_잇는다() {
         terminal.select_word((row, 3));
         assert_eq!(terminal.selection_text(), Some(long.clone()));
     }
-    // 마지막 줄 아래 자투리를 눌러도 된다.
-    terminal.select_word((snapshot.lines, 0));
-    terminal.select_line((snapshot.lines, 0));
+    // 마지막 줄보다 아래를 눌러도 된다.
+    terminal.select_word((snapshot.lines + 1, 0));
+    terminal.select_line((snapshot.lines + 1, 0));
 }
 
 /// 지난 줄까지 모두, 접힌 줄은 이어서 꺼낸다.
