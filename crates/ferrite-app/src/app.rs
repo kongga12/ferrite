@@ -13011,6 +13011,48 @@ third"
     }
 
     #[test]
+    fn 터미널을_두_번_누르면_낱말을_세_번_누르면_줄을_고른다() {
+        // 여러 번 누르기가 egui의 간격(0.3초) 안에 들어가게 한다.
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_step_dt(0.05)
+            .build_eframe(|cc| FerriteApp::new(cc, None));
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Backtick);
+        wait_for_terminal(&mut harness, |text| !text.trim().is_empty());
+        let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
+        terminal.unwrap().type_text("echo 'at B.java:42 end'");
+        harness.key_press(Key::Enter);
+        let output = |text: &str| {
+            text.lines()
+                .position(|line| line.trim_end() == "at B.java:42 end")
+        };
+        wait_for_terminal(&mut harness, |text| output(text).is_some());
+
+        let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
+        let terminal = terminal.unwrap();
+        let row = output(&terminal.value().unwrap()).unwrap();
+        let (rect, (columns, lines)) = (terminal.rect(), harness.state().terminal.size());
+        let cell = rect.size() / egui::vec2(columns as f32, lines as f32);
+        // `B.java:42`의 가운데.
+        let pos = rect.min + cell * egui::vec2(7.0, row as f32 + 0.5);
+        harness.event(egui::Event::PointerMoved(pos));
+        for expected in [None, Some("B.java:42"), Some("at B.java:42 end")] {
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            harness.step();
+            let selected = harness.state().terminal.selection();
+            assert_eq!(selected.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn 터미널의_지난_출력에서_찾아_위아래로_옮긴다() {
         let mut harness = harness_builder()
             .with_size(egui::vec2(1200.0, 800.0))

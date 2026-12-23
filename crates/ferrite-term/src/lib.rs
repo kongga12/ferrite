@@ -16,11 +16,11 @@ use std::sync::{Arc, OnceLock};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Row, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{self, Term, TermMode};
+use alacritty_terminal::term::{self, SEMANTIC_ESCAPE_CHARS, Term, TermMode};
 use alacritty_terminal::tty;
 pub use alacritty_terminal::vte::ansi::CursorShape;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -214,10 +214,7 @@ impl Terminal {
             pty: pty_sender.clone(),
             wake: Arc::new(wake),
         };
-        let config = term::Config {
-            scrolling_history: SCROLLBACK,
-            ..Default::default()
-        };
+        let config = config();
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = event_loop.channel();
@@ -329,9 +326,27 @@ impl Terminal {
         let mut term = self.term.lock();
         let start = self.point(&term, from.0, from.1);
         let end = self.point(&term, to.0, to.1);
-        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
-        selection.update(end, Side::Right);
-        term.selection = Some(selection);
+        term.selection = Some(selection(start, end));
+    }
+
+    /// 화면 위치(줄, 열)의 낱말을 고른다. 빈칸·괄호·따옴표면 고른 것을 푼다.
+    pub fn select_word(&self, at: (usize, usize)) {
+        let mut term = self.term.lock();
+        let point = self
+            .point(&term, at.0, at.1)
+            .grid_clamp(&*term, Boundary::Grid);
+        term.selection = word_at(&term, point).map(|(start, end)| selection(start, end));
+    }
+
+    /// 화면 위치(줄, 열)의 줄을 고른다. 폭이 모자라 접힌 줄은 함께 고른다.
+    pub fn select_line(&self, at: (usize, usize)) {
+        let mut term = self.term.lock();
+        let point = self
+            .point(&term, at.0, at.1)
+            .grid_clamp(&*term, Boundary::Grid);
+        // `SelectionType::Lines`는 복사한 글 끝에 줄바꿈을 붙여, 붙여넣으면 셸이 바로 실행한다.
+        let line = selection(term.line_search_left(point), term.line_search_right(point));
+        term.selection = Some(line);
     }
 
     pub fn clear_selection(&self) {
@@ -424,6 +439,38 @@ pub enum Step {
     Down,
 }
 
+fn config() -> term::Config {
+    term::Config {
+        scrolling_history: SCROLLBACK,
+        // `C:\work\A.java:42`와 `http://…`가 한 낱말이 되게 `:`에서는 끊지 않는다.
+        semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.replace(':', ""),
+        ..Default::default()
+    }
+}
+
+/// `start`부터 `end`까지(둘 다 든다) 고른 것.
+fn selection(start: Point, end: Point) -> Selection {
+    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+    selection.update(end, Side::Right);
+    selection
+}
+
+/// `point`에 있는 낱말의 처음과 끝. 낱말을 끊는 글자 위면 None.
+fn word_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<(Point, Point)> {
+    let cell = &term.grid()[point];
+    // 넓은 글자의 오른쪽 반은 빈칸으로 적혀 있다.
+    if !cell.flags.intersects(SPACER) && term.semantic_escape_chars().contains(cell.c) {
+        return None;
+    }
+    let start = term.semantic_search_left(point);
+    let mut end = term.semantic_search_right(point);
+    // `A.java:42: error:`에서 뒤에 붙은 `:`는 뺀다.
+    if end > start && term.grid()[end].c == ':' {
+        end = end.sub(term, Boundary::Grid, 1);
+    }
+    Some((start, end))
+}
+
 fn find<T: EventListener>(
     term: &mut Term<T>,
     matches: impl Fn(&str) -> Vec<Range<usize>>,
@@ -472,9 +519,7 @@ fn find<T: EventListener>(
         _ => i.min(last),
     };
     let (start, end) = found[i];
-    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
-    selection.update(end, Side::Right);
-    term.selection = Some(selection);
+    term.selection = Some(selection(start, end));
     let screen = term.screen_lines();
     if !(top + covered..top + screen).contains(&start.line) {
         // 앞뒤 줄도 보이게 가운데에 둔다.
@@ -893,8 +938,7 @@ mod tests {
     }
 
     fn filled(size: Size, text: &str) -> Term<VoidListener> {
-        let config = term::Config::default();
-        let mut term = Term::new(config, &size, VoidListener);
+        let mut term = Term::new(config(), &size, VoidListener);
         Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
             .advance(&mut term, text.replace('\n', "\r\n").as_bytes());
         term
@@ -1003,6 +1047,43 @@ mod tests {
         // 줄 끝의 빈칸은 찾지 않는다.
         snapshot.mark(|text| std::iter::once(text.len() - 1..text.len()).collect());
         assert_eq!(marked(&snapshot), [2, 4, 6, 10]);
+    }
+
+    #[test]
+    fn 누른_자리의_낱말을_고른다() {
+        let text = |term: &mut Term<VoidListener>, (start, end)| {
+            term.selection = Some(selection(start, end));
+            term.selection_to_string().unwrap()
+        };
+        let stack = "at a.B.run(B.java:42)";
+        let error = "C:\\일감\\A.java:42: error";
+        for (columns, line, at, expected) in [
+            (40, stack, 13, Some("B.java:42")),
+            (40, stack, 4, Some("a.B.run")),
+            // 빈칸·괄호·글이 없는 자리에는 낱말이 없다.
+            (40, stack, 2, None),
+            (40, stack, 10, None),
+            (40, stack, 30, None),
+            (
+                40,
+                "http://localhost:8080/a.do \"b\"",
+                5,
+                Some("http://localhost:8080/a.do"),
+            ),
+            // 뒤에 붙은 `:`는 빼고, 넓은 글자는 오른쪽 반을 눌러도 같다.
+            (40, error, 0, Some("C:\\일감\\A.java:42")),
+            (40, error, 4, Some("C:\\일감\\A.java:42")),
+            (40, "a 가 : b", 3, Some("가")),
+            (40, "a 가 : b", 5, Some(":")),
+            // 접힌 줄은 이어서 본다.
+            (6, "ab cdefghij kl", 1, Some("ab")),
+            (6, "ab cdefghij kl", 4, Some("cdefghij")),
+        ] {
+            let mut term = filled(Size { columns, lines: 4 }, line);
+            let word = word_at(&term, Point::new(Line(0), Column(at)));
+            let word = word.map(|word| text(&mut term, word));
+            assert_eq!(word.as_deref(), expected, "{line} {at}");
+        }
     }
 
     #[test]

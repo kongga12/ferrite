@@ -198,6 +198,17 @@ fn 폭에서_접힌_줄을_잇는다() {
     assert_eq!(at("-end"), (rows[1], 127 - 80 + 6));
     assert_eq!(snapshot.whole_line(rows[1] + 1).0.trim_end(), "next");
     assert_eq!(snapshot.whole_line(snapshot.lines).0, "");
+
+    // 접힌 줄은 어느 쪽을 눌러도 통째로 고른다. 줄바꿈이 붙으면 붙여넣을 때 바로 실행된다.
+    for &row in &rows {
+        terminal.select_line((row, 3));
+        assert_eq!(terminal.selection_text(), Some(long.clone()));
+        terminal.select_word((row, 3));
+        assert_eq!(terminal.selection_text(), Some(long.clone()));
+    }
+    // 마지막 줄 아래 자투리를 눌러도 된다.
+    terminal.select_word((snapshot.lines, 0));
+    terminal.select_line((snapshot.lines, 0));
 }
 
 /// 지난 줄까지 모두, 접힌 줄은 이어서 꺼낸다.
