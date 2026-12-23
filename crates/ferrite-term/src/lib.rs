@@ -974,7 +974,7 @@ mod tests {
         snapshot.mark(word("가나"));
         assert_eq!(marked(&snapshot), [2, 4]);
         // 줄 끝의 빈칸은 찾지 않는다.
-        snapshot.mark(|text| vec![text.len() - 1..text.len()]);
+        snapshot.mark(|text| std::iter::once(text.len() - 1..text.len()).collect());
         assert_eq!(marked(&snapshot), [2, 4, 6, 10]);
     }
 
