@@ -282,8 +282,16 @@ impl TerminalPanel {
         {
             tab.terminal.select(from, cell_at(pos));
         }
-        if response.clicked() {
-            tab.terminal.clear_selection();
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            if response.triple_clicked() {
+                tab.terminal.select_line(cell_at(pos));
+            } else if response.double_clicked() {
+                tab.terminal.select_word(cell_at(pos));
+            } else {
+                tab.terminal.clear_selection();
+            }
         }
         if response.hovered() {
             self.scroll_rest += ui.input(|i| i.smooth_scroll_delta.y);
