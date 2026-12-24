@@ -3622,12 +3622,15 @@ impl FerriteApp {
         self.debugger.set_breakpoints(path, list);
     }
 
-    /// 중단점 조건 창. 빈 조건이면 보통 중단점이 된다.
+    /// 중단점 조건 창. 빈 조건이면 보통 중단점이 된다. 닫으면 에디터로 돌아간다.
     fn breakpoint_condition_dialog(&mut self, ctx: &egui::Context) {
         let Some((path, line, condition)) = &mut self.breakpoint_condition else {
             return;
         };
-        let (mut apply, mut remove, mut open) = (false, false, true);
+        // 위에 뜬 메뉴가 있으면 Esc는 그 메뉴를 닫는다.
+        let escape = !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let (mut apply, mut remove, mut open) = (false, false, !escape);
         egui::Window::new("중단점 조건")
             .collapsible(false)
             .resizable(false)
@@ -3645,12 +3648,17 @@ impl FerriteApp {
                 if !field.has_focus() && !field.lost_focus() {
                     field.request_focus();
                 }
-                apply = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                // 남겨 두면 곧 포커스를 받는 에디터가 줄을 바꾼다.
+                apply = field.lost_focus()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 ui.horizontal(|ui| {
                     apply |= ui.button("확인").clicked();
                     remove = ui.button("중단점 지우기").clicked();
                 });
             });
+        if apply || remove || !open {
+            self.focus_editor = true;
+        }
         if !(apply || remove) {
             if !open {
                 self.breakpoint_condition = None;
@@ -6109,7 +6117,7 @@ impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.menu_bar(ui);
         self.status_bar(ui);
-        // 고르기 창은 위에 뜨지만, 고르는 키(Enter·화살표)를 창들보다 먼저 받도록 먼저 그린다.
+        // 고르기 창과 중단점 조건 창은 위에 뜨지만, 키(Enter·Esc·화살표)를 창들보다 먼저 받도록 먼저 그린다.
         let ctx = ui.ctx().clone();
         match self.run.ui(&ctx) {
             Some(crate::picker::PickerAction::Pick(config)) => self.start_run(&config, &ctx),
@@ -6121,6 +6129,7 @@ impl eframe::App for FerriteApp {
             Some(crate::picker::PickerAction::Edit) => self.edit_debug_configs(),
             None => {}
         }
+        self.breakpoint_condition_dialog(&ctx);
         let mut layout = std::mem::replace(
             &mut self.layout,
             egui_tiles::Tree::empty(egui::Id::unique("dock")),
@@ -6153,7 +6162,6 @@ impl eframe::App for FerriteApp {
             self.open_file(path);
             self.focus_editor = true;
         }
-        self.breakpoint_condition_dialog(ui.ctx());
         self.pending_close_dialog(ui.ctx());
         if self.updater.window(&ctx) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -10934,6 +10942,43 @@ third"
             harness.query_by_label("중단점 조건").is_none(),
             "확인하면 닫힌다"
         );
+        let editor_focused = |h: &Harness<'_, FerriteApp>| {
+            h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+                .is_focused()
+        };
+        assert!(editor_focused(&harness));
+        let text = harness.state().docs[0].buffer.text();
+        assert_eq!(text, "a = 1\nb = 2\nc = a + b\n", "Enter는 창만 받는다");
+
+        // Esc는 고치던 조건을 버리고 창만 닫는다. 찾기 줄은 남고 에디터로 돌아온다.
+        harness.state_mut().open_find(false);
+        harness.run_ok();
+        click_gutter(&mut harness, 2, true);
+        harness.event(egui::Event::Text("x".into()));
+        harness.run_ok();
+        let condition = harness.state().breakpoint_condition.clone().unwrap().2;
+        assert!(condition.contains('x'), "{condition}");
+        // 위에 뜬 메뉴가 있으면 메뉴부터 닫는다.
+        let area = harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .rect();
+        right_click(&mut harness, area.max - egui::vec2(40.0, 40.0));
+        assert!(harness.query_by_label_contains("붙여넣기").is_some());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.query_by_label_contains("붙여넣기").is_none());
+        assert!(harness.state().breakpoint_condition.is_some());
+        assert!(harness.state().find.is_some());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.state().breakpoint_condition.is_none());
+        assert_eq!(lines(&harness), [(3, Some("a > 0".to_owned()))]);
+        assert!(harness.state().find.is_some(), "찾기 줄은 남는다");
+        assert!(editor_focused(&harness));
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.state().find.is_none());
+        harness.state_mut().docs[0].buffer.move_to(0, false);
 
         // F9는 커서 줄을 켜고 끈다.
         harness.key_press(Key::F9);
