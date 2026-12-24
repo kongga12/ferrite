@@ -133,7 +133,8 @@ impl FindBar {
                 }
             });
         }
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        // 메뉴가 떠 있으면 Esc는 그 메뉴를 닫는다.
+        if !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
             action = Some(FindAction::Close);
         }
         action
