@@ -21,7 +21,7 @@ const INITIAL: (u16, u16) = (100, 20);
 const TITLE_CHARS: usize = 24;
 /// 크기가 이만큼(초) 그대로면 터미널에 알린다. ConPTY가 다시 그리는 데는 몇 ms가 걸린다.
 const SETTLE: f64 = 0.1;
-/// 터미널에서 찾기를 여는 키. 셸이 쓰는 다른 Ctrl+글자와 달리 터미널 창이 먼저 받는다.
+/// 터미널과 디버그 출력에서 찾기를 여는 키. 셸이 쓰는 다른 Ctrl+글자와 달리 터미널 창이 먼저 받는다.
 pub const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 /// 메뉴에 적는 키. 누르면 운영체제의 복사·붙여넣기 이벤트로 온다.
 const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
@@ -39,19 +39,19 @@ struct Tab {
     find: Option<Find>,
 }
 
-type Matches = Box<dyn Fn(&str) -> Vec<Range<usize>>>;
+pub type Matches = Box<dyn Fn(&str) -> Vec<Range<usize>>>;
 
-/// 터미널에서 찾기. 고른 글자가 지금 자리다.
+/// 터미널과 디버그 출력의 찾기 줄. 지금 자리는 그 창이 갖는다(터미널은 고른 글자).
 #[derive(Default)]
-struct Find {
+pub struct Find {
     query: SearchQuery,
     /// 마지막으로 찾은 검색어.
     searched: SearchQuery,
     /// 검색어를 줄 하나에 대 보는 함수. 검색어가 비었거나 틀리면 없다.
-    matches: Option<Matches>,
+    pub matches: Option<Matches>,
     /// 찾은 결과(`3/12`)나 틀린 정규식의 오류.
     note: String,
-    focus: bool,
+    pub focus: bool,
 }
 
 #[derive(Default)]
@@ -350,7 +350,20 @@ impl TerminalPanel {
             send_input(ui, id, &tab.terminal);
         }
         if let Some(find) = &mut tab.find
-            && find.ui(ui, field, rect, cell_height, &tab.terminal)
+            && find.ui(
+                ui,
+                field,
+                rect,
+                cell_height,
+                "터미널에서 찾기",
+                |matches, step, covered| match matches {
+                    Some(matches) => tab.terminal.find(matches, step, covered),
+                    None => {
+                        tab.terminal.clear_selection();
+                        None
+                    }
+                },
+            )
         {
             tab.find = None;
             // 남겨 두면 Ctrl+C가 돌던 명령을 멈추지 않고 복사한다.
@@ -431,13 +444,17 @@ impl TerminalPanel {
 
 impl Find {
     /// 찾기 줄을 화면 오른쪽 위에 띄운다. 자리를 따로 내면 터미널 높이가 바뀌어 셸이 화면을 다시 그린다. 닫으면 true.
-    fn ui(
+    ///
+    /// `search`는 찾아서 그리로 옮기고 (몇 번째, 모두 몇 개)를 돌려준다. 검색어를 지우면 `None`을 받는다. 마지막
+    /// 인자는 찾기 줄이 가린 윗줄 수다.
+    pub fn ui(
         &mut self,
         ui: &egui::Ui,
         id: egui::Id,
         screen: Rect,
         row: f32,
-        terminal: &Terminal,
+        hint: &str,
+        search: impl FnOnce(Option<&Matches>, Step, usize) -> Option<(usize, usize)>,
     ) -> bool {
         let (mut step, mut close) = (None, false);
         let bar = egui::Area::new(id.with("area"))
@@ -459,7 +476,7 @@ impl Find {
                                 .id(id)
                                 // 좁은 터미널에서도 단추와 함께 들어가게 줄인다.
                                 .desired_width((screen.width() - 270.0).clamp(60.0, 180.0))
-                                .hint_text("터미널에서 찾기"),
+                                .hint_text(hint),
                         );
                         if std::mem::take(&mut self.focus) {
                             field.request_focus();
@@ -494,9 +511,7 @@ impl Find {
             self.matches = None;
             self.note.clear();
             step = Some(Step::Near);
-            if self.query.pattern.is_empty() {
-                terminal.clear_selection();
-            } else {
+            if !self.query.pattern.is_empty() {
                 match self.query.compile() {
                     Ok(regex) => {
                         self.matches = Some(Box::new(move |text| {
@@ -516,12 +531,18 @@ impl Find {
             self.focus = true;
             ui.ctx().request_repaint();
         }
-        if let (Some(step), Some(matches)) = (step, &self.matches) {
-            let covered = ((bar.response.rect.bottom() - screen.top()) / row).ceil() as usize;
-            self.note = match terminal.find(matches, step, covered) {
-                Some((i, total)) => format!("{i}/{total}"),
-                None => "결과 없음".to_owned(),
-            };
+        let covered = ((bar.response.rect.bottom() - screen.top()) / row).ceil() as usize;
+        match (step, &self.matches) {
+            (Some(step), Some(matches)) => {
+                self.note = match search(Some(matches), step, covered) {
+                    Some((i, total)) => format!("{i}/{total}"),
+                    None => "결과 없음".to_owned(),
+                };
+            }
+            (Some(step), None) if self.query.pattern.is_empty() => {
+                search(None, step, covered);
+            }
+            _ => {}
         }
         close
     }

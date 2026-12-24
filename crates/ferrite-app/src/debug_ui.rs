@@ -9,6 +9,7 @@
 //! 화면을 불러올 때 도는 코드에 건 JSP 중단점도 걸리게 화면마다 처음 맞춘 뒤 한 번 다시 부른다.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use ferrite_core::console_link;
 use ferrite_core::debug_config::{self, CustomAdapter, DebugConfig};
+use ferrite_core::search;
 use ferrite_core::test_report::{Frame, without_json};
 use ferrite_dap::cdp::{self, Proxy};
 use ferrite_dap::page_lines::{self, PageMap};
@@ -25,7 +27,10 @@ use ferrite_dap::{
     Adapter, Breakpoint, BreakpointState, DebugEvent, DebugSession, Launch, Scope, Source,
     StackFrame, State, Variable, adapters, types,
 };
+use ferrite_term::Step as FindStep;
 use serde_json::{Value, json};
+
+use crate::terminal_ui::{FIND, Find, Matches};
 
 /// 디버그 출력 창에 남길 최대 글자 수(넘으면 앞에서 버린다).
 // ponytail: 문자열 하나에 이어 붙인다. 출력이 아주 많으면 줄 단위 가상 스크롤로 바꾼다.
@@ -452,6 +457,14 @@ pub struct Debugger {
     /// 어댑터가 확인한 중단점(파일별, 보낸 순서).
     states: HashMap<PathBuf, Vec<BreakpointState>>,
     console: String,
+    /// 디버그 출력에서 찾기.
+    find: Option<Find>,
+    /// 찾은 것 가운데 지금 자리(`console`의 바이트).
+    found: Option<Range<usize>>,
+    /// 디버그 출력에서 보이는 마지막 줄의 끝(`console`의 바이트). 지금 자리가 없으면 여기서 위로 찾는다.
+    seen: usize,
+    /// 이번 프레임에 [`FIND`]를 디버그 출력이 받는지(앱이 에디터의 찾기로 가로채지 않게 다음 프레임에 본다).
+    takes_find: bool,
     expression: String,
     /// 담아 둔 소스: 어댑터의 소스 경로(글) → 로컬 파일.
     stored: HashMap<String, PathBuf>,
@@ -958,7 +971,7 @@ impl Debugger {
         Some((local, self.decompiled.contains_key(local)))
     }
 
-    fn push_console(&mut self, text: &str) {
+    pub fn push_console(&mut self, text: &str) {
         // macOS·Linux의 codelldb는 대상을 터미널처럼 띄워 줄 끝이 `\r\n`이다. 둘이 나뉘어 올 수도 있다.
         if text.starts_with('\n') && self.console.ends_with('\r') {
             self.console.pop();
@@ -970,6 +983,10 @@ impl Debugger {
                 cut += 1;
             }
             self.console.drain(..cut);
+            self.found = self
+                .found
+                .take()
+                .and_then(|f| Some(f.start.checked_sub(cut)?..f.end - cut));
         }
     }
 
@@ -2256,10 +2273,15 @@ impl Debugger {
         self.send(Request::Evaluate(expression));
     }
 
-    /// "디버그 출력" 창: 대상의 출력과 식 계산.
+    /// 지난 프레임에 [`FIND`]를 디버그 출력이 받았는지(읽으면 지운다).
+    pub fn take_takes_find(&mut self) -> bool {
+        std::mem::take(&mut self.takes_find)
+    }
+
+    /// "디버그 출력" 창: 대상의 출력과 식 계산, 찾기.
     /// Ctrl+클릭한 소스 자리와 그 기준 폴더를 돌려준다.
     pub fn console_ui(&mut self, ui: &mut egui::Ui) -> Option<(Frame, PathBuf)> {
-        let mut evaluate = false;
+        let (mut evaluate, mut typing) = (false, false);
         let hint = if self.is_stopped() || !adapters::evaluates_while_running(&self.adapter) {
             "멈춘 자리에서 계산할 식"
         } else {
@@ -2276,10 +2298,23 @@ impl Debugger {
                 )
                 .labelled_by(label.id);
             evaluate = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            typing = field.has_focus();
         });
         if evaluate {
             self.evaluate_console();
         }
+        let area = ui.available_rect_before_wrap();
+        // 레이블은 키보드 포커스를 받지 않는다. 출력을 누르면 이 자리가 받아, Ctrl+F가 이 창의 찾기가 된다.
+        let output = ui.interact(
+            area,
+            ui.make_persistent_id("debug_output"),
+            egui::Sense::focusable_noninteractive(),
+        );
+        if output.contains_pointer() && ui.input(|i| i.pointer.any_released()) {
+            output.request_focus();
+        }
+        let mut reveal = None;
+        self.find_ui(ui, area, &output, typing, &mut reveal);
         egui::ScrollArea::vertical()
             .id_salt("debug_console")
             .auto_shrink(false)
@@ -2293,7 +2328,33 @@ impl Debugger {
                         ui.available_width(),
                         egui::TextStyle::Monospace,
                     );
+                let marks = ui.painter().add(egui::Shape::Noop);
                 let response = ui.add(egui::Label::new(galley.clone()));
+                if let Some(find) = &self.find {
+                    let origin = response.rect.min.to_vec2();
+                    let clip = ui.clip_rect().translate(-origin);
+                    let none: Matches = Box::new(|_| Vec::new());
+                    let matches = find.matches.as_ref().unwrap_or(&none);
+                    let (cells, seen) = found_cells(&galley, clip.y_range(), matches);
+                    self.seen = seen;
+                    let current = self.found.as_ref().map(|f| f.start);
+                    let cells = cells.into_iter().map(|(at, cell)| {
+                        let fill = match current == Some(at) {
+                            true => ui.visuals().selection.bg_fill,
+                            false => crate::editor_view::match_fill(),
+                        };
+                        egui::Shape::rect_filled(cell.translate(origin), 0.0, fill)
+                    });
+                    ui.painter().set(marks, egui::Shape::Vec(cells.collect()));
+                    if let (Some(at), Some(covered)) = (current, reveal) {
+                        let index = galley.text()[..at].chars().count();
+                        let cell = galley.pos_from_cursor(egui::text::CCursor::new(index));
+                        let top = clip.top() + covered as f32 * cell.height();
+                        if cell.top() < top || cell.bottom() > clip.bottom() {
+                            ui.scroll_to_rect(cell.translate(origin), Some(egui::Align::Center));
+                        }
+                    }
+                }
                 if !response.contains_pointer() || !crate::editor_view::click_modifiers(ui).command
                 {
                     return None;
@@ -2313,9 +2374,76 @@ impl Debugger {
             .inner
     }
 
+    /// 디버그 출력의 찾기 줄. 옮긴 자리를 보여야 하면 `reveal`에 찾기 줄이 가린 윗줄 수를 둔다.
+    fn find_ui(
+        &mut self,
+        ui: &egui::Ui,
+        area: egui::Rect,
+        output: &egui::Response,
+        typing: bool,
+        reveal: &mut Option<usize>,
+    ) {
+        let field = output.id.with("find");
+        let typing = typing || self.find.is_some() && ui.memory(|m| m.has_focus(field));
+        if typing {
+            // 출력을 눌러 둔 레이블은 포커스가 없어도 Ctrl+A·화살표를 함께 받아 화면을 옮긴다.
+            ui.ctx()
+                .with_plugin(|p: &mut egui::text_selection::LabelSelectionState| {
+                    p.clear_selection();
+                });
+        }
+        self.takes_find = typing || output.has_focus();
+        if self.takes_find && ui.input_mut(|i| i.consume_shortcut(&FIND)) {
+            self.find.get_or_insert_default().focus = true;
+        }
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+        let (console, found, seen) = (&self.console, &mut self.found, self.seen);
+        let close = find.ui(
+            ui,
+            field,
+            area,
+            row,
+            "디버그 출력에서 찾기",
+            |matches, step, covered| {
+                let all: Vec<_> = matches.map_or_else(Vec::new, |m| found_in(console, m).collect());
+                let at = found.as_ref().map_or(seen, |f| f.start);
+                // 끝에 닿으면 반대쪽 끝으로 간다.
+                *found = match step {
+                    FindStep::Near => search::prev_match(&all, at + 1),
+                    FindStep::Up => search::prev_match(&all, at),
+                    FindStep::Down => search::next_match(&all, at + 1),
+                };
+                *reveal = Some(covered);
+                let i = all.iter().position(|m| Some(m) == found.as_ref())?;
+                Some((i + 1, all.len()))
+            },
+        );
+        if close {
+            self.find = None;
+            self.found = None;
+            output.request_focus();
+        }
+    }
+
     #[cfg(test)]
     pub fn console(&self) -> &str {
         &self.console
+    }
+
+    /// 디버그 출력에서 찾은 지금 자리의 글과 그 앞의 줄 수.
+    #[cfg(test)]
+    pub fn found(&self) -> Option<(&str, usize)> {
+        let found = self.found.clone()?;
+        let line = self.console[..found.start].matches('\n').count();
+        Some((&self.console[found], line))
+    }
+
+    #[cfg(test)]
+    pub fn finding(&self) -> bool {
+        self.find.is_some()
     }
 
     /// 어댑터 표준 오류의 마지막 줄들(시험이 시간 초과일 때 까닭을 보인다).
@@ -2380,6 +2508,75 @@ pub(crate) fn tail(text: &str, lines: usize) -> String {
         .collect();
     tail.reverse();
     tail.join(" / ")
+}
+
+/// `text`의 줄마다 찾은 자리(바이트).
+fn found_in<'a>(text: &'a str, matches: &'a Matches) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut next = 0;
+    text.split('\n').flat_map(move |line| {
+        let start = next;
+        next += line.len() + 1;
+        matches(line)
+            .into_iter()
+            .map(move |m| start + m.start..start + m.end)
+    })
+}
+
+/// 배치한 출력에서 높이 `seen`에 드는 줄의 찾은 자리(시작 바이트)와 그 네모, 보이는 마지막 줄의 끝(바이트).
+/// 접힌 줄에 걸친 것은 네모가 여럿이다.
+fn found_cells(
+    galley: &egui::Galley,
+    seen: egui::Rangef,
+    matches: &Matches,
+) -> (Vec<(usize, egui::Rect)>, usize) {
+    let text = galley.text();
+    // 보이는 행과 그 첫 글자, 첫 행이 든 줄의 첫 글자.
+    let (mut rows, mut start) = (Vec::new(), 0);
+    let (mut first, mut line) = (0, 0);
+    for row in &galley.rows {
+        if row.rect().top() > seen.max {
+            break;
+        }
+        if row.rect().bottom() >= seen.min {
+            if rows.is_empty() {
+                start = line;
+            }
+            rows.push((first, row));
+        }
+        first += row.char_count_including_newline().0;
+        if row.ends_with_newline {
+            line = first;
+        }
+    }
+    let byte = |index| {
+        text.char_indices()
+            .nth(index)
+            .map_or(text.len(), |(i, _)| i)
+    };
+    let from = byte(start);
+    let end = byte(first);
+    let end = match text[..end].strip_suffix('\n') {
+        Some(lines) => lines.len(),
+        None => text[end..].find('\n').map_or(text.len(), |i| end + i),
+    };
+    let mut cells = Vec::new();
+    let (mut at, mut index) = (from, start);
+    for found in found_in(&text[from..end], matches) {
+        let found = from + found.start..from + found.end;
+        let left = index + text[at..found.start].chars().count();
+        let right = left + text[found.clone()].chars().count();
+        (at, index) = (found.end, right);
+        for (first, row) in &rows {
+            let last = first + row.char_count_excluding_newline().0;
+            let (left, right) = (left.max(*first), right.min(last));
+            if left < right {
+                let x = |index: usize| row.pos.x + row.x_offset((index - first).into());
+                let cell = egui::Rect::from_x_y_ranges(x(left)..=x(right), row.rect().y_range());
+                cells.push((found.start, cell));
+            }
+        }
+    }
+    (cells, end)
 }
 
 /// 배치한 출력의 `at`에 적힌 소스 자리와 그 글자들의 네모.
@@ -2690,6 +2887,44 @@ mod tests {
         debugger.on_response(Request::Variables(7), Err("invalid".into()));
         debugger.on_response(Request::Evaluate("a".into()), Err("<cancelled>".into()));
         assert_eq!(debugger.console(), "[오류] invalid\n[오류] <cancelled>\n");
+    }
+
+    #[test]
+    fn 접힌_줄의_가운데만_보여도_줄_전체에서_찾는다() {
+        let text = format!("앞\n{}z\n끝", "a".repeat(60));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::monospace(12.0);
+            let color = egui::Color32::WHITE;
+            let galley = ui.fonts_mut(|f| f.layout(text.clone(), font, color, 100.0));
+            assert!(galley.rows.len() > 5, "여러 행으로 접힌다");
+            let row = galley.rows[2].rect();
+            let matches: Matches =
+                Box::new(|line| Vec::from_iter(line.starts_with('a').then_some(0..line.len())));
+            let (cells, end) = found_cells(&galley, row.y_range().shrink(1.0), &matches);
+            let [(at, cell)] = cells[..] else {
+                panic!("{cells:?}");
+            };
+            assert_eq!(at, text.find('a').unwrap());
+            assert!(
+                (cell.left() - row.left()).abs() < 1.0 && (cell.right() - row.right()).abs() < 1.0
+            );
+            assert_eq!(cell.y_range(), row.y_range());
+            assert_eq!(&text[end..], "\n끝");
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn 앞을_버려도_찾은_자리는_같은_글이다() {
+        let mut debugger = Debugger::default();
+        debugger.push_console("첫 줄\n둘째 줄\n");
+        let at = debugger.console.find("둘째").unwrap();
+        debugger.found = Some(at..at + "둘째".len());
+        debugger.push_console(&"x".repeat(CONSOLE_LIMIT + at - debugger.console.len()));
+        assert_eq!(debugger.found(), Some(("둘째", 0)));
+        debugger.push_console("넘친다");
+        assert_eq!(debugger.found(), None);
     }
 
     #[test]

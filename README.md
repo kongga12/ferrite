@@ -120,7 +120,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 기호로 이동 / 개요 | `Ctrl+T` / `Ctrl+Shift+O` |
 | HTTP 요청 보내기(`.http`) | `Ctrl+Enter` |
 | 터미널 열기·숨기기 | `` Ctrl+` `` (macOS도 Ctrl) |
-| 터미널에서 찾기 | 터미널에서 `Ctrl+F` |
+| 터미널·디버그 출력에서 찾기 | 그 창을 누르고 `Ctrl+F` |
 | 소스 제어(Git) | `Ctrl+Shift+G` |
 | 실행 취소 / 다시 실행 | `Ctrl+Z` / `Ctrl+Y`, `Ctrl+Shift+Z` |
 | 줄 주석 토글 | `Ctrl+/` |
