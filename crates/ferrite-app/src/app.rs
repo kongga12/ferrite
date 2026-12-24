@@ -13389,6 +13389,20 @@ third"
             panic!("{:?}", marked(&harness));
         };
         assert!(mark.top() > bar.bottom(), "찾기 줄에 가리지 않는다");
+        // 찾기 칸에 치던 중에도 출력을 끌어 고를 수 있다.
+        let from = mark.left_bottom() + egui::vec2(-10.0, 30.0);
+        let to = from + egui::vec2(20.0, 0.0);
+        harness.hover_at(from);
+        press(&harness, from, egui::PointerButton::Primary, true);
+        harness.hover_at(to);
+        press(&harness, to, egui::PointerButton::Primary, false);
+        harness.run_ok();
+        let selected = harness
+            .ctx
+            .with_plugin(|p: &mut egui::text_selection::LabelSelectionState| p.has_selection());
+        assert_eq!(selected, Some(true));
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        key(&mut harness, Modifiers::NONE, Key::End);
         // 검색어를 더 치면 그 자리에 머물고, 끝에 닿으면 반대쪽으로 간다.
         find(&mut harness, " ");
         assert_eq!(found(&harness), Some(("오류 ".into(), 20)));
