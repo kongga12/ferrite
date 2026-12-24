@@ -13010,9 +13010,9 @@ third"
         assert!(harness.state().terminal.size().1 > before.1);
     }
 
-    #[test]
-    fn 터미널을_두_번_누르면_낱말을_세_번_누르면_줄을_고른다() {
-        // 여러 번 누르기가 egui의 간격(0.3초) 안에 들어가게 한다.
+    /// 터미널에 `at B.java:42 end`를 찍고 그 `B.java:42`의 가운데를 함께 돌려준다.
+    /// 한 프레임을 0.05초로 해 여러 번 누르기가 egui의 간격(0.3초) 안에 들어간다.
+    fn terminal_with_place() -> (Harness<'static, FerriteApp>, egui::Pos2) {
         let mut harness = harness_builder()
             .with_size(egui::vec2(1200.0, 800.0))
             .with_step_dt(0.05)
@@ -13043,22 +13043,116 @@ third"
         let cell = harness
             .ctx
             .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
-        // `B.java:42`의 가운데.
         let pos = terminal.rect().min + cell * egui::vec2(7.0, row as f32 + 0.5);
         harness.event(egui::Event::PointerMoved(pos));
+        (harness, pos)
+    }
+
+    /// `pos`를 누르거나 뗀다.
+    fn press(
+        harness: &Harness<'_, FerriteApp>,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+    ) {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn 터미널을_두_번_누르면_낱말을_세_번_누르면_줄을_고른다() {
+        let (mut harness, pos) = terminal_with_place();
         for expected in [None, Some("B.java:42"), Some("at B.java:42 end")] {
             for pressed in [true, false] {
-                harness.event(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
+                press(&harness, pos, egui::PointerButton::Primary, pressed);
             }
             harness.step();
             let selected = harness.state().terminal.selection();
             assert_eq!(selected.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn 터미널을_오른쪽_클릭해_복사하고_붙여넣고_찾는다() {
+        use egui::PointerButton::{Primary, Secondary};
+        let (mut harness, pos) = terminal_with_place();
+        let select_word = |harness: &mut Harness<'_, FerriteApp>| {
+            harness.run_ok();
+            // 앞에서 누른 것과 이어지지 않게 한다.
+            harness.run_steps(10);
+            for pressed in [true, false, true, false] {
+                press(harness, pos, Primary, pressed);
+            }
+            harness.run_ok();
+            let selected = harness.state().terminal.selection();
+            assert_eq!(selected.as_deref(), Some("B.java:42"));
+        };
+        let open_menu = |harness: &mut Harness<'_, FerriteApp>| {
+            harness.hover_at(pos);
+            for pressed in [true, false] {
+                press(harness, pos, Secondary, pressed);
+            }
+            harness.run_ok();
+        };
+
+        // 오른쪽 단추로 조금 끌려도 고른 것은 그대로다.
+        select_word(&mut harness);
+        press(&harness, pos, Secondary, true);
+        let moved = pos + egui::vec2(60.0, 0.0);
+        harness.event(egui::Event::PointerMoved(moved));
+        harness.run_ok();
+        press(&harness, moved, Secondary, false);
+        harness.run_ok();
+        let selected = harness.state().terminal.selection();
+        assert_eq!(selected.as_deref(), Some("B.java:42"));
+
+        open_menu(&mut harness);
+        harness.get_by_label_contains("복사").click();
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        assert!(
+            commands.contains(&egui::OutputCommand::CopyText("B.java:42".into())),
+            "{commands:?}"
+        );
+        assert_eq!(harness.state().terminal.selection(), None);
+
+        // 메뉴를 닫는 Esc는 셸로 가지 않는다(PowerShell은 치던 명령을 지운다).
+        harness.event(egui::Event::Text("echo ab".into()));
+        wait_for_terminal(&mut harness, |text| text.contains("echo ab"));
+        // 다른 창에 있다가 눌러도 터미널로 온다.
+        harness.ctx.memory_mut(|m| m.request_focus(egui::Id::NULL));
+        open_menu(&mut harness);
+        let copy = harness.get_by_label_contains("복사");
+        assert!(copy.accesskit_node().is_disabled(), "고른 것이 없다");
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.query_by_label_contains("붙여넣기").is_none());
+        harness.event(egui::Event::Text("cd".into()));
+        wait_for_terminal(&mut harness, |text| text.contains("echo abcd"));
+
+        open_menu(&mut harness);
+        harness.get_by_label_contains("붙여넣기").click();
+        harness.step();
+        let asked = harness.output().viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .contains(&egui::ViewportCommand::RequestPaste)
+        });
+        assert!(asked);
+        harness.event(egui::Event::Paste("ef".into()));
+        wait_for_terminal(&mut harness, |text| text.contains("echo abcdef"));
+
+        select_word(&mut harness);
+        open_menu(&mut harness);
+        harness.get_by_label_contains("찾기").click();
+        harness.run_ok();
+        let field = harness.get_by_role(egui::accesskit::Role::TextInput);
+        assert_eq!(field.value().as_deref(), Some("B.java:42"));
+        assert!(field.is_focused());
     }
 
     #[test]
@@ -13248,6 +13342,11 @@ third"
         harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
         harness.run_ok();
         assert!(harness.query_by_label("↓").is_none());
+        let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
+        terminal.unwrap().click_secondary();
+        harness.run_ok();
+        let item = harness.get_by_label_contains("찾기");
+        assert!(item.accesskit_node().is_disabled());
     }
 
     #[test]

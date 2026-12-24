@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, Event, EventFilter, FontId, ImeEvent, Key, KeyboardShortcut, Modifiers, Pos2,
-    Rect, Sense, Stroke, Vec2,
+    self, Color32, Event, EventFilter, FontId, ImeEvent, Key, KeyboardShortcut, Modifiers,
+    PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
 };
 use ferrite_core::console_link;
 use ferrite_core::run::RunConfig;
@@ -23,6 +23,9 @@ const TITLE_CHARS: usize = 24;
 const SETTLE: f64 = 0.1;
 /// 터미널에서 찾기를 여는 키. 셸이 쓰는 다른 Ctrl+글자와 달리 터미널 창이 먼저 받는다.
 pub const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+/// 메뉴에 적는 키. 누르면 운영체제의 복사·붙여넣기 이벤트로 온다.
+const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+const PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
 
 struct Tab {
     terminal: Terminal,
@@ -261,7 +264,31 @@ impl TerminalPanel {
             tab.terminal.resize(columns, lines);
         }
 
-        if std::mem::take(&mut self.focus) || response.clicked() {
+        let mut find_picked = false;
+        let menu = response.context_menu(|ui| {
+            let mut item = |ui: &mut egui::Ui, enabled, label, key| {
+                let key = ui.ctx().format_shortcut(&key);
+                let button = egui::Button::new(label).shortcut_text(key);
+                let clicked = ui.add_enabled(enabled, button).clicked();
+                // 항목을 누르면 화면이 포커스를 잃는다. 돌려줘야 붙여넣은 글과 이어서 치는 글이 셸로 간다.
+                self.focus |= clicked;
+                clicked
+            };
+            let selected = tab.terminal.selection_text().is_some();
+            if item(ui, selected, "복사", COPY) {
+                copy_selection(ui, &tab.terminal);
+            }
+            // 클립보드의 글은 다음 프레임에 `Event::Paste`로 온다.
+            if item(ui, true, "붙여넣기", PASTE) {
+                ui.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            find_picked = item(ui, !tab.terminal.alt_screen(), "찾기", FIND);
+        });
+        if menu.is_some() {
+            // 메뉴를 닫는 Esc가 셸에도 가면 PowerShell이 치던 명령을 지운다.
+            ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        }
+        if std::mem::take(&mut self.focus) || response.clicked() || response.secondary_clicked() {
             response.request_focus();
         }
         let cell_at = |pos: Pos2| {
@@ -277,7 +304,8 @@ impl TerminalPanel {
         {
             self.drag_from = Some(cell_at(pos));
         }
-        if response.dragged()
+        // 오른쪽 단추로 끌리면 메뉴로 복사하려던 글자가 풀린다.
+        if response.dragged_by(PointerButton::Primary)
             && let (Some(from), Some(pos)) = (self.drag_from, response.interact_pointer_pos())
         {
             tab.terminal.select(from, cell_at(pos));
@@ -307,7 +335,7 @@ impl TerminalPanel {
         // vim·less 같은 프로그램은 이 키로 다음 쪽을 본다.
         self.takes_find = !tab.terminal.alt_screen()
             && (focused || tab.find.is_some() && ui.memory(|m| m.has_focus(field)));
-        if self.takes_find && ui.input_mut(|i| i.consume_shortcut(&FIND)) {
+        if find_picked || self.takes_find && ui.input_mut(|i| i.consume_shortcut(&FIND)) {
             let find = tab.find.get_or_insert_default();
             // 끌어서 고른 글자가 한 줄이면 그것을 찾는다.
             if focused
@@ -533,6 +561,16 @@ fn tab_title(tab: &Tab) -> String {
     }
 }
 
+/// 고른 글자를 복사하고 푼다. 고른 것이 없으면 false.
+fn copy_selection(ui: &egui::Ui, terminal: &Terminal) -> bool {
+    let Some(text) = terminal.selection_text() else {
+        return false;
+    };
+    ui.copy_text(text);
+    terminal.clear_selection();
+    true
+}
+
 /// 포커스가 있을 때 키·글자를 셸로 보낸다. Tab·방향키·Esc도 터미널이 받는다.
 fn send_input(ui: &egui::Ui, id: egui::Id, terminal: &Terminal) {
     let filter = EventFilter {
@@ -549,13 +587,11 @@ fn send_input(ui: &egui::Ui, id: egui::Id, terminal: &Terminal) {
             }
             Event::Paste(text) => terminal.paste(&text),
             // Windows·Linux의 Ctrl+C는 복사 이벤트로 온다: 고른 글자가 있으면 복사, 없으면 인터럽트.
-            Event::Copy => match terminal.selection_text() {
-                Some(text) => {
-                    ui.copy_text(text);
-                    terminal.clear_selection();
+            Event::Copy => {
+                if !copy_selection(ui, terminal) {
+                    terminal.write(&b"\x03"[..]);
                 }
-                None => terminal.write(&b"\x03"[..]),
-            },
+            }
             Event::Cut => terminal.write(&b"\x18"[..]),
             Event::Key {
                 key,
