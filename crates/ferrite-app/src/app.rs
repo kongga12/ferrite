@@ -1877,7 +1877,7 @@ impl FerriteApp {
         // 포커스가 있으면 셸이 쓰는 Ctrl+글자는 터미널에 둔다.
         let editor = std::mem::take(&mut self.editor_focused);
         let terminal = self.terminal.take_focused();
-        let terminal_find = self.terminal.take_takes_find();
+        let pane_find = self.terminal.take_takes_find() | self.debugger.take_takes_find();
         let finding = self.find.is_some();
         let pressed = self.keys.pressed(ctx, |command, shortcut| {
             // `.http` 요청 보내기는 에디터가 그 파일에서 받는다.
@@ -1885,7 +1885,7 @@ impl FerriteApp {
                 && (editor || !command.editor_only())
                 && (finding || !matches!(command, Command::FindNext | Command::FindPrevious))
                 && !(terminal && crate::keymap::is_terminal_control(shortcut))
-                && !(terminal_find && *shortcut == crate::terminal_ui::FIND)
+                && !(pane_find && *shortcut == crate::terminal_ui::FIND)
         });
         for command in pressed {
             self.run_command(ctx, command);
@@ -13305,6 +13305,115 @@ third"
             "{}",
             harness.state().status
         );
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 디버그_출력에서_찾아_위아래로_옮긴다() {
+        let (mut harness, dir) = open_text("console-find", "a.txt", "본문\n");
+        let lines: String = (0..200)
+            .map(|i| match i {
+                20 => "20 오류 Board\n".to_owned(),
+                // 접히는 줄에서도 찾은 글자에 칠한다.
+                120 => format!("120 {}오류 끝\n", "가 ".repeat(200)),
+                _ => format!("{i} 줄\n"),
+            })
+            .collect();
+        let app = harness.state_mut();
+        app.debugger.push_console(&lines);
+        dock::show(&mut app.layout, Pane::DebugConsole);
+        harness.run_ok();
+        let find = |h: &mut Harness<'_, FerriteApp>, text: &str| {
+            h.event(egui::Event::Text(text.into()));
+            h.run_ok();
+        };
+        let key = |h: &mut Harness<'_, FerriteApp>, modifiers, key| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_ok();
+        };
+        let found = |h: &Harness<'_, FerriteApp>| {
+            let found = h.state().debugger.found();
+            found.map(|(text, line)| (text.to_owned(), line))
+        };
+        // 지금 자리에 칠한 네모 가운데 보이는 것.
+        let marked = |h: &Harness<'_, FerriteApp>| {
+            fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                    egui::Shape::Rect(r) if r.fill == fill => out.push(r.rect),
+                    _ => {}
+                }
+            }
+            // 위쪽의 고른 탭도 같은 색이다.
+            let top = h.get_by_label("식").rect().bottom();
+            let fill = h.ctx.global_style().visuals.selection.bg_fill;
+            let mut rects = Vec::new();
+            for shape in &h.output().shapes {
+                let mut all = Vec::new();
+                walk(&shape.shape, fill, &mut all);
+                let clip = shape.clip_rect;
+                rects.extend(
+                    all.into_iter()
+                        .filter(|r| r.top() > top && clip.contains_rect(*r)),
+                );
+            }
+            rects
+        };
+
+        // 에디터에 포커스가 있으면 에디터의 찾기다.
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(harness.state().find.is_some());
+        assert!(!harness.state().debugger.finding());
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+
+        // 출력을 누르고 열면 이 창의 찾기다. 보이는 끝에서 위로 가장 가까운 것부터 찾는다.
+        let output = harness.get_by_label_contains("199 줄").rect();
+        let pos = output.left_bottom() + egui::vec2(60.0, -30.0);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            press(&harness, pos, egui::PointerButton::Primary, pressed);
+        }
+        harness.run_ok();
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(harness.state().find.is_none());
+        assert!(harness.state().debugger.finding());
+        find(&mut harness, "오류");
+        assert_eq!(found(&harness), Some(("오류".into(), 120)));
+        assert!(harness.query_by_label("2/2").is_some());
+        assert_eq!(marked(&harness).len(), 1);
+        key(&mut harness, Modifiers::NONE, Key::Enter);
+        assert_eq!(found(&harness), Some(("오류".into(), 20)));
+        let bar = harness.get_by_label("1/2").rect();
+        let [mark] = marked(&harness)[..] else {
+            panic!("{:?}", marked(&harness));
+        };
+        assert!(mark.top() > bar.bottom(), "찾기 줄에 가리지 않는다");
+        // 검색어를 더 치면 그 자리에 머물고, 끝에 닿으면 반대쪽으로 간다.
+        find(&mut harness, " ");
+        assert_eq!(found(&harness), Some(("오류 ".into(), 20)));
+        key(&mut harness, Modifiers::NONE, Key::Enter);
+        assert_eq!(found(&harness), Some(("오류 ".into(), 120)));
+        key(&mut harness, Modifiers::SHIFT, Key::Enter);
+        assert_eq!(found(&harness), Some(("오류 ".into(), 20)));
+        key(&mut harness, Modifiers::SHIFT, Key::Enter);
+        assert_eq!(found(&harness), Some(("오류 ".into(), 120)));
+        key(&mut harness, Modifiers::SHIFT, Key::Enter);
+        find(&mut harness, "없음");
+        assert_eq!(found(&harness), None);
+        assert!(harness.query_by_label("결과 없음").is_some());
+        assert!(marked(&harness).is_empty());
+        // 지금 자리가 없으면 맨 끝이 아니라 보던 곳에서 찾는다.
+        key(&mut harness, Modifiers::COMMAND, Key::A);
+        find(&mut harness, "오류");
+        assert_eq!(found(&harness), Some(("오류".into(), 20)));
+
+        // 닫으면 표시가 사라지고, 다시 열 수 있다.
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+        assert!(!harness.state().debugger.finding());
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(harness.state().debugger.finding());
+        assert!(harness.state().find.is_none());
         drop(harness);
         remove_project(&dir);
     }
