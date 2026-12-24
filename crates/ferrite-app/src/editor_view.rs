@@ -9,7 +9,7 @@ use eframe::egui::{
     Stroke, TextFormat, Vec2,
     text::{CCursor, Galley, LayoutJob},
 };
-use ferrite_core::buffer::{Buffer, Indent};
+use ferrite_core::buffer::{Buffer, Indent, Selection};
 use ferrite_core::fold::{Folded, fold_ends};
 use ferrite_core::git::LineChange;
 use ferrite_lsp::features::InlayHint;
@@ -336,6 +336,8 @@ pub struct EditorOutput {
     pub ctrl_click: Option<usize>,
     /// 거터를 누른 줄(0부터)과, 오른쪽 단추였는지(중단점 조건 편집).
     pub gutter_click: Option<(usize, bool)>,
+    /// 본문을 오른쪽 클릭했는지(메뉴를 띄운다).
+    pub menu_click: bool,
 }
 
 struct Geometry {
@@ -495,6 +497,10 @@ pub fn show(
                 .flatten()
                 .filter(|p| p.x < geom.text_x() && !geom.in_fold_column(p.x))
                 .map(|p| (geom.line_at(p, buffer), response.secondary_clicked()));
+            let menu_click = response.secondary_clicked()
+                && response
+                    .interact_pointer_pos()
+                    .is_some_and(|p| p.x >= geom.text_x());
             let mut hover_pos = None;
             if response.hovered()
                 && let Some(pointer) = response.hover_pos()
@@ -556,6 +562,7 @@ pub fn show(
                 hover_pos,
                 ctrl_click,
                 gutter_click,
+                menu_click,
             }
         })
         .inner
@@ -694,10 +701,23 @@ fn handle_pointer(
     let pressed_in_gutter = ui
         .input(|i| i.pointer.press_origin())
         .is_some_and(|p| p.x < geom.text_x());
-    if pressed_in_gutter || (response.clicked() && pointer.x < geom.text_x()) {
+    let secondary = response.secondary_clicked();
+    if pressed_in_gutter || ((response.clicked() || secondary) && pointer.x < geom.text_x()) {
         return;
     }
     let pos = hit_test(ui, buffer, geom, hints, pointer);
+    // 오른쪽 클릭은 메뉴를 띄운다. 고른 글자 위면 그대로 두고, 밖이면 커서를 옮긴다.
+    if secondary || ui.input(|i| i.pointer.secondary_down()) {
+        if secondary {
+            response.request_focus();
+            // 고른 끝 글자의 오른쪽 절반을 누르면 끝자리가 나온다.
+            let on = |s: Selection| s.range().start <= pos && pos <= s.range().end;
+            if !buffer.selections().any(on) {
+                buffer.move_to(pos, false);
+            }
+        }
+        return;
+    }
     // Alt+클릭: 커서를 더하거나 뺀다. Alt를 먼저 떼도 단추를 뗄 때까지 드래그로 보지 않는다.
     if ui.input(|i| i.pointer.any_pressed()) {
         state.alt_press = click_modifiers(ui).alt;

@@ -5292,6 +5292,7 @@ impl FerriteApp {
         // 포커스가 없던 쪽에서 고른 탭이나 누른 에디터.
         let mut picked = None;
         let mut tab_menu = None;
+        let mut menu_command = None;
         // 끌어 놓은 탭(옮길 탭, 놓은 자리의 탭).
         let mut moved = None;
         let mut grabbed = false;
@@ -5583,6 +5584,14 @@ impl FerriteApp {
                 let line = doc.buffer.pos_to_line_col(doc.buffer.selection().head).0;
                 run_request = Some((doc.path.clone(), line));
             }
+            // 메뉴를 닫는 Esc가 에디터에도 가면 고른 글자가 풀리고 포커스를 잃는다.
+            let menu = id.with("menu");
+            if egui::Popup::is_id_open(ui.ctx(), menu)
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                egui::Popup::close_id(ui.ctx(), menu);
+                self.focus_editor = true;
+            }
             if focus && std::mem::take(&mut self.focus_editor) {
                 self.focus_retry = 3;
             }
@@ -5597,6 +5606,40 @@ impl FerriteApp {
                 (None, None) => None,
             };
             let output = editor_view::show(ui, id, &mut doc.buffer, &mut doc.view, &opts, styler);
+            egui::Popup::menu(&output.response)
+                .id(menu)
+                .open_memory(output.menu_click.then_some(egui::SetOpenCommand::Bool(true)))
+                .at_pointer_fixed()
+                .show(|ui| {
+                    let editable = !opts.read_only;
+                    let selected = doc.buffer.selections().any(|s| !s.is_empty());
+                    // 에디터는 다음 프레임에 단축키를 눌렀을 때와 같은 이벤트를 받는다.
+                    for (label, key, request, enabled) in [
+                        ("잘라내기", Key::X, ViewportCommand::RequestCut, selected && editable),
+                        ("복사", Key::C, ViewportCommand::RequestCopy, selected),
+                        ("붙여넣기", Key::V, ViewportCommand::RequestPaste, editable),
+                    ] {
+                        let key = egui::KeyboardShortcut::new(Modifiers::COMMAND, key);
+                        let item = egui::Button::new(label)
+                            .shortcut_text(ui.ctx().format_shortcut(&key));
+                        if ui.add_enabled(enabled, item).clicked() {
+                            ui.send_viewport_cmd(request);
+                            self.focus_editor = true;
+                        }
+                    }
+                    ui.separator();
+                    for (command, enabled) in [
+                        (Command::Definition, true),
+                        (Command::References, true),
+                        (Command::Rename, editable),
+                    ] {
+                        let item = egui::Button::new(command.label())
+                            .shortcut_text(self.keys.text(ui.ctx(), command));
+                        if ui.add_enabled(enabled, item).clicked() {
+                            menu_command = Some(command);
+                        }
+                    }
+                });
             if focus {
                 self.history.stay(place(doc));
             }
@@ -5667,6 +5710,11 @@ impl FerriteApp {
         }
         if let Some(frame) = frame {
             self.after_editor(ui.ctx(), frame);
+        }
+        if let Some(command) = menu_command {
+            // 항목을 누르면 에디터가 포커스를 잃는다.
+            self.focus_editor = true;
+            self.run_command(ui.ctx(), command);
         }
         if let Some((path, line, secondary)) = gutter_click {
             self.on_gutter_click(path, line, secondary);
@@ -10177,6 +10225,193 @@ mod tests {
             .focus();
         harness.run_ok();
         (harness, dir)
+    }
+
+    /// 화면에 보이는 줄 `text`의 `col`째 글자 앞.
+    fn char_pos(harness: &Harness<'_, FerriteApp>, text: &str, col: usize) -> egui::Pos2 {
+        let painted = painted(harness);
+        let (_, pos, galley) = painted.iter().find(|(t, ..)| t == text).unwrap();
+        let cursor = egui::text::CCursor::new(col);
+        *pos + galley.pos_from_cursor(cursor).center().to_vec2()
+    }
+
+    /// `pos`를 오른쪽 클릭한다.
+    fn right_click(harness: &mut Harness<'_, FerriteApp>, pos: egui::Pos2) {
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            press(harness, pos, egui::PointerButton::Secondary, pressed);
+            harness.run_ok();
+        }
+    }
+
+    /// 줄 `text`의 `col`째 글자 앞을 오른쪽 클릭한다.
+    fn right_click_on(harness: &mut Harness<'_, FerriteApp>, text: &str, col: usize) {
+        let pos = char_pos(harness, text, col);
+        right_click(harness, pos);
+    }
+
+    /// 메뉴 항목을 누르고, 앱이 창에 `request`를 청하면 창이 다음 프레임에 주는 `event`를 준다.
+    fn pick(
+        harness: &mut Harness<'_, FerriteApp>,
+        item: &str,
+        request: ViewportCommand,
+        event: egui::Event,
+    ) {
+        harness.get_by_label_contains(item).click();
+        harness.step();
+        let output = harness.output();
+        let mut asked = output.viewport_output.values().flat_map(|v| &v.commands);
+        assert!(asked.any(|c| *c == request), "{request:?}");
+        harness.event(event);
+        harness.run_ok();
+    }
+
+    #[test]
+    fn 에디터를_오른쪽_클릭해_잘라내고_붙여넣고_이름을_바꾼다() {
+        use ferrite_core::buffer::Selection;
+        let (mut harness, dir) = open_text("editor-menu", "a.txt", "one abc\ntwo word\n");
+        let state = |h: &Harness<'_, FerriteApp>| {
+            let buffer = &h.state().docs[0].buffer;
+            (buffer.text(), buffer.selection().range())
+        };
+        let select = |h: &mut Harness<'_, FerriteApp>, anchor: usize, head: usize| {
+            let buffer = &mut h.state_mut().docs[0].buffer;
+            buffer.set_selection(Selection { anchor, head });
+            h.run_ok();
+        };
+        let disabled = |h: &Harness<'_, FerriteApp>, item: &str| {
+            let item = h.get_by_label_contains(item);
+            item.accesskit_node().is_disabled()
+        };
+        let editor_focused = |h: &Harness<'_, FerriteApp>| {
+            h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+                .is_focused()
+        };
+
+        // 고른 끝 글자의 오른쪽 절반을 눌러도, 오른쪽 단추로 끌려도 고른 것은 그대로다.
+        select(&mut harness, 4, 7);
+        let end = char_pos(&harness, "one abc", 7) - egui::vec2(2.0, 0.0);
+        let away = char_pos(&harness, "two word", 2);
+        harness.hover_at(end);
+        press(&harness, end, egui::PointerButton::Secondary, true);
+        harness.event(egui::Event::PointerMoved(away));
+        harness.run_ok();
+        press(&harness, away, egui::PointerButton::Secondary, false);
+        harness.run_ok();
+        assert_eq!(state(&harness).1, 4..7);
+        // 다른 창에 있다가 눌러도 에디터로 온다.
+        harness.ctx.memory_mut(|m| m.request_focus(egui::Id::NULL));
+        right_click(&mut harness, end);
+        assert_eq!(state(&harness).1, 4..7);
+        assert!(editor_focused(&harness));
+
+        // 메뉴를 닫는 Esc는 고른 것을 풀지 않고, 이어서 치는 글자는 에디터로 간다.
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.query_by_label_contains("붙여넣기").is_none());
+        assert_eq!(state(&harness).1, 4..7);
+        harness.event(egui::Event::Text("xyz".into()));
+        harness.run_ok();
+        assert_eq!(state(&harness).0, "one xyz\ntwo word\n");
+
+        select(&mut harness, 4, 7);
+        right_click_on(&mut harness, "one xyz", 5);
+        let copy = (ViewportCommand::RequestCopy, egui::Event::Copy);
+        pick(&mut harness, "복사", copy.0, copy.1);
+        assert_eq!(state(&harness).1, 4..7);
+        right_click_on(&mut harness, "one xyz", 5);
+        let cut = (ViewportCommand::RequestCut, egui::Event::Cut);
+        pick(&mut harness, "잘라내기", cut.0, cut.1);
+        assert_eq!(state(&harness), ("one \ntwo word\n".into(), 4..4));
+
+        // 고른 것 밖을 누르면 커서가 그리로 간다.
+        select(&mut harness, 0, 3);
+        right_click_on(&mut harness, "two word", 4);
+        assert_eq!(state(&harness).1, 9..9);
+        assert!(disabled(&harness, "잘라내기") && disabled(&harness, "복사"));
+        let paste = egui::Event::Paste("pass".into());
+        pick(
+            &mut harness,
+            "붙여넣기",
+            ViewportCommand::RequestPaste,
+            paste,
+        );
+        assert_eq!(state(&harness).0, "one \ntwo password\n");
+
+        // 이동하면 에디터에 남고, 이름 바꾸기는 누른 낱말로 입력칸을 연다.
+        right_click_on(&mut harness, "two password", 6);
+        harness.get_by_label_contains("정의로 이동").click();
+        harness.run_ok();
+        assert!(editor_focused(&harness));
+        right_click_on(&mut harness, "two password", 6);
+        harness.get_by_label_contains("기호 이름 바꾸기").click();
+        harness.run_ok();
+        let name = harness.state().name_prompt.as_ref().map(|p| p.name.clone());
+        assert_eq!(name.as_deref(), Some("password"));
+        assert!(!editor_focused(&harness));
+        harness.state_mut().name_prompt = None;
+        harness.run_ok();
+
+        // 메뉴를 연 채 본문을 누르면 메뉴만 닫히고 커서가 그리로 간다.
+        right_click_on(&mut harness, "two password", 6);
+        let pos = char_pos(&harness, "two password", 2);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            press(&harness, pos, egui::PointerButton::Primary, pressed);
+            harness.run_ok();
+        }
+        assert!(harness.query_by_label_contains("붙여넣기").is_none());
+        assert_eq!(state(&harness).1, 7..7);
+
+        // 거터는 중단점 조건 창이다. 커서도 옮기지 않는다.
+        let before = state(&harness);
+        click_gutter(&mut harness, 0, true);
+        assert!(harness.query_by_label_contains("붙여넣기").is_none());
+        assert_eq!(state(&harness), before);
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+
+        // 디버거가 받아 둔 소스는 고치지 못한다.
+        let path = harness.state().docs[0].path.clone();
+        harness.state_mut().debugger.mark_stored(path);
+        select(&mut harness, 0, 3);
+        right_click_on(&mut harness, "one ", 1);
+        for item in ["잘라내기", "붙여넣기", "기호 이름 바꾸기"] {
+            assert!(disabled(&harness, item), "{item}");
+        }
+        assert!(!disabled(&harness, "복사"));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 나눈_다른_쪽을_오른쪽_클릭하면_그쪽에_붙여넣는다() {
+        let (mut harness, dir) = open_text("editor-menu-split", "a.txt", "left\n");
+        let other = dir.join("b.txt");
+        fs::write(&other, "right\n").unwrap();
+        harness.state_mut().toggle_split();
+        harness.state_mut().focus_pane(true);
+        harness.state_mut().open_file(other);
+        harness.state_mut().focus_pane(false);
+        harness.run_ok();
+        assert_eq!(harness.state().active, Some(0));
+        right_click_on(&mut harness, "right", 5);
+        let paste = egui::Event::Paste("!".into());
+        pick(
+            &mut harness,
+            "붙여넣기",
+            ViewportCommand::RequestPaste,
+            paste,
+        );
+        let texts: Vec<_> = harness
+            .state()
+            .docs
+            .iter()
+            .map(|d| d.buffer.text())
+            .collect();
+        assert_eq!(texts, ["left\n", "right!\n"]);
+        drop(harness);
+        remove_project(&dir);
     }
 
     #[test]
