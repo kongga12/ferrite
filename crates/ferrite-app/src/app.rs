@@ -2272,6 +2272,7 @@ impl FerriteApp {
             error: None,
             focus: true,
         });
+        self.focus_editor = true;
     }
 
     /// 단축키 목록 창: 배치, 명령마다 키와 겹침, 설정의 오류. 바꾸기는 settings.toml로.
@@ -2374,6 +2375,7 @@ impl FerriteApp {
             error: None,
             focus: true,
         });
+        self.focus_editor = true;
     }
 
     /// 활성 문서에서 커서가 든 테스트만 테스트 창에서 돌린다.
@@ -5293,6 +5295,7 @@ impl FerriteApp {
         let mut picked = None;
         let mut tab_menu = None;
         let mut menu_command = None;
+        let modal = self.modal_open();
         // 끌어 놓은 탭(옮길 탭, 놓은 자리의 탭).
         let mut moved = None;
         let mut grabbed = false;
@@ -5592,7 +5595,8 @@ impl FerriteApp {
                 egui::Popup::close_id(ui.ctx(), menu);
                 self.focus_editor = true;
             }
-            if focus && std::mem::take(&mut self.focus_editor) {
+            // 대화상자의 입력칸에서 포커스를 뺏지 않는다. 닫히면 그때 가져온다.
+            if focus && !modal && std::mem::take(&mut self.focus_editor) {
                 self.focus_retry = 3;
             }
             if focus && self.focus_retry > 0 {
@@ -8753,6 +8757,35 @@ mod tests {
     }
 
     #[test]
+    fn 이름과_줄_번호_창은_메뉴로_열어도_입력을_받고_닫으면_에디터로_돌아온다() {
+        let (mut harness, dir) = open_text("prompt-focus", "a.txt", "word\n둘\n");
+        for (menu, item) in [("편집", "줄로 가기"), ("코드", "기호 이름 바꾸기")] {
+            harness.get_by_label(menu).click();
+            harness.run_ok();
+            harness.get_by_label_contains(item).click();
+            harness.run_ok();
+            harness.event(egui::Event::Text("2".into()));
+            harness.run_ok();
+            let name = harness.state().name_prompt.as_ref().map(|p| p.name.clone());
+            assert_eq!(name.as_deref(), Some("2"), "{item}");
+            harness.key_press(Key::Escape);
+            harness.run_ok();
+            assert!(harness.state().name_prompt.is_none());
+            let editor = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+            assert!(editor.is_focused(), "{item}");
+        }
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+        harness.run_ok();
+        assert!(harness.state().name_prompt.is_some());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        let editor = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+        assert!(editor.is_focused());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 이름_창은_원래_이름을_골라_두어_바로_치면_바뀐다() {
         let dir = real_path(&search_project("name-prompt"));
         let file = dir.join("회원.목록.txt");
@@ -10348,9 +10381,15 @@ mod tests {
         harness.run_ok();
         let name = harness.state().name_prompt.as_ref().map(|p| p.name.clone());
         assert_eq!(name.as_deref(), Some("password"));
-        assert!(!editor_focused(&harness));
-        harness.state_mut().name_prompt = None;
+        // 원래 이름이 골라져 있어 바로 치면 바뀐다. 닫으면 에디터로 돌아온다.
+        harness.event(egui::Event::Text("pin".into()));
         harness.run_ok();
+        let name = harness.state().name_prompt.as_ref().map(|p| p.name.clone());
+        assert_eq!(name.as_deref(), Some("pin"));
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.state().name_prompt.is_none());
+        assert!(editor_focused(&harness));
 
         // 메뉴를 연 채 본문을 누르면 메뉴만 닫히고 커서가 그리로 간다.
         right_click_on(&mut harness, "two password", 6);
