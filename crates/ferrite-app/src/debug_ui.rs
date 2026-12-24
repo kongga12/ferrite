@@ -2385,8 +2385,9 @@ impl Debugger {
     ) {
         let field = output.id.with("find");
         let typing = typing || self.find.is_some() && ui.memory(|m| m.has_focus(field));
-        if typing {
+        if typing && !ui.input(|i| i.pointer.any_down()) {
             // 출력을 눌러 둔 레이블은 포커스가 없어도 Ctrl+A·화살표를 함께 받아 화면을 옮긴다.
+            // 누르는 동안은 두어야 한다. 출력을 끌기 시작하는 프레임에는 아직 입력칸에 포커스가 있다.
             ui.ctx()
                 .with_plugin(|p: &mut egui::text_selection::LabelSelectionState| {
                     p.clear_selection();
