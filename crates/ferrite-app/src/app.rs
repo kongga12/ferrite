@@ -10033,8 +10033,8 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             });
-            harness.run_ok();
         }
+        harness.run_ok();
         assert!(folds(&harness).is_empty());
         assert_eq!(
             harness.state().breakpoints[&file].len(),
@@ -10187,8 +10187,8 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::ALT,
             });
-            harness.run_ok();
         }
+        harness.run_ok();
         assert_eq!(cursors(&harness), [(3, 3), (11, 11), (19, 19)]);
         harness.get_by_role(Role::MultilineTextInput).type_text("!");
         harness.run_ok();
@@ -10268,13 +10268,14 @@ mod tests {
         *pos + galley.pos_from_cursor(cursor).center().to_vec2()
     }
 
-    /// `pos`를 오른쪽 클릭한다.
+    /// `pos`를 오른쪽 클릭한다. 누름과 뗌 사이에 `run_ok`로 기다리지 않는다. 한 프레임을 0.25초로 세므로 느린
+    /// 기계에서 프레임이 더 돌면 0.8초를 넘어 클릭이 아니게 된다.
     fn right_click(harness: &mut Harness<'_, FerriteApp>, pos: egui::Pos2) {
         harness.hover_at(pos);
         for pressed in [true, false] {
             press(harness, pos, egui::PointerButton::Secondary, pressed);
-            harness.run_ok();
         }
+        harness.run_ok();
     }
 
     /// 줄 `text`의 `col`째 글자 앞을 오른쪽 클릭한다.
@@ -10397,8 +10398,8 @@ mod tests {
         harness.hover_at(pos);
         for pressed in [true, false] {
             press(&harness, pos, egui::PointerButton::Primary, pressed);
-            harness.run_ok();
         }
+        harness.run_ok();
         assert!(harness.query_by_label_contains("붙여넣기").is_none());
         assert_eq!(state(&harness).1, 7..7);
 
@@ -10481,8 +10482,8 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             });
-            harness.run_ok();
         }
+        harness.run_ok();
         assert_eq!(state(&harness), (vec![0], 0));
         drop(harness);
         remove_project(&dir);
@@ -10511,8 +10512,8 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             });
-            harness.run_ok();
         }
+        harness.run_ok();
         let buffer = &harness.state().docs[0].buffer;
         assert_eq!(buffer.folded_lines(), [0], "커서가 안에 있어도 접힌 채다");
         assert_eq!(buffer.pos_to_line_col(buffer.selection().head).0, 0);
@@ -10628,8 +10629,8 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             });
-            harness.run_ok();
         }
+        harness.run_ok();
     }
 
     #[test]
