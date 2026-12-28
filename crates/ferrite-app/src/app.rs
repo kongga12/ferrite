@@ -13630,6 +13630,16 @@ third"
             harness.query_by_label("1/1").is_some(),
             "치던 검색어 그대로"
         );
+        // 찾은 자리가 고른 글자가 되어, 앞서 고른 것이 함께 칠해지지 않고 닫은 뒤 바로 복사할 수 있다.
+        assert_eq!(selected(&harness), "three");
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+        harness.event(egui::Event::Copy);
+        harness.step();
+        assert!(copied(&harness, "three"));
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        harness.event(egui::Event::Text("없음".into()));
+        harness.run_ok();
+        assert_eq!(selected(&harness), "");
 
         // 지우면 찾기 줄도 닫힌다. 빈 출력에서도 메뉴는 뜬다.
         right_click_on(&mut harness, LOG, 1);

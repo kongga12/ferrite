@@ -17,7 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use eframe::egui::text_selection::{TextCursorState, accesskit_text, text_cursor_state, visuals};
+use eframe::egui::text_selection::{
+    CCursorRange, TextCursorState, accesskit_text, text_cursor_state, visuals,
+};
 use ferrite_core::console_link;
 use ferrite_core::debug_config::{self, CustomAdapter, DebugConfig};
 use ferrite_core::search;
@@ -2532,6 +2534,7 @@ impl Debugger {
         };
         let row = ui.text_style_height(&egui::TextStyle::Monospace);
         let (console, found, seen) = (&self.console, &mut self.found, self.seen);
+        let picked = &mut self.picked;
         let close = find.ui(
             ui,
             field,
@@ -2547,6 +2550,13 @@ impl Debugger {
                     FindStep::Up => search::prev_match(&all, at),
                     FindStep::Down => search::next_match(&all, at + 1),
                 };
+                // 지금 자리가 고른 글자다. 앞서 고른 것을 남기면 같은 색이라 어디가 지금 자리인지 모른다.
+                *picked = found.as_ref().map_or_else(Default::default, |found| {
+                    let start = console[..found.start].chars().count();
+                    let end = start + console[found.clone()].chars().count();
+                    let cursor = |at: usize| egui::text::CCursor::new(at);
+                    CCursorRange::two(cursor(start), cursor(end)).into()
+                });
                 *reveal = Some(covered);
                 let i = all.iter().position(|m| Some(m) == found.as_ref())?;
                 Some((i + 1, all.len()))
@@ -3053,7 +3063,7 @@ mod tests {
         let at = debugger.console.find("둘째").unwrap();
         debugger.found = Some(at..at + "둘째".len());
         let pick = |from: usize| egui::text::CCursor::new(from);
-        debugger.picked = egui::text_selection::CCursorRange::two(pick(4), pick(6)).into();
+        debugger.picked = CCursorRange::two(pick(4), pick(6)).into();
         assert_eq!(debugger.selected(), Some("둘째"));
         debugger.push_console(&"x".repeat(CONSOLE_LIMIT + at - debugger.console.len()));
         assert_eq!(debugger.found(), Some(("둘째", 0)));
