@@ -33,6 +33,8 @@ pub enum Command {
     AddNextOccurrence,
     AddCursorBelow,
     AddCursorAbove,
+    ExpandSelection,
+    ShrinkSelection,
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
@@ -88,6 +90,17 @@ const BACK: &[&str] = match cfg!(target_os = "macos") {
 const FORWARD: &[&str] = match cfg!(target_os = "macos") {
     true => &["Ctrl+]"],
     false => &["Alt+Right"],
+};
+
+/// 선택 넓히기·되돌리기. macOS의 `Option+Shift+→`는 단어 단위로 고르기라 VS Code처럼 `Ctrl+Shift+Cmd+→`를
+/// 쓴다.
+const EXPAND: &[&str] = match cfg!(target_os = "macos") {
+    true => &["Control+Shift+Cmd+Right"],
+    false => &["Shift+Alt+Right"],
+};
+const SHRINK: &[&str] = match cfg!(target_os = "macos") {
+    true => &["Control+Shift+Cmd+Left"],
+    false => &["Shift+Alt+Left"],
 };
 
 const TABLE: &[Row] = &[
@@ -251,6 +264,20 @@ const TABLE: &[Row] = &[
         "위 줄에 커서 더하기",
         &["Ctrl+Alt+Up"],
         &["Ctrl+Alt+Shift+Up"],
+    ),
+    (
+        Command::ExpandSelection,
+        "edit.expandSelection",
+        "선택 넓히기",
+        EXPAND,
+        &["Alt+Shift+Up"],
+    ),
+    (
+        Command::ShrinkSelection,
+        "edit.shrinkSelection",
+        "넓힌 선택 되돌리기",
+        SHRINK,
+        &["Alt+Shift+Down"],
     ),
     (
         Command::DeleteLine,
@@ -526,6 +553,8 @@ impl Command {
                 | Command::AddNextOccurrence
                 | Command::AddCursorBelow
                 | Command::AddCursorAbove
+                | Command::ExpandSelection
+                | Command::ShrinkSelection
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use ferrite_core::buffer::{Buffer, Indent, Selection, detect_indent};
+use ferrite_core::expand::expand;
 use ferrite_core::settings::{self, Settings, Theme};
 use ferrite_core::syntax::{Lang, MAX_SYNTAX_BYTES, Syntax};
 use ferrite_core::test_report::{self, Frame};
@@ -1962,6 +1963,24 @@ impl FerriteApp {
                     doc.view.reveal_cursor();
                 } else {
                     self.status = "커서를 더할 곳이 없습니다".into();
+                }
+            }
+            Command::ExpandSelection => {
+                let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+                    return;
+                };
+                if let Some(syntax) = &mut doc.syntax {
+                    syntax.update(&mut doc.buffer);
+                }
+                let syntax = doc.syntax.as_ref();
+                doc.buffer.grow_selections(|b, r| expand(b, syntax, r));
+            }
+            Command::ShrinkSelection => {
+                let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+                    return;
+                };
+                if !doc.buffer.shrink_selections() {
+                    self.status = "되돌릴 넓힌 선택이 없습니다".into();
                 }
             }
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
@@ -4099,6 +4118,8 @@ impl FerriteApp {
                         Command::AddNextOccurrence,
                         Command::AddCursorBelow,
                         Command::AddCursorAbove,
+                        Command::ExpandSelection,
+                        Command::ShrinkSelection,
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
@@ -10223,6 +10244,59 @@ mod tests {
         assert_eq!(text(&harness), "qux!= 1\nqux!= 2\nbar!\n");
         // 다른 곳을 그냥 누르면 커서 하나.
         click_gutter(&mut harness, 0, false);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 단축키로_선택을_넓히고_되돌린다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("expand-selection"));
+        let file = dir.join("A.java");
+        fs::write(&file, "class A { int a = f(1); }\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_ok();
+        // 그리기 전에 고친 글도 새 구문으로 넓힌다.
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(20, false);
+        buffer.insert("g(x, ", Instant::now());
+        buffer.move_to(26, false);
+        buffer.insert(")", Instant::now());
+        buffer.move_to(26, false);
+        let ctx = harness.ctx.clone();
+        for expected in ["1", "x, 1", "(x, 1)"] {
+            harness
+                .state_mut()
+                .run_command(&ctx, Command::ExpandSelection);
+            let buffer = &harness.state().docs[0].buffer;
+            assert_eq!(buffer.selected_text(), expected);
+        }
+        harness.state_mut().docs[0].buffer.move_to(22, false);
+        let press = |h: &mut Harness<'_, FerriteApp>, command: Command| {
+            let key = *h.state().keys.keys(command).next().unwrap();
+            h.key_press_modifiers(key.modifiers, key.logical_key);
+            h.run_ok();
+            h.state().docs[0].buffer.selected_text()
+        };
+        let wider = ["x", "x, 1", "(x, 1)", "g(x, 1)", "(g(x, 1))", "f(g(x, 1))"];
+        for expected in wider {
+            assert_eq!(press(&mut harness, Command::ExpandSelection), expected);
+        }
+        for expected in wider.iter().rev().skip(1).chain([&""]) {
+            assert_eq!(press(&mut harness, Command::ShrinkSelection), *expected);
+        }
+        assert_eq!(harness.state().docs[0].buffer.selection().head, 22);
+        press(&mut harness, Command::ShrinkSelection);
+        assert_eq!(harness.state().status, "되돌릴 넓힌 선택이 없습니다");
+        // 다른 곳에 포커스가 있으면 듣지 않는다.
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        harness.run_ok();
+        assert_eq!(press(&mut harness, Command::ExpandSelection), "");
         drop(harness);
         remove_project(&dir);
     }

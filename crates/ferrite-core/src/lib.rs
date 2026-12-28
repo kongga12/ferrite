@@ -7,6 +7,7 @@ pub mod console_link;
 pub mod debug_config;
 pub mod editorconfig;
 pub mod egov_pmd;
+pub mod expand;
 pub mod files;
 pub mod fold;
 pub mod fs_ops;

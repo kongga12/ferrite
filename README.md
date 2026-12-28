@@ -135,6 +135,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 접기 / 펴기 | `Ctrl+Shift+[` / `Ctrl+Shift+]`, 거터의 ▼·▶ (들여쓰기로 블록을 찾는다) |
 | 모두 접기 / 모두 펴기 | `Ctrl+Alt+[` / `Ctrl+Alt+]` |
 | 커서 더하기 | `Alt+클릭`, `Ctrl+D`(같은 단어 다음 것), `Ctrl+Alt+↓/↑`(아래·위 줄). Eclipse 배치는 `Ctrl+Alt+Shift+D`·`↓`·`↑`. `Esc`로 하나로 |
+| 선택 넓히기 / 되돌리기 | `Shift+Alt+→` / `Shift+Alt+←` (macOS는 `Ctrl+Shift+Cmd+→/←`, Eclipse 배치는 `Alt+Shift+↑/↓`). 낱말, 따옴표·괄호 안, 구문, 블록 순. 매퍼 XML은 `#{}`·괄호·줄·문장 순 |
 | 뒤로 / 앞으로 이동 | `Alt+←` / `Alt+→`, 마우스 옆 단추 (macOS는 `Cmd+[` / `Cmd+]`) |
 | 문서 포맷 / 기호 이름 바꾸기 | `Shift+Alt+F` / `F2` |
 | 코드 액션 | `Ctrl+.` 또는 `Alt+Enter` |

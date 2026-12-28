@@ -434,6 +434,32 @@ impl Syntax {
                 .parse_with_options(&mut read, self.main.tree.as_ref(), None);
     }
 
+    /// `range`(바이트)를 감싸는 구문들(괄호·따옴표·태그의 안쪽도)과, 가장 안쪽이 더 나뉘지 않는 글이면 그 글.
+    /// JSP의 스크립틀릿·EL 안에서는 그 구간 안을 먼저 보고, 구간 밖은 HTML로 본다.
+    pub(crate) fn enclosing(
+        &self,
+        rope: &Rope,
+        range: &Range<usize>,
+    ) -> (Vec<Range<usize>>, Option<Range<usize>>) {
+        let holds = |r: &Range<usize>| r.start <= range.start && range.end <= r.end;
+        let regions = self.jsp.iter().flat_map(|jsp| &jsp.regions);
+        let Some(region) = regions.into_iter().find(|r| holds(&r.inner())) else {
+            return enclosing_nodes(rope, &self.main, range, &(0..rope.len_bytes()));
+        };
+        let inner = region.inner();
+        let (mut found, mut text) = match &self.jsp {
+            Some(jsp) if region.is_java() => enclosing_nodes(rope, &jsp.java, range, &inner),
+            _ => (Vec::new(), None),
+        };
+        if found.is_empty() {
+            text = Some(inner.clone());
+        }
+        found.push(trim_bytes(rope, inner));
+        found.push(region.range.clone());
+        found.extend(enclosing_nodes(rope, &self.main, &region.range, &(0..rope.len_bytes())).0);
+        (found, text)
+    }
+
     /// `lines` 범위 각 줄의 강조 구간. 여러 캡처가 겹치면 가장 안쪽(짧은) 노드가 이기고,
     /// 같은 노드면 쿼리에서 먼저 나온 패턴이 이긴다. JSP 구간은 그 위에 덧칠한다.
     pub fn highlight_lines(&self, rope: &Rope, lines: Range<usize>) -> LineHighlights {
@@ -515,6 +541,72 @@ fn paint_region(rope: &Rope, view: &View, marks: &mut Marks, region: &Region) {
         }
         _ => {}
     }
+}
+
+/// [`Syntax::enclosing`]을 트리 하나에서, `limit` 안에서만 찾는다.
+fn enclosing_nodes(
+    rope: &Rope,
+    layer: &Layer,
+    range: &Range<usize>,
+    limit: &Range<usize>,
+) -> (Vec<Range<usize>>, Option<Range<usize>>) {
+    let holds = |n: &Node| n.start_byte() <= range.start && range.end <= n.end_byte();
+    let mut found = Vec::new();
+    let mut smallest: Option<Node> = None;
+    // 커서가 두 구문 사이에 있으면 둘 다 닿으므로 길이 둘일 수 있다.
+    let mut open: Vec<Node> = layer.tree.iter().map(Tree::root_node).collect();
+    while let Some(node) = open.pop() {
+        open.extend(node.children(&mut node.walk()).filter(holds));
+        // XML의 글은 `&lt;`마다 끊기므로 조각은 건너뛰고 태그 사이 전체(`content`)를 글로 본다.
+        let piece =
+            node.kind() == "CharData" && node.parent().is_some_and(|p| p.kind() == "content");
+        if piece
+            || !node.is_named()
+            || node.parent().is_none()
+            || node.start_byte() < limit.start
+            || node.end_byte() > limit.end
+        {
+            continue;
+        }
+        found.push(trim_bytes(rope, node.byte_range()));
+        found.extend(inside(rope, &node));
+        if smallest.is_none_or(|s| node.byte_range().len() <= s.byte_range().len()) {
+            smallest = Some(node);
+        }
+    }
+    let text = smallest
+        .filter(|n| n.child_count() == 0 || n.kind() == "content")
+        .map(|n| n.byte_range());
+    (found, text)
+}
+
+/// 괄호·따옴표·태그로 싸인 구문의 안쪽. 따옴표 안의 빈칸은 글이라 그대로 두고, 나머지는 앞뒤 빈칸을 뺀다.
+fn inside(rope: &Rope, node: &Node) -> Option<Range<usize>> {
+    // SQL의 문자열은 따옴표까지 한 덩어리로 온다.
+    if node.child_count() == 0 {
+        let (range, quote) = (node.byte_range(), rope.get_byte(node.start_byte())?);
+        let quoted =
+            matches!(quote, b'\'' | b'"') && range.len() > 2 && rope.byte(range.end - 1) == quote;
+        return quoted.then_some(range.start + 1..range.end - 1);
+    }
+    let last = node.child_count().checked_sub(1)?;
+    let (first, last) = (node.child(0)?, node.child(last)?);
+    let range = first.end_byte()..last.start_byte();
+    match (first.kind(), last.kind()) {
+        ("(", ")") | ("[", "]") | ("{", "}") => {}
+        ("start_tag", "end_tag") | ("jsx_opening_element", "jsx_closing_element") => {}
+        (q @ ("\"" | "'" | "`" | "\"\"\""), end) if q == end => {
+            return (range.start < range.end).then_some(range);
+        }
+        _ => return None,
+    }
+    (range.start < range.end).then(|| trim_bytes(rope, range))
+}
+
+fn trim_bytes(rope: &Rope, range: Range<usize>) -> Range<usize> {
+    let chars = rope.byte_to_char(range.start)..rope.byte_to_char(range.end);
+    let chars = crate::expand::trim(rope, chars);
+    rope.char_to_byte(chars.start)..rope.char_to_byte(chars.end)
 }
 
 /// 바이트별 분류를 같은 분류가 이어진 구간으로 묶는다.
