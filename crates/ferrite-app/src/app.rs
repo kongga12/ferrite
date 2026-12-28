@@ -107,6 +107,15 @@ const JDTLS: &str = "jdtls";
 
 /// 되돌릴 선택 넓히기가 없을 때의 안내.
 const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
+const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
+
+/// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
+fn brackets(ext: &Option<std::sync::Arc<ferrite_textmate::Language>>) -> &[(char, char)] {
+    ext.as_ref()
+        .map(|e| e.brackets.as_slice())
+        .filter(|b| !b.is_empty())
+        .unwrap_or(&editor_view::DEFAULT_BRACKETS)
+}
 /// Ferrite에 든 egov 언어 서버.
 const EGOV: &str = "ferrite-egov";
 
@@ -1989,6 +1998,19 @@ impl FerriteApp {
                 };
                 if !doc.buffer.shrink_selections() {
                     self.status = NOTHING_TO_SHRINK.into();
+                }
+            }
+            Command::JumpToBracket => {
+                let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+                    return;
+                };
+                if doc.buffer.jump_to_bracket(brackets(&doc.ext)) {
+                    doc.view.reveal_cursor();
+                    if self.status == NO_BRACKET {
+                        self.status.clear();
+                    }
+                } else {
+                    self.status = NO_BRACKET.into();
                 }
             }
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
@@ -4116,6 +4138,7 @@ impl FerriteApp {
                     ui.separator();
                     for command in [
                         Command::GotoLine,
+                        Command::JumpToBracket,
                         Command::ToggleBookmark,
                         Command::NextBookmark,
                         Command::PrevBookmark,
@@ -5581,12 +5604,7 @@ impl FerriteApp {
                     .lang
                     .and_then(Lang::line_comment)
                     .or_else(|| doc.ext.as_ref()?.line_comment.as_deref()),
-                brackets: doc
-                    .ext
-                    .as_ref()
-                    .map(|e| e.brackets.as_slice())
-                    .filter(|b| !b.is_empty())
-                    .unwrap_or(&editor_view::DEFAULT_BRACKETS),
+                brackets: brackets(&doc.ext),
                 search_matches: self
                     .find
                     .as_ref()
@@ -10252,6 +10270,67 @@ mod tests {
         assert_eq!(text(&harness), "qux!= 1\nqux!= 2\nbar!\n");
         // 다른 곳을 그냥 누르면 커서 하나.
         click_gutter(&mut harness, 0, false);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    /// 실제 키보드에서 Shift와 함께 누른 기호 키는 다른 기호(`\\` → `|`, `[` → `{`)로 온다.
+    #[test]
+    fn 실제_키보드의_키로_짝_괄호로_가고_접는다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("jump-bracket"));
+        let file = dir.join("A.java");
+        let body = "        f(1);\n".repeat(200);
+        fs::write(
+            &file,
+            format!("class A {{\n    void m() {{\n{body}    }}\n}}\n"),
+        )
+        .unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_ok();
+        let press = |h: &mut Harness<'_, FerriteApp>, key: Key| {
+            h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, key);
+            h.run_ok();
+            let buffer = &h.state().docs[0].buffer;
+            buffer.pos_to_line_col(buffer.selection().head)
+        };
+        let shows = |h: &Harness<'_, FerriteApp>, line: &str| {
+            painted(h).iter().any(|(text, ..)| text == line)
+        };
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.move_to(buffer.line_col_to_pos(100, 4), false);
+        // 메서드의 여는 괄호로, 거기서 끝으로 가며 화면도 따라간다.
+        assert_eq!(press(&mut harness, Key::Pipe), (1, 13));
+        assert_eq!(press(&mut harness, Key::Pipe), (202, 4));
+        assert!(shows(&harness, "204"), "끝 줄이 보인다");
+        assert!(
+            harness.state().split.is_none(),
+            "에디터 나누기(Ctrl+\\)가 아니다"
+        );
+        // 접은 블록의 끝으로도 간다.
+        let place = |h: &mut Harness<'_, FerriteApp>, line, column| {
+            let buffer = &mut h.state_mut().docs[0].buffer;
+            buffer.move_to(buffer.line_col_to_pos(line, column), false);
+        };
+        place(&mut harness, 1, 13);
+        press(&mut harness, Key::OpenCurlyBracket);
+        assert!(!shows(&harness, "5"), "접혔다");
+        place(&mut harness, 1, 13);
+        assert_eq!(press(&mut harness, Key::Pipe), (202, 4));
+        place(&mut harness, 1, 13);
+        press(&mut harness, Key::CloseCurlyBracket);
+        assert!(shows(&harness, "5"), "펴졌다");
+        place(&mut harness, 0, 0);
+        assert_eq!(press(&mut harness, Key::Pipe), (0, 0));
+        assert_eq!(harness.state().status, NO_BRACKET);
+        place(&mut harness, 0, 8);
+        assert_eq!(press(&mut harness, Key::Pipe), (203, 0));
+        assert_eq!(harness.state().status, "");
         drop(harness);
         remove_project(&dir);
     }

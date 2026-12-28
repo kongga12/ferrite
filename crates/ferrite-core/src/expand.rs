@@ -70,19 +70,10 @@ fn brackets(buffer: &Buffer, range: &Range<usize>) -> Vec<Range<usize>> {
     let rope = buffer.rope();
     let mut found = Vec::new();
     for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-        let mut from = range.start;
-        while let Some(start) = buffer.bracket_match(from, open, close, false) {
-            from = start;
-            let Some(end) = buffer.bracket_match(start, open, close, true) else {
-                continue;
-            };
-            if end < range.end {
-                continue;
-            }
+        if let Some((start, end)) = buffer.enclosing_pair(range, open, close) {
             found.push(trim(rope, start + 1..end));
             let sign = open == '{' && start > 0 && matches!(rope.char(start - 1), '#' | '$');
             found.push(start - usize::from(sign)..end + 1);
-            break;
         }
     }
     found
