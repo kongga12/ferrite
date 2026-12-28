@@ -131,6 +131,8 @@ pub struct Buffer {
     /// 편집을 따라 옮긴다.
     parked: Vec<usize>,
     parked_col: Option<usize>,
+    /// 선택을 넓힐 때마다의 (버퍼 판, 넓히기 전, 넓힌 뒤). 넓힌 뒤가 지금 선택과 같을 때만 되돌린다.
+    grown: Vec<(u64, Vec<Selection>, Vec<Selection>)>,
 }
 
 impl Buffer {
@@ -153,6 +155,7 @@ impl Buffer {
             folds: Vec::new(),
             parked: Vec::new(),
             parked_col: None,
+            grown: Vec::new(),
         }
     }
 
@@ -329,7 +332,13 @@ impl Buffer {
             })
     }
 
-    fn bracket_match(&self, pos: usize, open: char, close: char, forward: bool) -> Option<usize> {
+    pub(crate) fn bracket_match(
+        &self,
+        pos: usize,
+        open: char,
+        close: char,
+        forward: bool,
+    ) -> Option<usize> {
         let mut depth = 0usize;
         if forward {
             let chars = self.rope.chars_at(pos + 1).take(MAX_BRACKET_SCAN);
@@ -506,6 +515,60 @@ impl Buffer {
         self.preferred_col = None;
         self.last_edit = None;
         true
+    }
+
+    /// 커서마다 고른 곳을 `f`가 준 범위로 넓힌다. 넓어진 것이 없으면 false.
+    pub fn grow_selections(&mut self, f: impl Fn(&Self, Range<usize>) -> Range<usize>) -> bool {
+        let before: Vec<Selection> = self.selections().collect();
+        let mut wider = before.iter().map(|s| {
+            let range = f(self, s.range());
+            Selection {
+                anchor: range.start,
+                head: range.end,
+            }
+        });
+        let primary = wider.next().unwrap_or_default();
+        let extra = wider.collect();
+        self.selection = primary;
+        self.extra = extra;
+        self.merge_cursors();
+        let after: Vec<Selection> = self.selections().collect();
+        let ranges = |all: &[Selection]| all.iter().map(|s| s.range()).collect::<Vec<_>>();
+        if ranges(&after) == ranges(&before) {
+            self.selection = before[0];
+            self.extra = before[1..].to_vec();
+            return false;
+        }
+        if !self.just_grown(&before) {
+            // 더는 되돌릴 수 없는 단계라 쌓아 두지 않는다.
+            self.grown.clear();
+        }
+        self.grown.push((self.version, before, after));
+        self.preferred_col = None;
+        self.last_edit = None;
+        true
+    }
+
+    /// 넓힌 선택을 한 단계 되돌린다. 넓힌 뒤 커서를 옮겼거나 고쳤으면 false.
+    pub fn shrink_selections(&mut self) -> bool {
+        let now: Vec<Selection> = self.selections().collect();
+        if !self.just_grown(&now) {
+            return false;
+        }
+        let Some((_, before, _)) = self.grown.pop() else {
+            return false;
+        };
+        self.selection = before[0];
+        self.extra = before[1..].to_vec();
+        self.preferred_col = None;
+        self.last_edit = None;
+        true
+    }
+
+    fn just_grown(&self, now: &[Selection]) -> bool {
+        self.grown
+            .last()
+            .is_some_and(|(version, _, after)| *version == self.version && after == now)
     }
 
     /// 겹치거나 맞닿은(하나가 빈 선택이면) 커서를 합친다. 합친 것에 주 커서가 들었으면 주 커서가 된다.
@@ -1323,6 +1386,10 @@ impl Buffer {
         let row = self.rope.byte_to_line(byte);
         (row, byte - self.rope.line_to_byte(row))
     }
+}
+
+pub(crate) fn is_word(c: char) -> bool {
+    char_class(c) == 1
 }
 
 /// 공백, 단어(한글 포함 영숫자와 `_`), 그 밖의 기호로 문자를 나눈다.
