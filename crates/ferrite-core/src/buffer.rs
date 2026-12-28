@@ -1329,6 +1329,31 @@ impl Buffer {
         true
     }
 
+    /// 고른 줄들을 대소문자를 가리지 않고 글자 순서로 늘어놓는다. 고른 줄이 하나뿐이면 false.
+    pub fn sort_lines(&mut self, now: Instant) -> bool {
+        let lines = self.selected_lines();
+        if lines.len() < 2 {
+            return false;
+        }
+        let mut sorted: Vec<String> = lines.clone().map(|l| self.line_text(l)).collect();
+        // 대소문자만 다른 줄은 대문자가 먼저다.
+        sorted.sort_by_cached_key(|text| (text.to_lowercase(), text.clone()));
+        // 바뀐 줄만 고쳐, 북마크와 접은 줄이 한 줄로 몰리지 않게 한다.
+        let edits: Vec<(Range<usize>, String)> = lines
+            .zip(sorted)
+            .filter(|(l, text)| self.line_text(*l) != *text)
+            .map(|(l, text)| {
+                let start = self.line_start(l);
+                (start..start + self.line_len(l), text)
+            })
+            .collect();
+        if !edits.is_empty() {
+            // 글의 길이가 그대로라 고른 범위도 그대로 둔다.
+            self.transact(edits, self.selection, EditKind::Other, now);
+        }
+        true
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(tx) = self.undo.pop() else {
             return false;
@@ -1996,6 +2021,49 @@ mod tests {
         assert_eq!(join("a", 0, 0), None);
         assert_eq!(join("a\n", 0, 0), None);
         assert_eq!(join("", 0, 0), None);
+    }
+
+    #[test]
+    fn 고른_줄을_정렬한다() {
+        let t0 = Instant::now();
+        let sort = |text: &str, anchor, head| {
+            let mut b = buf(text, anchor, head);
+            assert!(b.sort_lines(t0));
+            assert_eq!(b.selection(), Selection { anchor, head });
+            let sorted = b.text();
+            assert_eq!(
+                b.undo(),
+                sorted != text,
+                "바뀐 것이 있을 때만 실행 취소 한 번"
+            );
+            assert_eq!(b.text(), text);
+            sorted
+        };
+        // 고른 줄만(다음 줄 처음에서 끝나면 그 줄은 빼고). 줄 일부만 골라도 줄 전체를 옮긴다.
+        assert_eq!(sort("z\nda\nb\nc\na\n", 2, 9), "z\nb\nc\nda\na\n");
+        assert_eq!(sort("ccc\nbb\na", 8, 1), "a\nbb\nccc");
+        // 대소문자를 가리지 않고, 숫자·영문·한글 순서다. 같은 줄은 지우지 않는다.
+        assert_eq!(
+            sort("나\nb\nC\n가\nB\na\n1\nb", 0, 15),
+            "1\na\nB\nb\nb\nC\n가\n나"
+        );
+        assert_eq!(sort("a\nb\n", 0, 4), "a\nb\n");
+        // 북마크는 제 줄 번호에 남고, 되돌려도 그대로다.
+        let mut b = buf("c\nb\na\n", 0, 6);
+        b.set_marked_lines(&[1, 2]);
+        assert!(b.sort_lines(t0));
+        assert_eq!(
+            (b.text().as_str(), b.marked_lines()),
+            ("a\nb\nc\n", vec![1, 2])
+        );
+        assert!(b.undo());
+        assert_eq!(b.marked_lines(), [1, 2]);
+        // 한 줄만 골랐거나 고른 것이 없으면 그대로
+        for (anchor, head) in [(0, 0), (0, 2)] {
+            let mut b = buf("b\na\n", anchor, head);
+            assert!(!b.sort_lines(t0));
+            assert_eq!(b.text(), "b\na\n");
+        }
     }
 
     #[test]
