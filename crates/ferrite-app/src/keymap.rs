@@ -39,6 +39,7 @@ pub enum Command {
     DeleteLine,
     DuplicateDown,
     DuplicateUp,
+    JoinLines,
     FindInFiles,
     Todo,
     QuickOpen,
@@ -309,6 +310,13 @@ const TABLE: &[Row] = &[
         &["Ctrl+Alt+Up"],
     ),
     (
+        Command::JoinLines,
+        "edit.joinLines",
+        "줄 합치기",
+        &["Ctrl+Shift+J"],
+        &["Ctrl+Shift+J"],
+    ),
+    (
         Command::FindInFiles,
         "search.inFiles",
         "파일에서 찾기",
@@ -567,6 +575,7 @@ impl Command {
                 | Command::DeleteLine
                 | Command::DuplicateDown
                 | Command::DuplicateUp
+                | Command::JoinLines
                 | Command::SendRequest
         )
     }

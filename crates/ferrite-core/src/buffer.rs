@@ -1282,6 +1282,47 @@ impl Buffer {
         );
     }
 
+    /// 선택한 줄들을(한 줄이면 아래 줄을) 한 줄로 합친다. 줄 사이의 빈칸과 들여쓰기는 빈칸 하나로 줄이고, 빈 줄은
+    /// 없앤다. 고른 것이 없으면 커서는 이은 자리로 간다. 합칠 줄이 없으면 false.
+    pub fn join_lines(&mut self, now: Instant) -> bool {
+        let lines = self.selected_lines();
+        let below = lines.len() == 1;
+        let last = lines.end - usize::from(!below);
+        // 글 끝의 줄바꿈은 합칠 줄이 아니다.
+        let at_end = below && last + 1 == self.line_count() && self.line_len(last) == 0;
+        if last >= self.line_count() || at_end {
+            return false;
+        }
+        let whole = |l: usize| self.line_start(l)..self.line_start(l) + self.line_len(l);
+        let content = |l: usize| crate::expand::trim(&self.rope, whole(l));
+        // 앞에 글이 없으면 잇지 않고 빈 줄만 지워 들여쓰기를 남긴다.
+        let mut blank = content(lines.start).is_empty();
+        let mut from = match blank {
+            true => self.line_start(lines.start),
+            false => content(lines.start).end,
+        };
+        let mut edits = Vec::new();
+        for l in lines.start + 1..=last {
+            let text = content(l);
+            if !text.is_empty() {
+                edits.push(match blank {
+                    true => (from..self.line_start(l), String::new()),
+                    false => (from..text.start, " ".to_owned()),
+                });
+                blank = false;
+                from = text.end;
+            } else if l == last {
+                edits.push((from..whole(l).end, String::new()));
+            }
+        }
+        let after = match self.selection.is_empty() {
+            true => Selection::caret(edits[0].0.start),
+            false => self.map_selection(&edits),
+        };
+        self.transact(edits, after, EditKind::Other, now);
+        true
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(tx) = self.undo.pop() else {
             return false;
@@ -1913,6 +1954,38 @@ mod tests {
         assert_eq!(b.text(), "one\nthree\ntwo");
         b.undo();
         assert_eq!(b.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn 줄을_합친다() {
+        let t0 = Instant::now();
+        let join = |text: &str, anchor, head| {
+            let mut b = buf(text, anchor, head);
+            let joined = b.join_lines(t0);
+            let after = (b.text(), b.selection().anchor, b.selection().head);
+            assert_eq!(b.undo(), joined, "실행 취소 한 번");
+            assert_eq!(b.text(), text);
+            joined.then_some(after)
+        };
+        let to = |text: &str, anchor, head| Some((text.to_owned(), anchor, head));
+        // 아래 줄 하나. 앞 줄 끝과 뒷줄 앞의 빈칸은 하나가 되고 커서는 이은 자리로 간다.
+        assert_eq!(join("ab  \n\t cd\nef", 1, 1), to("ab cd\nef", 2, 2));
+        // 고른 줄 모두(다음 줄 처음에서 끝나면 그 줄은 빼고). 고른 글은 그대로 고른다.
+        assert_eq!(
+            join("SELECT *\n  FROM T\n\n WHERE A\nx", 0, 28),
+            to("SELECT * FROM T WHERE A\nx", 0, 24)
+        );
+        assert_eq!(join("a\n b\n c", 7, 0), to("a b c", 5, 0));
+        // 빈 줄은 빈칸 없이 없앤다. 앞이 빈 줄이면 뒷줄의 들여쓰기를 남긴다.
+        assert_eq!(join("a\n  \nb", 0, 0), to("a\nb", 1, 1));
+        assert_eq!(join("  \n    b\n", 1, 1), to("    b\n", 0, 0));
+        assert_eq!(join("a\n \n  \nb", 0, 5), to("a\nb", 0, 1));
+        assert_eq!(join("\n \nb", 0, 2), to("\nb", 0, 0));
+        assert_eq!(join("\n a\n  b", 0, 7), to(" a b", 0, 4));
+        // 아래 줄이 없거나 글 끝의 줄바꿈뿐이면 그대로
+        assert_eq!(join("a", 0, 0), None);
+        assert_eq!(join("a\n", 0, 0), None);
+        assert_eq!(join("", 0, 0), None);
     }
 
     #[test]

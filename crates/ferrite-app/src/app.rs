@@ -108,6 +108,7 @@ const JDTLS: &str = "jdtls";
 /// 되돌릴 선택 넓히기가 없을 때의 안내.
 const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
 const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
+const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
 fn brackets(ext: &Option<std::sync::Arc<ferrite_textmate::Language>>) -> &[(char, char)] {
@@ -2004,14 +2005,11 @@ impl FerriteApp {
                 let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
                     return;
                 };
-                if doc.buffer.jump_to_bracket(brackets(&doc.ext)) {
+                let done = doc.buffer.jump_to_bracket(brackets(&doc.ext));
+                if done {
                     doc.view.reveal_cursor();
-                    if self.status == NO_BRACKET {
-                        self.status.clear();
-                    }
-                } else {
-                    self.status = NO_BRACKET.into();
                 }
+                self.notice_unless(done, NO_BRACKET);
             }
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
                 self.bookmark_command(command);
@@ -2038,7 +2036,10 @@ impl FerriteApp {
                     .into();
                 }
             }
-            Command::DeleteLine | Command::DuplicateDown | Command::DuplicateUp => {
+            Command::DeleteLine
+            | Command::DuplicateDown
+            | Command::DuplicateUp
+            | Command::JoinLines => {
                 let Some(i) = self.active else {
                     return;
                 };
@@ -2048,12 +2049,15 @@ impl FerriteApp {
                 }
                 let doc = &mut self.docs[i];
                 let now = Instant::now();
+                let mut joined = true;
                 match command {
                     Command::DeleteLine => doc.buffer.delete_lines(now),
                     Command::DuplicateDown => doc.buffer.duplicate_lines(true, now),
-                    _ => doc.buffer.duplicate_lines(false, now),
+                    Command::DuplicateUp => doc.buffer.duplicate_lines(false, now),
+                    _ => joined = doc.buffer.join_lines(now),
                 }
                 doc.view.reveal_cursor();
+                self.notice_unless(joined, NO_LINE_BELOW);
             }
             Command::FindInFiles => self.open_find_in_files(),
             Command::Todo => {
@@ -2307,6 +2311,15 @@ impl FerriteApp {
     }
 
     /// 활성 문서의 줄 번호를 묻는다(지금 줄을 채워 둔다).
+    /// 하지 못했으면 까닭을 상태줄에 띄우고, 했으면 앞서 띄운 그 까닭을 지운다.
+    fn notice_unless(&mut self, done: bool, why: &str) {
+        if !done {
+            self.status = why.into();
+        } else if self.status == why {
+            self.status.clear();
+        }
+    }
+
     fn open_goto_line(&mut self) {
         let Some(i) = self.active else {
             return;
@@ -4154,6 +4167,7 @@ impl FerriteApp {
                         Command::DeleteLine,
                         Command::DuplicateDown,
                         Command::DuplicateUp,
+                        Command::JoinLines,
                     ] {
                         let item = egui::Button::new(command.label())
                             .shortcut_text(self.keys.text(&ctx, command));
@@ -10331,6 +10345,38 @@ mod tests {
         place(&mut harness, 0, 8);
         assert_eq!(press(&mut harness, Key::Pipe), (203, 0));
         assert_eq!(harness.state().status, "");
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 단축키로_줄을_합친다() {
+        use egui::accesskit::Role;
+        let dir = real_path(&search_project("join-lines"));
+        let file = dir.join("a.sql");
+        fs::write(&file, "SELECT *\n  FROM BOARD\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_ok();
+        let press = |h: &mut Harness<'_, FerriteApp>, modifiers, key| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_ok();
+            (h.state().docs[0].buffer.text(), h.state().status.clone())
+        };
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let joined = "SELECT * FROM BOARD\n".to_owned();
+        let (text, _) = press(&mut harness, shift, Key::J);
+        assert_eq!(text, joined);
+        // 합칠 줄이 없으면 알리고, 다시 합치면 그 안내를 지운다.
+        let none = (joined.clone(), NO_LINE_BELOW.to_owned());
+        assert_eq!(press(&mut harness, shift, Key::J), none);
+        let (text, _) = press(&mut harness, Modifiers::COMMAND, Key::Z);
+        assert_eq!(text, "SELECT *\n  FROM BOARD\n");
+        assert_eq!(press(&mut harness, shift, Key::J), (joined, String::new()));
         drop(harness);
         remove_project(&dir);
     }
