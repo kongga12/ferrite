@@ -109,6 +109,7 @@ const JDTLS: &str = "jdtls";
 const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
 const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
 const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
+const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
 fn brackets(ext: &Option<std::sync::Arc<ferrite_textmate::Language>>) -> &[(char, char)] {
@@ -2039,7 +2040,8 @@ impl FerriteApp {
             Command::DeleteLine
             | Command::DuplicateDown
             | Command::DuplicateUp
-            | Command::JoinLines => {
+            | Command::JoinLines
+            | Command::SortLines => {
                 let Some(i) = self.active else {
                     return;
                 };
@@ -2049,15 +2051,16 @@ impl FerriteApp {
                 }
                 let doc = &mut self.docs[i];
                 let now = Instant::now();
-                let mut joined = true;
+                let (mut done, mut why) = (true, NO_LINE_BELOW);
                 match command {
                     Command::DeleteLine => doc.buffer.delete_lines(now),
                     Command::DuplicateDown => doc.buffer.duplicate_lines(true, now),
                     Command::DuplicateUp => doc.buffer.duplicate_lines(false, now),
-                    _ => joined = doc.buffer.join_lines(now),
+                    Command::JoinLines => done = doc.buffer.join_lines(now),
+                    _ => (done, why) = (doc.buffer.sort_lines(now), NO_LINES_TO_SORT),
                 }
                 doc.view.reveal_cursor();
-                self.notice_unless(joined, NO_LINE_BELOW);
+                self.notice_unless(done, why);
             }
             Command::FindInFiles => self.open_find_in_files(),
             Command::Todo => {
@@ -4168,6 +4171,7 @@ impl FerriteApp {
                         Command::DuplicateDown,
                         Command::DuplicateUp,
                         Command::JoinLines,
+                        Command::SortLines,
                     ] {
                         let item = egui::Button::new(command.label())
                             .shortcut_text(self.keys.text(&ctx, command));
@@ -10377,6 +10381,32 @@ mod tests {
         let (text, _) = press(&mut harness, Modifiers::COMMAND, Key::Z);
         assert_eq!(text, "SELECT *\n  FROM BOARD\n");
         assert_eq!(press(&mut harness, shift, Key::J), (joined, String::new()));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_고른_줄을_정렬한다() {
+        let dir = real_path(&search_project("sort-lines"));
+        let file = dir.join("a.properties");
+        fs::write(&file, "b=2\na=1\n").unwrap();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        harness.state_mut().open_file(file);
+        harness.run_ok();
+        let sort = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("줄 정렬").click();
+            h.run_ok();
+            (h.state().docs[0].buffer.text(), h.state().status.clone())
+        };
+        // 고른 줄이 없으면 알리고, 골라 정렬하면 그 안내를 지운다.
+        let none = ("b=2\na=1\n".to_owned(), NO_LINES_TO_SORT.to_owned());
+        assert_eq!(sort(&mut harness), none);
+        harness.state_mut().docs[0].buffer.select_all();
+        assert_eq!(sort(&mut harness), ("a=1\nb=2\n".to_owned(), String::new()));
         drop(harness);
         remove_project(&dir);
     }

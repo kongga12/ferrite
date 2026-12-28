@@ -40,6 +40,7 @@ pub enum Command {
     DuplicateDown,
     DuplicateUp,
     JoinLines,
+    SortLines,
     FindInFiles,
     Todo,
     QuickOpen,
@@ -316,6 +317,7 @@ const TABLE: &[Row] = &[
         &["Ctrl+Shift+J"],
         &["Ctrl+Shift+J"],
     ),
+    (Command::SortLines, "edit.sortLines", "줄 정렬", &[], &[]),
     (
         Command::FindInFiles,
         "search.inFiles",
@@ -576,6 +578,7 @@ impl Command {
                 | Command::DuplicateDown
                 | Command::DuplicateUp
                 | Command::JoinLines
+                | Command::SortLines
                 | Command::SendRequest
         )
     }
