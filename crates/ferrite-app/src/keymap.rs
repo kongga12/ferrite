@@ -663,7 +663,7 @@ impl Keymap {
     pub fn text(&self, ctx: &egui::Context, command: Command) -> String {
         self.keys(command)
             .next()
-            .map(|s| ctx.format_shortcut(s))
+            .map(|s| shown(ctx, s))
             .unwrap_or_default()
     }
 
@@ -727,6 +727,19 @@ fn take(input: &mut egui::InputState, shortcut: &KeyboardShortcut) -> bool {
     input.consume_shortcut(shortcut)
 }
 
+/// 화면에 보일 키 글. egui는 macOS 밖에서 기호 키를 이름(`Ctrl+Shift+OpenBracket`)으로 적으므로 설정에 적는
+/// 대로 기호로 바꾼다. 화살표는 이름이 알아보기 쉬워 그대로 둔다.
+pub fn shown(ctx: &egui::Context, shortcut: &KeyboardShortcut) -> String {
+    let text = ctx.format_shortcut(shortcut);
+    let key = shortcut.logical_key;
+    match text.strip_suffix(key.name()) {
+        Some(modifiers) if key.symbol_or_name().is_ascii() => {
+            format!("{modifiers}{}", key.symbol_or_name())
+        }
+        _ => text,
+    }
+}
+
 /// 터미널이 셸 제어 문자로 쓰는 키(Ctrl+글자, Shift·Alt 없이). 터미널에 포커스가 있으면 단축키로
 /// 가로채지 않는다(Ctrl+D 입력 끝, Ctrl+L 화면 지우기, Ctrl+K 줄 지우기 등). macOS의 Cmd는 상관없다.
 pub fn is_terminal_control(shortcut: &KeyboardShortcut) -> bool {
@@ -764,6 +777,24 @@ mod tests {
         assert_eq!(parse("Ctrl++"), Ok(s(Modifiers::COMMAND, Key::Plus)));
         assert!(parse("Ctrl+Hyper+F").is_err());
         assert!(parse("Ctrl+Nope").is_err());
+    }
+
+    #[test]
+    fn 기호_키는_이름이_아니라_기호로_보인다() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = |key: &str| shown(ui.ctx(), &parse(key).unwrap());
+            for symbol in ["[", "]", "\\", "`", ".", "/"] {
+                let text = text(&format!("Ctrl+Shift+{symbol}"));
+                assert!(text.ends_with(symbol) && text.len() > 1, "{text}");
+            }
+            if !cfg!(target_os = "macos") {
+                assert_eq!(text("Ctrl+Shift+["), "Ctrl+Shift+[");
+                assert_eq!(text("Shift+Alt+Right"), "Alt+Shift+Right");
+                assert_eq!(text("Ctrl+F5"), "Ctrl+F5");
+            }
+        });
+        output.drop_without_applying_deltas();
     }
 
     #[test]
