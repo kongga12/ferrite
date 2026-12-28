@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(join("  \n    b\n", 1, 1), to("    b\n", 0, 0));
         assert_eq!(join("a\n \n  \nb", 0, 5), to("a\nb", 0, 1));
         assert_eq!(join("\n \nb", 0, 2), to("\nb", 0, 0));
-        assert_eq!(join("\n a\n b", 0, 6), to(" a b", 0, 4));
+        assert_eq!(join("\n a\n  b", 0, 7), to(" a b", 0, 4));
         // 아래 줄이 없거나 글 끝의 줄바꿈뿐이면 그대로
         assert_eq!(join("a", 0, 0), None);
         assert_eq!(join("a\n", 0, 0), None);
