@@ -43,7 +43,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 - 도킹 창: 프로젝트·에디터·터미널·문제·검색·참조를 탭으로 묶는다. 탭을 끌어 옆·위아래로 나눈다. 배치는 다음 실행 때 되살아난다(`보기 > 창 배치 초기화`).
 - Git(`Ctrl+Shift+G`): 거터에 변경 줄 표시(저장 전 편집 포함), 상태바에 브랜치, 소스 제어 창에서 diff·스테이지·커밋·푸시·브랜치 전환(git CLI). 커서 줄 끝에 그 줄을 마지막으로 바꾼 커밋(작성자, 언제 · 제목, git blame)을 흐리게 보인다(저장 전 편집을 따라가고, 고친 줄은 "커밋하지 않음", settings.toml의 `git_blame = false`로 끈다)
 - 통합 터미널(`` Ctrl+` ``): 탭 여러 개, Windows는 ConPTY(PowerShell), 한글 입출력, 256색·트루컬러, 복사(고른 글자)·붙여넣기. 두 번 클릭하면 낱말이나 경로를, 세 번 클릭하면 줄을 고른다. 오른쪽 클릭하면 복사·붙여넣기·찾기 메뉴가 뜬다. 스택 트레이스와 컴파일·JSP·매퍼 오류에 적힌 파일을 `Ctrl+클릭`하면 그 줄을 연다(디버그 출력 창에서도 같다. 디버그 출력의 오른쪽 클릭 메뉴에는 복사·찾기·출력 지우기가 있다). `Ctrl+F`로 지난 출력까지 찾는다(`Enter` 위로, `Shift+Enter` 아래로. vim·less 안에서는 그 프로그램이 받는다). 그 밖에 터미널에 포커스가 있으면 셸이 쓰는 Ctrl+글자(Ctrl+D·Ctrl+L 등)는 셸로 간다.
-- 단축키(`보기 > 단축키 목록`): 기본(VS Code식)과 Eclipse 배치를 settings.toml의 `keymap = "eclipse"`로 고르고, `[keys]`에 명령마다 키를 적어 바꾼다(예: `"edit.deleteLine" = "Ctrl+D"`). 목록 창에서 지금 키와 겹침을 본다. 줄 지우기·줄 복제·줄로 가기도 있다.
+- 단축키(`보기 > 단축키 목록`): 기본(VS Code식)과 Eclipse 배치를 settings.toml의 `keymap = "eclipse"`로 고르고, `[keys]`에 명령마다 키를 적어 바꾼다(예: `"edit.deleteLine" = "Ctrl+D"`). 목록 창에서 지금 키와 겹침을 본다. 줄 지우기·줄 복제·줄 합치기·줄로 가기도 있다.
 - 에이전트(`도구 > 에이전트`, ACP): 코딩 에이전트(Gemini CLI·Claude Code, settings.toml의 `[[agent]]`로 다른 ACP 에이전트)를 프로젝트 폴더에서 띄워 창에서 대화한다. 권한 요청은 단추로 답하고, 에이전트가 Ferrite에 파일 쓰기를 맡기면 diff를 보고 [받기]를 눌러야 버퍼에 적용한다(저장은 직접). 파일 읽기에는 저장 안 한 버퍼로 답한다. Claude Code는 편집 diff를 권한 요청에 붙여 보이고, 허락하면 디스크에 직접 쓴다(열린 문서는 다시 읽는다). 에이전트가 주는 고르기 설정(권한 모드·모델 등)은 창 위에서 바꾸고, settings.toml의 `agent_mode`(예: `"default"`, 고치기 전에 묻는 모드)로 세션을 열 때의 모드를 정한다. 비우면 에이전트 설정을 따르고, Claude Code 설정의 권한 모드가 `auto`·`acceptEdits`면 묻지 않고 고친다. Ferrite는 에이전트를 설치하거나 로그인하지 않는다.
 - AI 에이전트 연결(`도구 > AI 에이전트 연결(MCP)…`): 켜면 이 PC(127.0.0.1)에서 MCP 서버로 듣고, 토큰을 아는 코딩 에이전트(Claude Code 등)가 열린 파일(저장하지 않은 내용 포함)·활성 에디터·진단·디버거 상태를 읽는다. 파일은 바꾸지 않는다. 에이전트에 넣을 명령과 JSON 설정을 창에서 복사하며, settings.toml의 `mcp_server = true`면 앱을 켤 때 함께 켠다.
 - EditorConfig: 프로젝트의 `.editorconfig`(들여쓰기·탭 폭·줄바꿈·끝 공백·마지막 줄바꿈)를 따른다. 줄바꿈과 끝 공백은 저장할 때 맞춘다. `charset`은 따르지 않고 CP949 감지·보존을 지금대로 둔다.
@@ -125,6 +125,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 실행 취소 / 다시 실행 | `Ctrl+Z` / `Ctrl+Y`, `Ctrl+Shift+Z` |
 | 줄 주석 토글 | `Ctrl+/` |
 | 줄 위·아래로 이동 | `Alt+↑` / `Alt+↓` |
+| 줄 합치기 | `Ctrl+Shift+J`. 아래 줄을, 여러 줄을 골랐으면 고른 줄 모두를 한 줄로 |
 | 들여쓰기 / 내어쓰기 | `Tab` / `Shift+Tab` |
 | 단어 단위 이동·삭제 | `Ctrl+←/→`, `Ctrl+Backspace` (macOS는 `Option`) |
 | 자동완성 열기 | `Ctrl+Space` (macOS도 Ctrl) |
