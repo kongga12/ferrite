@@ -104,6 +104,9 @@ const INLAY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// java-debug를 싣는 언어 서버.
 const JDTLS: &str = "jdtls";
+
+/// 되돌릴 선택 넓히기가 없을 때의 안내.
+const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
 /// Ferrite에 든 egov 언어 서버.
 const EGOV: &str = "ferrite-egov";
 
@@ -1973,14 +1976,19 @@ impl FerriteApp {
                     syntax.update(&mut doc.buffer);
                 }
                 let syntax = doc.syntax.as_ref();
-                doc.buffer.grow_selections(|b, r| expand(b, syntax, r));
+                // 이제는 되돌릴 것이 있으므로 앞서 띄운 안내를 지운다.
+                if doc.buffer.grow_selections(|b, r| expand(b, syntax, r))
+                    && self.status == NOTHING_TO_SHRINK
+                {
+                    self.status.clear();
+                }
             }
             Command::ShrinkSelection => {
                 let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
                     return;
                 };
                 if !doc.buffer.shrink_selections() {
-                    self.status = "되돌릴 넓힌 선택이 없습니다".into();
+                    self.status = NOTHING_TO_SHRINK.into();
                 }
             }
             Command::ToggleBookmark | Command::NextBookmark | Command::PrevBookmark => {
@@ -2337,7 +2345,7 @@ impl FerriteApp {
                                 for (command, shortcuts, clashes) in keys.rows() {
                                     let text = shortcuts
                                         .iter()
-                                        .map(|s| ctx.format_shortcut(s))
+                                        .map(|s| crate::keymap::shown(ctx, s))
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     let shown = [command.label(), command.id(), text.as_str()]
@@ -10292,7 +10300,10 @@ mod tests {
         }
         assert_eq!(harness.state().docs[0].buffer.selection().head, 22);
         press(&mut harness, Command::ShrinkSelection);
-        assert_eq!(harness.state().status, "되돌릴 넓힌 선택이 없습니다");
+        assert_eq!(harness.state().status, NOTHING_TO_SHRINK);
+        press(&mut harness, Command::ExpandSelection);
+        assert_eq!(harness.state().status, "");
+        press(&mut harness, Command::ShrinkSelection);
         // 다른 곳에 포커스가 있으면 듣지 않는다.
         harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
         harness.run_ok();
