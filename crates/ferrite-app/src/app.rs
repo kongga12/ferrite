@@ -13482,12 +13482,27 @@ third"
         harness.hover_at(to);
         press(&harness, to, egui::PointerButton::Primary, false);
         harness.run_ok();
-        let selected = harness
-            .ctx
-            .with_plugin(|p: &mut egui::text_selection::LabelSelectionState| p.has_selection());
-        assert_eq!(selected, Some(true));
+        assert!(harness.state().debugger.selected().is_some());
+        // 키로 고르면 화면이 따라간다.
+        let top = |h: &Harness<'_, FerriteApp>| {
+            let painted = painted(h);
+            let (_, pos, _) = painted.iter().find(|(t, ..)| t.contains("199 줄")).unwrap();
+            pos.y
+        };
+        let before = top(&harness);
+        key(&mut harness, Modifiers::CTRL | Modifiers::SHIFT, Key::End);
+        assert!(top(&harness) < before - 100.0);
+        key(&mut harness, Modifiers::CTRL, Key::End);
+        key(&mut harness, Modifiers::NONE, Key::ArrowLeft);
+        key(&mut harness, Modifiers::NONE, Key::ArrowLeft);
+        key(&mut harness, Modifiers::SHIFT, Key::ArrowLeft);
+        // 고른 글자를 검색어로 가져온다.
         key(&mut harness, Modifiers::COMMAND, Key::F);
-        key(&mut harness, Modifiers::NONE, Key::End);
+        assert_eq!(found(&harness), Some((" ".into(), 199)));
+        key(&mut harness, Modifiers::COMMAND, Key::A);
+        find(&mut harness, "오류");
+        key(&mut harness, Modifiers::NONE, Key::Enter);
+        assert_eq!(found(&harness), Some(("오류".into(), 20)));
         // 검색어를 더 치면 그 자리에 머물고, 끝에 닿으면 반대쪽으로 간다.
         find(&mut harness, " ");
         assert_eq!(found(&harness), Some(("오류 ".into(), 20)));
@@ -13510,6 +13525,125 @@ third"
         // 닫으면 표시가 사라지고, 다시 열 수 있다.
         key(&mut harness, Modifiers::NONE, Key::Escape);
         assert!(!harness.state().debugger.finding());
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(harness.state().debugger.finding());
+        assert!(harness.state().find.is_none());
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 디버그_출력을_오른쪽_클릭해_복사하고_찾고_지운다() {
+        const LOG: &str = "one two\nthree two\n";
+        let (mut harness, dir) = open_text("console-menu", "a.txt", "본문\n");
+        let app = harness.state_mut();
+        app.debugger.push_console(LOG);
+        dock::show(&mut app.layout, Pane::DebugConsole);
+        harness.run_ok();
+        let selected = |h: &Harness<'_, FerriteApp>| {
+            let selected = h.state().debugger.selected();
+            selected.unwrap_or_default().to_owned()
+        };
+        let key = |h: &mut Harness<'_, FerriteApp>, modifiers, key| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_ok();
+        };
+        let copied = |h: &Harness<'_, FerriteApp>, text: &str| {
+            let commands = &h.output().platform_output.commands;
+            commands.contains(&egui::OutputCommand::CopyText(text.into()))
+        };
+        let disabled = |h: &Harness<'_, FerriteApp>, item: &str| {
+            let item = h.get_by_label_contains(item);
+            item.accesskit_node().is_disabled()
+        };
+        // 첫 줄의 `two`를 끌어 고른다.
+        let select = |h: &mut Harness<'_, FerriteApp>| {
+            let (from, to) = (char_pos(h, LOG, 4), char_pos(h, LOG, 7));
+            h.hover_at(from);
+            press(h, from, egui::PointerButton::Primary, true);
+            h.hover_at(to);
+            press(h, to, egui::PointerButton::Primary, false);
+            h.run_ok();
+            assert_eq!(selected(h), "two");
+        };
+
+        // 다른 자리를 오른쪽 클릭해도 고른 것은 그대로고, 복사한 뒤에도 남는다.
+        select(&mut harness);
+        right_click_on(&mut harness, LOG, 1);
+        assert_eq!(selected(&harness), "two");
+        harness.get_by_label_contains("복사").click();
+        harness.step();
+        assert!(copied(&harness, "two"));
+        harness.run_ok();
+        assert_eq!(selected(&harness), "two");
+
+        // 메뉴를 닫으면 키는 출력으로 온다. 잇달아 눌러도 포커스가 넘어가지 않는다.
+        harness.event(egui::Event::Copy);
+        harness.step();
+        assert!(copied(&harness, "two"));
+        key(&mut harness, Modifiers::SHIFT, Key::ArrowRight);
+        key(&mut harness, Modifiers::SHIFT, Key::ArrowRight);
+        assert_eq!(selected(&harness), "two\nt");
+        key(&mut harness, Modifiers::COMMAND, Key::A);
+        assert_eq!(selected(&harness), LOG);
+        // 여러 줄은 검색어로 가져오지 않는다.
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(harness.state().debugger.finding());
+        assert!(harness.query_by_label("결과 없음").is_none());
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+
+        // 창 밖에서 놓아도 이어서 복사할 수 있다.
+        harness.ctx.memory_mut(|m| m.request_focus(egui::Id::NULL));
+        let (from, out) = (char_pos(&harness, LOG, 4), egui::pos2(5.0, 5.0));
+        harness.hover_at(from);
+        press(&harness, from, egui::PointerButton::Primary, true);
+        harness.hover_at(out);
+        press(&harness, out, egui::PointerButton::Primary, false);
+        harness.run_ok();
+        assert_eq!(selected(&harness), "one ");
+        harness.event(egui::Event::Copy);
+        harness.step();
+        assert!(copied(&harness, "one "));
+
+        // 고른 글자를 찾는다. 찾기 칸에서 친 키는 출력에 먹지 않는다.
+        select(&mut harness);
+        right_click_on(&mut harness, LOG, 1);
+        harness.get_by_label_contains("찾기").click();
+        harness.run_ok();
+        assert_eq!(harness.state().debugger.found(), Some(("two", 0)));
+        assert!(harness.query_by_label("1/2").is_some());
+        // 같은 글자를 다시 골라 찾아도 그 자리에서 센다.
+        key(&mut harness, Modifiers::NONE, Key::Enter);
+        assert!(harness.query_by_label("2/2").is_some());
+        select(&mut harness);
+        right_click_on(&mut harness, LOG, 1);
+        harness.get_by_label_contains("찾기").click();
+        harness.run_ok();
+        assert!(harness.query_by_label("1/2").is_some());
+        key(&mut harness, Modifiers::COMMAND, Key::A);
+        assert_eq!(selected(&harness), "two");
+        harness.event(egui::Event::Text("three".into()));
+        harness.run_ok();
+        assert!(harness.query_by_label("1/1").is_some());
+        key(&mut harness, Modifiers::COMMAND, Key::F);
+        assert!(
+            harness.query_by_label("1/1").is_some(),
+            "치던 검색어 그대로"
+        );
+
+        // 지우면 찾기 줄도 닫힌다. 빈 출력에서도 메뉴는 뜬다.
+        right_click_on(&mut harness, LOG, 1);
+        let below = harness.get_by_label("식").rect().left_bottom() + egui::vec2(30.0, 60.0);
+        harness.get_by_label_contains("출력 지우기").click();
+        harness.run_ok();
+        assert_eq!(harness.state().debugger.console(), "");
+        assert!(!harness.state().debugger.finding());
+        assert_eq!(selected(&harness), "");
+        right_click(&mut harness, below);
+        assert!(disabled(&harness, "복사") && disabled(&harness, "출력 지우기"));
+        // Esc로 닫아도 이 창에 남아, Ctrl+F가 이 창의 찾기다.
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+        assert!(harness.query_by_label_contains("출력 지우기").is_none());
         key(&mut harness, Modifiers::COMMAND, Key::F);
         assert!(harness.state().debugger.finding());
         assert!(harness.state().find.is_none());
