@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use eframe::egui::text_selection::{TextCursorState, accesskit_text, text_cursor_state, visuals};
 use ferrite_core::console_link;
 use ferrite_core::debug_config::{self, CustomAdapter, DebugConfig};
 use ferrite_core::search;
@@ -30,7 +31,7 @@ use ferrite_dap::{
 use ferrite_term::Step as FindStep;
 use serde_json::{Value, json};
 
-use crate::terminal_ui::{FIND, Find, Matches};
+use crate::terminal_ui::{COPY, FIND, Find, Matches};
 
 /// 디버그 출력 창에 남길 최대 글자 수(넘으면 앞에서 버린다).
 // ponytail: 문자열 하나에 이어 붙인다. 출력이 아주 많으면 줄 단위 가상 스크롤로 바꾼다.
@@ -457,6 +458,8 @@ pub struct Debugger {
     /// 어댑터가 확인한 중단점(파일별, 보낸 순서).
     states: HashMap<PathBuf, Vec<BreakpointState>>,
     console: String,
+    /// 디버그 출력에서 고른 글자.
+    picked: TextCursorState,
     /// 디버그 출력에서 찾기.
     find: Option<Find>,
     /// 찾은 것 가운데 지금 자리(`console`의 바이트).
@@ -982,7 +985,13 @@ impl Debugger {
             while !self.console.is_char_boundary(cut) {
                 cut += 1;
             }
-            self.console.drain(..cut);
+            let chars = self.console.drain(..cut).count();
+            self.picked
+                .set_char_range(self.picked.char_range().map(|mut range| {
+                    range.primary -= chars;
+                    range.secondary -= chars;
+                    range
+                }));
             self.found = self
                 .found
                 .take()
@@ -2315,12 +2324,21 @@ impl Debugger {
         }
         let mut reveal = None;
         self.find_ui(ui, area, &output, typing, &mut reveal);
+        let focused = output.has_focus();
+        if focused {
+            // 화살표로 고르는 동안 포커스가 옆 위젯으로 넘어가지 않게 한다.
+            let filter = egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            };
+            ui.memory_mut(|m| m.set_focus_lock_filter(output.id, filter));
+        }
         egui::ScrollArea::vertical()
             .id_salt("debug_console")
             .auto_shrink(false)
             .stick_to_bottom(true)
-            .show(ui, |ui| {
-                // 누른 글자를 찾으려고 글 배치를 먼저 해 둔다(레이블은 받은 배치를 그대로 쓴다).
+            .show_viewport(ui, |ui, viewport| {
                 let galley = egui::WidgetText::from(egui::RichText::new(&self.console).monospace())
                     .into_galley(
                         ui,
@@ -2329,7 +2347,16 @@ impl Debugger {
                         egui::TextStyle::Monospace,
                     );
                 let marks = ui.painter().add(egui::Shape::Noop);
-                let response = ui.add(egui::Label::new(galley.clone()));
+                // 글이 짧아도 빈 자리까지 눌러 고르고 메뉴를 띄울 수 있게 보이는 만큼 채운다.
+                let size = galley
+                    .size()
+                    .max(egui::vec2(ui.available_width(), viewport.height()));
+                let (_, response) =
+                    ui.allocate_exact_size(size, egui::Sense::CLICK | egui::Sense::DRAG);
+                self.pick_ui(ui, &response, &galley, focused);
+                if response.drag_stopped() || self.menu_ui(ui, &response) {
+                    output.request_focus();
+                }
                 if let Some(find) = &self.find {
                     let origin = response.rect.min.to_vec2();
                     let clip = ui.clip_rect().translate(-origin);
@@ -2374,6 +2401,117 @@ impl Debugger {
             .inner
     }
 
+    /// 출력을 그리고, 끌거나 눌러 고른다. egui의 레이블은 오른쪽 단추를 눌러도 고른 것을 풀고, 고른 글자를 알려
+    /// 주지 않아 메뉴를 붙일 수 없다.
+    fn pick_ui(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        galley: &std::sync::Arc<egui::Galley>,
+        focused: bool,
+    ) {
+        use egui::PointerButton::Primary;
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, galley.text())
+        });
+        if response.hovered() {
+            ui.set_cursor_icon(egui::CursorIcon::Text);
+        }
+        let origin = response.rect.min;
+        let before = self.picked.range(galley);
+        if ui.input(|i| i.pointer.button_down(Primary) || i.pointer.button_released(Primary))
+            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+        {
+            let at = galley.cursor_from_pos(pointer - origin);
+            self.picked
+                .pointer_interaction(ui, response, at, galley, response.dragged());
+        }
+        if focused && let Some(mut range) = self.picked.range(galley) {
+            let os = ui.ctx().os();
+            let events = ui.input(|i| i.events.clone());
+            for event in &events {
+                if range.on_event(os, event, galley, response.id) {
+                    self.picked.set_char_range(Some(range));
+                }
+            }
+            if events.contains(&egui::Event::Copy)
+                && let Some(text) = self.selected()
+            {
+                ui.copy_text(text.to_owned());
+            }
+        }
+        let range = self.picked.range(galley);
+        let mut painted = galley.clone();
+        if let Some(range) = range {
+            if before.map(|b| b.primary) != Some(range.primary) {
+                let cursor = galley.pos_from_cursor(range.primary);
+                ui.scroll_to_rect(cursor.translate(origin.to_vec2()), None);
+            }
+            visuals::paint_text_selection(&mut painted, ui.visuals(), &range, None);
+        }
+        ui.painter()
+            .galley(origin, painted, ui.visuals().text_color());
+        let transform = egui::emath::TSTransform::from_translation(origin.to_vec2());
+        accesskit_text::update_accesskit_for_text_widget(
+            ui.ctx(),
+            response.id,
+            range,
+            transform,
+            galley,
+        );
+    }
+
+    /// 출력을 오른쪽 클릭한 메뉴. 항목을 누르거나 `Esc`로 닫아 출력에 포커스를 돌려줘야 하면 true.
+    fn menu_ui(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
+        let (mut copy, mut find, mut clear) = (false, false, false);
+        let menu = response.context_menu(|ui| {
+            let item = |ui: &mut egui::Ui, enabled, label, key: Option<&egui::KeyboardShortcut>| {
+                let key = key.map_or_else(String::new, |key| ui.ctx().format_shortcut(key));
+                let button = egui::Button::new(label).shortcut_text(key);
+                ui.add_enabled(enabled, button).clicked()
+            };
+            copy = item(ui, self.selected().is_some(), "복사", Some(&COPY));
+            find = item(ui, true, "찾기", Some(&FIND));
+            ui.separator();
+            clear = item(ui, !self.console.is_empty(), "출력 지우기", None);
+        });
+        if copy && let Some(text) = self.selected() {
+            ui.copy_text(text.to_owned());
+        }
+        if find {
+            self.open_find(true);
+            ui.ctx().request_repaint();
+        }
+        if clear {
+            self.console.clear();
+            self.picked = TextCursorState::default();
+            self.find = None;
+            self.found = None;
+        }
+        let escape = menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        copy || find || clear || escape
+    }
+
+    /// 디버그 출력에서 고른 글자.
+    pub fn selected(&self) -> Option<&str> {
+        let range = self.picked.char_range()?;
+        Some(range.slice_str(&self.console)).filter(|text| !text.is_empty())
+    }
+
+    /// 찾기 줄을 연다. `fill`이면 끌어서 고른 글자가 한 줄일 때 그것을 찾는다.
+    fn open_find(&mut self, fill: bool) {
+        let picked = self.selected().filter(|text| fill && !text.contains('\n'));
+        let picked = picked.map(str::to_owned);
+        let find = self.find.get_or_insert_default();
+        find.focus = true;
+        if let (Some(text), Some(range)) = (picked, self.picked.char_range()) {
+            let first = range.sorted_cursors()[0].index;
+            let start = text_cursor_state::byte_index_from_char_index(&self.console, first).0;
+            self.found = Some(start..start + text.len());
+            find.fill(text);
+        }
+    }
+
     /// 디버그 출력의 찾기 줄. 옮긴 자리를 보여야 하면 `reveal`에 찾기 줄이 가린 윗줄 수를 둔다.
     fn find_ui(
         &mut self,
@@ -2385,17 +2523,9 @@ impl Debugger {
     ) {
         let field = output.id.with("find");
         let typing = typing || self.find.is_some() && ui.memory(|m| m.has_focus(field));
-        if typing && !ui.input(|i| i.pointer.any_down()) {
-            // 출력을 눌러 둔 레이블은 포커스가 없어도 Ctrl+A·화살표를 함께 받아 화면을 옮긴다.
-            // 누르는 동안은 두어야 한다. 출력을 끌기 시작하는 프레임에는 아직 입력칸에 포커스가 있다.
-            ui.ctx()
-                .with_plugin(|p: &mut egui::text_selection::LabelSelectionState| {
-                    p.clear_selection();
-                });
-        }
         self.takes_find = typing || output.has_focus();
         if self.takes_find && ui.input_mut(|i| i.consume_shortcut(&FIND)) {
-            self.find.get_or_insert_default().focus = true;
+            self.open_find(output.has_focus());
         }
         let Some(find) = &mut self.find else {
             return;
@@ -2922,10 +3052,15 @@ mod tests {
         debugger.push_console("첫 줄\n둘째 줄\n");
         let at = debugger.console.find("둘째").unwrap();
         debugger.found = Some(at..at + "둘째".len());
+        let pick = |from: usize| egui::text::CCursor::new(from);
+        debugger.picked = egui::text_selection::CCursorRange::two(pick(4), pick(6)).into();
+        assert_eq!(debugger.selected(), Some("둘째"));
         debugger.push_console(&"x".repeat(CONSOLE_LIMIT + at - debugger.console.len()));
         assert_eq!(debugger.found(), Some(("둘째", 0)));
+        assert_eq!(debugger.selected(), Some("둘째"));
         debugger.push_console("넘친다");
         assert_eq!(debugger.found(), None);
+        assert_eq!(debugger.selected(), None);
     }
 
     #[test]

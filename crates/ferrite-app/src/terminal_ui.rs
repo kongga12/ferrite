@@ -24,7 +24,7 @@ const SETTLE: f64 = 0.1;
 /// 터미널과 디버그 출력에서 찾기를 여는 키. 셸이 쓰는 다른 Ctrl+글자와 달리 터미널 창이 먼저 받는다.
 pub const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 /// 메뉴에 적는 키. 누르면 운영체제의 복사·붙여넣기 이벤트로 온다.
-const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+pub const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
 const PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
 
 struct Tab {
@@ -342,7 +342,7 @@ impl TerminalPanel {
                 && let Some(text) = tab.terminal.selection_text()
                 && !text.contains('\n')
             {
-                find.query.pattern = text;
+                find.fill(text);
             }
             find.focus = true;
         }
@@ -443,6 +443,12 @@ impl TerminalPanel {
 }
 
 impl Find {
+    /// 고른 글자를 검색어로 넣는다. 같은 검색어여도 다시 찾는다.
+    pub fn fill(&mut self, text: String) {
+        self.query.pattern = text;
+        self.searched = SearchQuery::default();
+    }
+
     /// 찾기 줄을 화면 오른쪽 위에 띄운다. 자리를 따로 내면 터미널 높이가 바뀌어 셸이 화면을 다시 그린다. 닫으면 true.
     ///
     /// `search`는 찾아서 그리로 옮기고 (몇 번째, 모두 몇 개)를 돌려준다. 검색어를 지우면 `None`을 받는다. 마지막
