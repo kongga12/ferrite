@@ -663,6 +663,15 @@ impl Keymap {
                 errors.push(format!("[keys] 모르는 명령입니다: \"{id}\""));
             }
         }
+        // 직접 정한 키가 다른 명령의 기본 키와 같으면 기본 키를 뺀다. 직접 정한 것끼리 같으면 둘 다 두어 목록에 겹침으로
+        // 보인다.
+        let mine = |c: Command| overrides.contains_key(c.id());
+        let own: Vec<KeyboardShortcut> = bindings
+            .iter()
+            .filter(|(c, _)| mine(*c))
+            .map(|(_, s)| *s)
+            .collect();
+        bindings.retain(|(c, s)| mine(*c) || !own.contains(s));
         // 정렬은 안정적이라 같은 무게에서는 표 순서가 남는다.
         bindings.sort_by_key(|(_, s)| std::cmp::Reverse(weight(s)));
         Keymap {
@@ -881,12 +890,22 @@ mod tests {
         let at = |c| order.iter().position(|x| *x == c).unwrap();
         assert!(at(Command::DebugStop) < at(Command::Debug));
         assert!(at(Command::FindInFiles) < at(Command::Find));
-        // 같은 키를 두 명령에 주면 목록에 겹침으로 보인다.
-        let clash = BTreeMap::from([("edit.gotoLine".to_owned(), Keys::One("Ctrl+S".into()))]);
-        let keymap = Keymap::new(settings::Keymap::Default, &clash);
+        // 직접 정한 키가 기본 키와 같으면 직접 정한 쪽만 남는다.
+        let mut mine = BTreeMap::from([("edit.sortLines".to_owned(), Keys::One("F11".into()))]);
+        let keymap = Keymap::new(settings::Keymap::Eclipse, &mine);
+        let keys = |c| keymap.keys(c).copied().collect::<Vec<_>>();
+        assert_eq!(keys(Command::SortLines), [parse("F11").unwrap()]);
+        assert_eq!(
+            keys(Command::Debug),
+            [parse("F8").unwrap()],
+            "다른 키는 남는다"
+        );
+        // 직접 정한 두 명령의 키가 같으면 목록에 겹침으로 보인다.
+        mine.insert("file.save".to_owned(), Keys::One("F11".into()));
+        let keymap = Keymap::new(settings::Keymap::Default, &mine);
         let rows = keymap.rows();
         let save = rows.iter().find(|r| r.0 == Command::Save).unwrap();
-        assert_eq!(save.2, [Command::GotoLine]);
+        assert_eq!(save.2, [Command::SortLines]);
     }
 
     #[test]
