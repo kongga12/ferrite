@@ -23,6 +23,7 @@ pub enum Command {
     FindNext,
     FindPrevious,
     GotoLine,
+    JumpToBracket,
     ToggleBookmark,
     NextBookmark,
     PrevBookmark,
@@ -194,6 +195,13 @@ const TABLE: &[Row] = &[
         "줄로 가기",
         &["Ctrl+G"],
         &["Ctrl+L"],
+    ),
+    (
+        Command::JumpToBracket,
+        "edit.jumpToBracket",
+        "짝 괄호로 이동",
+        &["Ctrl+Shift+\\"],
+        &["Ctrl+Shift+P"],
     ),
     (
         Command::ToggleBookmark,
@@ -543,6 +551,7 @@ impl Command {
         matches!(
             self,
             Command::GotoLine
+                | Command::JumpToBracket
                 | Command::ToggleBookmark
                 | Command::NextBookmark
                 | Command::PrevBookmark
@@ -725,6 +734,24 @@ fn take(input: &mut egui::InputState, shortcut: &KeyboardShortcut) -> bool {
         input.events.remove(at + 1);
     }
     input.consume_shortcut(shortcut)
+        || shifted(shortcut)
+            .is_some_and(|key| take(input, &KeyboardShortcut::new(shortcut.modifiers, key)))
+}
+
+/// Shift와 함께 누르면 다른 기호가 되는 키의 그 기호. 실제 키보드의 `Ctrl+Shift+[`는 egui에 `{`로 온다.
+fn shifted(shortcut: &KeyboardShortcut) -> Option<Key> {
+    if !shortcut.modifiers.shift {
+        return None;
+    }
+    Some(match shortcut.logical_key {
+        Key::OpenBracket => Key::OpenCurlyBracket,
+        Key::CloseBracket => Key::CloseCurlyBracket,
+        Key::Backslash => Key::Pipe,
+        Key::Slash => Key::Questionmark,
+        Key::Semicolon => Key::Colon,
+        Key::Equals => Key::Plus,
+        _ => return None,
+    })
 }
 
 /// 화면에 보일 키 글. egui는 macOS 밖에서 기호 키를 이름(`Ctrl+Shift+OpenBracket`)으로 적으므로 설정에 적는

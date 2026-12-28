@@ -319,7 +319,10 @@ impl Buffer {
         if !self.selection.is_empty() {
             return None;
         }
-        let head = self.selection.head;
+        self.pair_beside(self.selection.head, pairs)
+    }
+
+    fn pair_beside(&self, head: usize, pairs: &[(char, char)]) -> Option<(usize, usize)> {
         let at = |pos: usize| (pos < self.rope.len_chars()).then(|| self.rope.char(pos));
         [Some(head), head.checked_sub(1)]
             .into_iter()
@@ -330,6 +333,53 @@ impl Buffer {
                 self.bracket_match(pos, open, close, c == open)
                     .map(|m| (pos, m))
             })
+    }
+
+    /// `range`를 감싸는 가장 안쪽 괄호 짝의 문자 위치.
+    pub(crate) fn enclosing_pair(
+        &self,
+        range: &Range<usize>,
+        open: char,
+        close: char,
+    ) -> Option<(usize, usize)> {
+        let mut from = range.start;
+        while let Some(start) = self.bracket_match(from, open, close, false) {
+            from = start;
+            if let Some(end) = self.bracket_match(start, open, close, true)
+                && end >= range.end
+            {
+                return Some((start, end));
+            }
+        }
+        None
+    }
+
+    /// 커서마다 옆 괄호의 짝 앞으로 옮긴다. 옆에 없으면 감싸는 가장 안쪽 여는 괄호로 간다(한 번 더 부르면 그 짝으로).
+    /// 옮긴 커서가 없으면 false.
+    pub fn jump_to_bracket(&mut self, pairs: &[(char, char)]) -> bool {
+        let before: Vec<Selection> = self.selections().collect();
+        let mut after = before.iter().map(|s| {
+            let beside = self.pair_beside(s.head, pairs).map(|(_, to)| to);
+            let to = beside.or_else(|| {
+                let around = |&(o, c)| self.enclosing_pair(&(s.head..s.head), o, c);
+                pairs.iter().filter_map(around).map(|(open, _)| open).max()
+            });
+            to.map_or(*s, |to| Selection {
+                anchor: to,
+                head: to,
+            })
+        });
+        let primary = after.next().unwrap_or_default();
+        let extra: Vec<Selection> = after.collect();
+        if primary == before[0] && extra == before[1..] {
+            return false;
+        }
+        self.selection = primary;
+        self.extra = extra;
+        self.merge_cursors();
+        self.preferred_col = None;
+        self.last_edit = None;
+        true
     }
 
     pub(crate) fn bracket_match(
@@ -1708,6 +1758,46 @@ mod tests {
         assert_eq!(buf(text, 1, 2).bracket_pair(&pairs), None);
         assert_eq!(buf("[a]", 0, 0).bracket_pair(&pairs), None);
         assert_eq!(buf("", 0, 0).bracket_pair(&pairs), None);
+    }
+
+    #[test]
+    fn 짝_괄호로_옮긴다() {
+        let pairs = [('(', ')'), ('{', '}')];
+        let text = "f(a, (b)) { x }";
+        let jump = |anchor, head| {
+            let mut b = buf(text, anchor, head);
+            let moved = b.jump_to_bracket(&pairs);
+            assert!(!moved || b.selection().is_empty());
+            moved.then(|| b.selection().head)
+        };
+        // 옆 괄호의 짝으로, 다시 부르면 돌아온다. 닫는 괄호 바로 뒤도 옆이다.
+        assert_eq!(
+            (jump(1, 1), jump(8, 8), jump(9, 9)),
+            (Some(8), Some(1), Some(1))
+        );
+        // 옆이 아니면 종류를 가리지 않고 가장 안쪽 여는 괄호로
+        assert_eq!((jump(3, 3), jump(12, 12)), (Some(1), Some(10)));
+        let mut b = buf("{ (a b) }", 4, 4);
+        assert!(b.jump_to_bracket(&pairs));
+        assert_eq!(b.selection().head, 2);
+        // 고른 것은 풀고 커서 쪽에서 옮긴다.
+        assert_eq!(jump(10, 15), Some(10));
+        // 감싸는 괄호가 없으면 그대로
+        assert_eq!((jump(0, 0), jump(0, 1).is_some()), (None, true));
+        let mut b = buf("(a", 2, 0);
+        assert!(!b.jump_to_bracket(&pairs));
+        assert_eq!(b.selection().range(), 0..2);
+        // 커서마다 옮기고, 같은 자리에 모이면 합친다. 갈 곳이 없는 커서는 남는다.
+        let mut b = buf("(a) (b) c", 1, 1);
+        b.extra = [5, 9].map(|p| Selection { anchor: p, head: p }).to_vec();
+        assert!(b.jump_to_bracket(&pairs));
+        let mut heads: Vec<usize> = b.selections().map(|s| s.head).collect();
+        heads.sort_unstable();
+        assert_eq!(heads, [2, 6, 9]);
+        let mut b = buf("(a, b)", 2, 2);
+        b.extra = vec![Selection { anchor: 4, head: 4 }];
+        assert!(b.jump_to_bracket(&pairs) && b.extra_selections().is_empty());
+        assert_eq!(b.selection().head, 0);
     }
 
     fn buf(text: &str, anchor: usize, head: usize) -> Buffer {
