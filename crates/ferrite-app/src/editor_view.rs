@@ -9,7 +9,7 @@ use eframe::egui::{
     Stroke, TextFormat, Vec2,
     text::{CCursor, Galley, LayoutJob},
 };
-use ferrite_core::buffer::{Buffer, Indent, Selection};
+use ferrite_core::buffer::{Buffer, Indent, Selection, is_hidden_space};
 use ferrite_core::fold::{Folded, fold_ends};
 use ferrite_core::git::LineChange;
 use ferrite_lsp::features::InlayHint;
@@ -1014,12 +1014,6 @@ fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
     if points.len() >= 2 {
         painter.add(egui::Shape::line(points, Stroke::new(1.0, color)));
     }
-}
-
-/// 보통 빈칸처럼 보이거나 아예 보이지 않지만 컴파일러는 다른 글자로 읽는 것. 웹이나 문서에서 붙여 넣은 코드에
-/// 섞인다: 줄바꿈 없는 빈칸(U+00A0), 전각 빈칸(U+3000), 폭 없는 빈칸(U+200B) 등.
-fn is_hidden_space(ch: char) -> bool {
-    (ch.is_whitespace() && !ch.is_ascii()) || matches!(ch, '\u{200b}' | '\u{2060}' | '\u{feff}')
 }
 
 #[expect(clippy::too_many_arguments)]

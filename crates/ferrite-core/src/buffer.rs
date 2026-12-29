@@ -135,6 +135,12 @@ pub struct Buffer {
     grown: Vec<(u64, Vec<Selection>, Vec<Selection>)>,
 }
 
+/// 보통 빈칸처럼 보이거나 아예 보이지 않지만 컴파일러는 다른 글자로 읽는 것. 웹이나 문서에서 붙여 넣은 코드에
+/// 섞인다: 줄바꿈 없는 빈칸(U+00A0), 전각 빈칸(U+3000), 폭 없는 빈칸(U+200B) 등.
+pub fn is_hidden_space(ch: char) -> bool {
+    (ch.is_whitespace() && !ch.is_ascii()) || matches!(ch, '\u{200b}' | '\u{2060}' | '\u{feff}')
+}
+
 impl Buffer {
     pub fn new(text: &str) -> Self {
         Self {
@@ -1364,6 +1370,29 @@ impl Buffer {
         true
     }
 
+    /// 고른 곳(없으면 글 전체)의 눈에 안 띄는 빈칸([`is_hidden_space`])을 보통 빈칸으로 바꾸고, 폭 없는 것은
+    /// 지운다. 고친 수를 돌려준다.
+    pub fn fix_hidden_spaces(&mut self, now: Instant) -> usize {
+        let picked: Vec<Range<usize>> = self
+            .selections()
+            .map(|s| s.range())
+            .filter(|r| !r.is_empty())
+            .collect();
+        let edits: Vec<(Range<usize>, String)> = (self.rope.chars().enumerate())
+            .filter(|(_, ch)| is_hidden_space(*ch))
+            .filter(|(i, _)| picked.is_empty() || picked.iter().any(|r| r.contains(i)))
+            .filter_map(|(i, ch)| match ch {
+                // 줄을 나누는 글자는 그대로 둔다. 빈칸으로 바꾸면 JavaScript에서 뒤 코드가 주석에 들어갈 수 있다.
+                '\u{85}' | '\u{2028}' | '\u{2029}' => None,
+                _ if ch.is_whitespace() => Some((i..i + 1, " ".to_owned())),
+                _ => Some((i..i + 1, String::new())),
+            })
+            .collect();
+        let fixed = edits.len();
+        self.replace_ranges(edits, now);
+        fixed
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(tx) = self.undo.pop() else {
             return false;
@@ -2142,6 +2171,28 @@ mod tests {
         let mut b = buf("clean\n", 0, 0);
         b.trim_trailing_whitespace(t0);
         assert!(!b.undo(), "고칠 것이 없으면 실행 취소 단위도 없다");
+    }
+
+    #[test]
+    fn 안_띄는_빈칸을_고친다() {
+        let t0 = Instant::now();
+        let text = "\u{a0}int\u{3000}a\u{200b}; \t\u{2009}b\u{2028}\n\u{feff}\u{2060}c";
+        let fixed = " int a; \t b\u{2028}\nc";
+        // 고른 곳이 없으면 글 전체. 커서(끝)는 글을 따라간다.
+        let end = text.chars().count();
+        let mut b = buf(text, end, end);
+        assert_eq!(b.fix_hidden_spaces(t0), 6);
+        assert_eq!(b.text(), fixed);
+        assert_eq!(b.selection().head, fixed.chars().count());
+        assert_eq!(b.fix_hidden_spaces(t0), 0);
+        assert!(b.undo());
+        assert_eq!(b.text(), text, "한 번에 되돌린다");
+        assert!(!b.undo(), "고칠 것이 없으면 실행 취소 단위도 없다");
+        // 고른 곳이 있으면 그 안만.
+        let mut b = buf("\u{3000}a\u{3000}b\u{3000}", 1, 4);
+        assert_eq!(b.fix_hidden_spaces(t0), 1);
+        assert_eq!(b.text(), "\u{3000}a b\u{3000}");
+        assert_eq!(b.selection(), Selection { anchor: 1, head: 4 });
     }
 
     #[test]

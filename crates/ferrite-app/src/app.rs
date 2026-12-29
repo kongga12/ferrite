@@ -109,6 +109,7 @@ const JDTLS: &str = "jdtls";
 const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
 const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
 const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
+const NO_HIDDEN_SPACES: &str = "고칠 빈칸이 없습니다";
 const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
@@ -2045,7 +2046,8 @@ impl FerriteApp {
             | Command::DuplicateDown
             | Command::DuplicateUp
             | Command::JoinLines
-            | Command::SortLines => {
+            | Command::SortLines
+            | Command::FixSpaces => {
                 let Some(i) = self.active else {
                     return;
                 };
@@ -2061,7 +2063,17 @@ impl FerriteApp {
                     Command::DuplicateDown => doc.buffer.duplicate_lines(true, now),
                     Command::DuplicateUp => doc.buffer.duplicate_lines(false, now),
                     Command::JoinLines => done = doc.buffer.join_lines(now),
-                    _ => (done, why) = (doc.buffer.sort_lines(now), NO_LINES_TO_SORT),
+                    Command::SortLines => {
+                        (done, why) = (doc.buffer.sort_lines(now), NO_LINES_TO_SORT)
+                    }
+                    _ => {
+                        let fixed = doc.buffer.fix_hidden_spaces(now);
+                        (done, why) = (fixed > 0, NO_HIDDEN_SPACES);
+                        // 고친 자리가 화면 밖이거나 표시를 꺼 두었으면 눈으로는 알 수 없다.
+                        if done {
+                            self.status = format!("눈에 안 띄는 빈칸 {fixed}개를 고쳤습니다");
+                        }
+                    }
                 }
                 doc.view.reveal_cursor();
                 self.notice_unless(done, why);
@@ -4177,6 +4189,7 @@ impl FerriteApp {
                         Command::DuplicateUp,
                         Command::JoinLines,
                         Command::SortLines,
+                        Command::FixSpaces,
                     ] {
                         let item = egui::Button::new(command.label())
                             .shortcut_text(self.keys.text(&ctx, command));
@@ -10500,6 +10513,24 @@ mod tests {
         }));
         toggle(&mut harness, "공백 문자 숨기기");
         assert_eq!(marks(&harness), []);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_안_띄는_빈칸을_고친다() {
+        let (mut harness, dir) = open_text("fix-spaces", "a.txt", "a\u{a0}b\u{200b}\n");
+        let fix = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("안 띄는 빈칸 고치기").click();
+            h.run_ok();
+            let app = h.state();
+            (app.docs[0].buffer.text(), app.status.clone())
+        };
+        let fixed = "눈에 안 띄는 빈칸 2개를 고쳤습니다";
+        assert_eq!(fix(&mut harness), ("a b\n".into(), fixed.into()));
+        assert_eq!(fix(&mut harness), ("a b\n".into(), NO_HIDDEN_SPACES.into()));
         drop(harness);
         remove_project(&dir);
     }

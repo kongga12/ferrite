@@ -128,6 +128,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 줄 위·아래로 이동 | `Alt+↑` / `Alt+↓` |
 | 줄 합치기 | `Ctrl+Shift+J`. 아래 줄을, 여러 줄을 골랐으면 고른 줄 모두를 한 줄로 |
 | 줄 정렬 | `편집 > 줄 정렬`. 고른 줄을 글자 순서로. 키는 `[keys]`의 `"edit.sortLines"`로 정한다 |
+| 안 띄는 빈칸 고치기 | `편집 > 안 띄는 빈칸 고치기`. 고른 곳(없으면 파일 전체)의 전각·줄바꿈 없는 빈칸을 보통 빈칸으로 바꾸고 폭 없는 빈칸은 지운다. 키는 `[keys]`의 `"edit.fixSpaces"` |
 | 들여쓰기 / 내어쓰기 | `Tab` / `Shift+Tab` |
 | 단어 단위 이동·삭제 | `Ctrl+←/→`, `Ctrl+Backspace` (macOS는 `Option`) |
 | 자동완성 열기 | `Ctrl+Space` (macOS도 Ctrl) |
