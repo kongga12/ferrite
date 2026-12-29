@@ -2086,6 +2086,7 @@ impl FerriteApp {
             }
             Command::SourceControl => self.git.toggle(),
             Command::Keys => self.keys_window = Some(String::new()),
+            Command::Whitespace => self.settings.show_whitespace ^= true,
             Command::Complete => self.request_at_cursor(LspRequest::Completion(None)),
             Command::Definition => self.request_at_cursor(LspRequest::Definition),
             Command::DefinitionBeside => self.definition_beside(),
@@ -4310,6 +4311,16 @@ impl FerriteApp {
                         ui.close();
                         self.toggle_split();
                     }
+                    let label = match self.settings.show_whitespace {
+                        true => "공백 문자 숨기기",
+                        false => "공백 문자 보이기",
+                    };
+                    let item = egui::Button::new(label)
+                        .shortcut_text(self.keys.text(&ctx, Command::Whitespace));
+                    if ui.add(item).clicked() {
+                        ui.close();
+                        self.run_command(&ctx, Command::Whitespace);
+                    }
                     if ui.button("창 배치 초기화").clicked() {
                         ui.close();
                         self.find_in_files.stop();
@@ -5652,6 +5663,7 @@ impl FerriteApp {
                 read_only: self.debugger.is_stored(&doc.path),
                 inlay_hints: doc.inlay_hints.as_ref(),
                 bookmarks: &bookmarks,
+                show_whitespace: self.settings.show_whitespace,
                 line_note: blame.as_ref().map(|(line, note)| (*line, note.as_str())),
             };
             let id = ui.make_persistent_id(&doc.path);
@@ -10411,6 +10423,83 @@ mod tests {
         assert_eq!(sort(&mut harness), none);
         harness.state_mut().docs[0].buffer.select_all();
         assert_eq!(sort(&mut harness), ("a=1\nb=2\n".to_owned(), String::new()));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_공백_문자를_보이고_숨긴다() {
+        let (mut harness, dir) = open_text("whitespace", "a.txt", "a b\n\t c\n가 \t\n");
+        // 그린 기호와 그 자리(줄, 줄 안의 x).
+        let marks = |h: &Harness<'_, FerriteApp>| {
+            let shapes = painted(h);
+            let lines: Vec<_> = ["a b", "  c", "가  "]
+                .iter()
+                .map(|line| shapes.iter().find(|(text, ..)| text == line).unwrap())
+                .collect();
+            let mut found = Vec::new();
+            for (row, (_, at, galley)) in lines.iter().enumerate() {
+                for (text, pos, mark) in shapes.iter().filter(|(t, ..)| t == "·" || t == "→") {
+                    if pos.y != at.y {
+                        continue;
+                    }
+                    // 기호의 가운데가 놓인 글자
+                    let x = pos.x + mark.size().x / 2.0 - at.x;
+                    let col = galley.cursor_from_pos(egui::vec2(x - 0.5, 1.0)).index.0;
+                    found.push((row, col, text.clone()));
+                }
+            }
+            found
+        };
+        let toggle = |h: &mut Harness<'_, FerriteApp>, label: &str| {
+            h.get_by_label("보기").click();
+            h.run_ok();
+            h.get_by_label_contains(label).click();
+            h.run_ok();
+        };
+        assert_eq!(marks(&harness), []);
+        toggle(&mut harness, "공백 문자 보이기");
+        let mark = |row, col, text: &str| (row, col, text.to_owned());
+        assert_eq!(
+            marks(&harness),
+            [
+                mark(0, 1, "·"),
+                mark(1, 0, "→"),
+                mark(1, 1, "·"),
+                mark(2, 1, "·"),
+                mark(2, 2, "→"),
+            ]
+        );
+        assert_eq!(harness.state().docs[0].buffer.text(), "a b\n\t c\n가 \t\n");
+        // 기호가 네모로 나오지 않게 글꼴에 있어야 한다.
+        let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+        assert!(harness.ctx.fonts_mut(|f| f.has_glyphs(&font, "·→")));
+        // 빈칸 앞에서 한글을 조합하면 점은 조합 글자 뒤로 밀린 빈칸에 있다.
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_ok();
+        harness.state_mut().docs[0].buffer.move_to(1, false);
+        harness.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "한".to_owned(),
+            active_range_chars: None,
+        }));
+        harness.run_ok();
+        let shapes = painted(&harness);
+        let (_, at, line) = shapes.iter().find(|(t, ..)| t == "a한 b").unwrap();
+        let (_, dot, mark) = shapes
+            .iter()
+            .find(|(t, pos, _)| t == "·" && pos.y == at.y)
+            .unwrap();
+        let x = |col| line.pos_from_cursor(egui::text::CCursor::new(col)).min.x + at.x;
+        let center = dot.x + mark.size().x / 2.0;
+        assert!(x(2) < center && center < x(3), "{center}");
+        harness.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        }));
+        toggle(&mut harness, "공백 문자 숨기기");
+        assert_eq!(marks(&harness), []);
         drop(harness);
         remove_project(&dir);
     }

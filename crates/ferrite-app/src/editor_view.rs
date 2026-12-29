@@ -246,6 +246,8 @@ pub struct EditorOptions<'a> {
     pub inlay_hints: Option<&'a InlayHints>,
     /// 북마크한 줄(0부터, 차례대로). 거터 왼쪽 끝에 막대로 보인다.
     pub bookmarks: &'a [usize],
+    /// 빈칸을 `·`, 탭을 `→`로 흐리게 보인다.
+    pub show_whitespace: bool,
     /// 줄(0부터) 끝에 흐리게 덧붙일 글(커서 줄의 git blame).
     pub line_note: Option<(usize, &'a str)>,
 }
@@ -1063,6 +1065,15 @@ fn paint(
         .map(|(a, b)| vec![a..a + 1, b..b + 1])
         .unwrap_or_default();
 
+    // 공백 기호는 한 번만 만들어 자리마다 그린다.
+    let [dot, arrow] = ["·", "→"].map(|mark| {
+        text_painter.layout_no_wrap(
+            mark.to_owned(),
+            geom.font_id.clone(),
+            visuals.weak_text_color(),
+        )
+    });
+
     for (i, &line) in lines.iter().enumerate() {
         let y = geom.line_y(line);
         let row = Rect::from_min_size(
@@ -1161,6 +1172,27 @@ fn paint(
                 (x0, x1, severity_color(visuals, p.severity))
             })
             .collect();
+        if opts.show_whitespace {
+            for (col, ch) in text.chars().enumerate() {
+                let mark = match ch {
+                    ' ' => &dot,
+                    '\t' => &arrow,
+                    _ => continue,
+                };
+                // 조합 중인 글자는 커서 자리의 글자 앞에 끼어든다.
+                let col = match preedit {
+                    Some((at, pre)) if at == col => col + pre.chars().count(),
+                    _ => shown(col),
+                };
+                let x = galley.pos_from_cursor(CCursor::new(col)).min.x;
+                // 글꼴에 따라 기호의 폭이 달라 한 칸의 가운데에 둔다.
+                let left = geom.text_x() + x + (geom.char_width - mark.size().x) / 2.0;
+                if left > screen_view.max.x {
+                    break;
+                }
+                text_painter.galley(Pos2::new(left, y), mark.clone(), visuals.text_color());
+            }
+        }
         text_painter.galley(Pos2::new(geom.text_x(), y), galley, visuals.text_color());
         for (at, hint) in hint_spots {
             text_painter.galley(at, hint, visuals.weak_text_color());

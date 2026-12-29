@@ -52,6 +52,7 @@ pub enum Command {
     RevealInTree,
     SourceControl,
     Keys,
+    Whitespace,
     Complete,
     Definition,
     DefinitionBeside,
@@ -390,6 +391,13 @@ const TABLE: &[Row] = &[
         "단축키 목록",
         &["Ctrl+Shift+L"],
         &["Ctrl+Shift+L"],
+    ),
+    (
+        Command::Whitespace,
+        "view.whitespace",
+        "공백 문자 보이기/숨기기",
+        &[],
+        &[],
     ),
     // 자동완성은 macOS에서도 실제 Ctrl이다(Cmd+Space는 OS 검색).
     (
