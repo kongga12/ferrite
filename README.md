@@ -112,7 +112,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 다음 / 앞 탭 | `Control+Tab` / `Control+Shift+Tab` (macOS도 실제 Ctrl) |
 | 에디터 나누기·합치기 | `Ctrl+\` |
 | 지금 파일을 트리에서 보기 | `Alt+F1` |
-| 공백 문자 보이기 | `보기 > 공백 문자 보이기`. 빈칸은 `·`, 탭은 `→`, 눈에 안 띄는 빈칸(전각, 줄바꿈 없는, 폭 없는)은 경고색 네모로. 늘 켜 두려면 설정 `show_whitespace`, 키는 `[keys]`의 `"view.whitespace"` |
+| 공백 문자 보이기 | `보기 > 공백 문자 보이기`. 빈칸은 `·`, 탭은 `→`, 눈에 안 띄는 빈칸(전각, 줄바꿈 없는)은 경고색 네모, 폭 없는 빈칸은 막대로. 늘 켜 두려면 설정 `show_whitespace`, 키는 `[keys]`의 `"view.whitespace"` |
 | 옆 에디터에 정의 열기 | `Ctrl+Alt+F12` (나눠 있지 않으면 나눠서 오른쪽에) |
 | 목록(참조·호출 계층·파일에서 찾기) 항목, 프로젝트 트리의 파일을 옆 에디터에 열기 | `Ctrl`+클릭 |
 | 저장 / 다른 이름으로 저장 / 모두 저장 | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` (Eclipse 배치의 모두 저장은 `Ctrl+Shift+S`) |

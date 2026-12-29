@@ -246,7 +246,8 @@ pub struct EditorOptions<'a> {
     pub inlay_hints: Option<&'a InlayHints>,
     /// 북마크한 줄(0부터, 차례대로). 거터 왼쪽 끝에 막대로 보인다.
     pub bookmarks: &'a [usize],
-    /// 빈칸을 `·`, 탭을 `→`로 흐리게, 눈에 안 띄는 빈칸([`is_hidden_space`])은 경고색 네모로 보인다.
+    /// 빈칸을 `·`, 탭을 `→`로 흐리게, 눈에 안 띄는 빈칸([`is_hidden_space`])은 경고색 네모(폭이 없으면
+    /// 막대)로 보인다.
     pub show_whitespace: bool,
     /// 줄(0부터) 끝에 흐리게 덧붙일 글(커서 줄의 git blame).
     pub line_note: Option<(usize, &'a str)>,
@@ -1193,15 +1194,17 @@ fn paint(
                 };
                 let x = galley.pos_from_cursor(CCursor::new(col)).min.x;
                 let Some(mark) = mark else {
-                    // 폭이 없는 글자도 보이게 최소 폭을 둔다.
-                    let width = galley
+                    let advance = galley
                         .rows
                         .first()
                         .and_then(|row| row.glyphs.get(col))
-                        .map_or(0.0, |glyph| glyph.advance_width)
-                        .max(geom.char_width / 2.0);
+                        .map_or(0.0, |glyph| glyph.advance_width);
+                    // 폭이 없는 글자는 양옆 글자를 덮지 않게 그 사이에 가는 막대로 보인다. 줄 맨 앞에서는
+                    // 본문 밖으로 나가 잘리지 않게 안쪽에 둔다.
+                    let width = advance.max(2.0);
+                    let left = (x - (width - advance) / 2.0).max(0.0);
                     let cell = Rect::from_min_size(
-                        Pos2::new(geom.text_x() + x, y),
+                        Pos2::new(geom.text_x() + left, y),
                         Vec2::new(width, geom.row_height),
                     );
                     text_painter.rect_stroke(

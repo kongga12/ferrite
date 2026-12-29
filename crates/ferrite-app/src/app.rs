@@ -10506,26 +10506,27 @@ mod tests {
 
     #[test]
     fn 눈에_안_띄는_빈칸은_네모로_보인다() {
-        let text = "a\u{a0}b\u{3000}c\u{200b}d \te\u{feff}";
+        let text = "\u{200b}a\u{a0}b\u{3000}c\u{200b}d \te\u{feff}";
         let (mut harness, dir) = open_text("hidden-space", "a.txt", text);
-        // 네모마다 (왼쪽 끝이 놓인 글자 자리, 폭).
+        // 네모마다 (놓인 글자 자리, 네모의 왼쪽·오른쪽, 글자의 왼쪽·오른쪽). 가로는 줄 맨 앞에서 잰다.
         let boxes = |h: &Harness<'_, FerriteApp>| {
             let warn = h.ctx.global_style().visuals.warn_fg_color;
             let (_, at, galley) = painted(h)
                 .into_iter()
-                .find(|(t, ..)| t.starts_with('a') && t.contains('\u{3000}'))
+                .find(|(t, ..)| t.contains('\u{3000}'))
                 .unwrap();
-            let x = |col| galley.pos_from_cursor(egui::text::CCursor::new(col)).min.x + at.x;
+            let x = |col| galley.pos_from_cursor(egui::text::CCursor::new(col)).min.x;
             let mut found = Vec::new();
             for clipped in &h.output().shapes {
                 if let egui::Shape::Rect(r) = &clipped.shape
                     && r.stroke.color == warn
                     && r.rect.min.y >= at.y
                 {
+                    let (left, right) = (r.rect.min.x - at.x, r.rect.max.x - at.x);
                     let col = (0..text.chars().count())
-                        .find(|c| (x(*c) - r.rect.min.x).abs() < 0.5)
+                        .find(|c| ((x(*c) + x(*c + 1)) / 2.0 - (left + right) / 2.0).abs() < 1.5)
                         .unwrap();
-                    found.push((col, r.rect.width(), x(col + 1) - x(col)));
+                    found.push((col, (left, right), (x(col), x(col + 1))));
                 }
             }
             found
@@ -10535,14 +10536,18 @@ mod tests {
         harness.run_ok();
         let found = boxes(&harness);
         let cols: Vec<_> = found.iter().map(|(col, ..)| *col).collect();
-        assert_eq!(cols, [1, 3, 5, 10]);
-        // 네모는 글자 폭과 같고, 폭이 없는 글자도 보일 만큼은 된다.
-        for (col, width, glyph) in found {
-            if glyph > 1.0 {
-                assert!((width - glyph).abs() < 0.5, "{col}: {width} / {glyph}");
+        assert_eq!(cols, [0, 2, 4, 6, 11]);
+        // 네모는 글자 자리와 같다. 폭이 없는 글자는 양옆을 1픽셀쯤만 넘는 가는 막대이고, 줄 맨 앞에서도 잘리지 않는다.
+        for (col, (left, right), (from, to)) in found {
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            let ok = if to - from > 1.0 {
+                near(left, from) && near(right, to)
+            } else if col == 0 {
+                near(left, 0.0) && near(right, 2.0)
             } else {
-                assert!(width > 2.0, "{col}: {width}");
-            }
+                near(left, from - 1.0) && near(right, from + 1.0)
+            };
+            assert!(ok, "{col}: {left}..{right} / {from}..{to}");
         }
         drop(harness);
         remove_project(&dir);
