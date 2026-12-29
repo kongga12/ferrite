@@ -246,7 +246,7 @@ pub struct EditorOptions<'a> {
     pub inlay_hints: Option<&'a InlayHints>,
     /// 북마크한 줄(0부터, 차례대로). 거터 왼쪽 끝에 막대로 보인다.
     pub bookmarks: &'a [usize],
-    /// 빈칸을 `·`, 탭을 `→`로 흐리게 보인다.
+    /// 빈칸을 `·`, 탭을 `→`로 흐리게, 눈에 안 띄는 빈칸([`is_hidden_space`])은 경고색 네모로 보인다.
     pub show_whitespace: bool,
     /// 줄(0부터) 끝에 흐리게 덧붙일 글(커서 줄의 git blame).
     pub line_note: Option<(usize, &'a str)>,
@@ -1015,6 +1015,12 @@ fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
     }
 }
 
+/// 보통 빈칸처럼 보이거나 아예 보이지 않지만 컴파일러는 다른 글자로 읽는 것. 웹이나 문서에서 붙여 넣은 코드에
+/// 섞인다: 줄바꿈 없는 빈칸(U+00A0), 전각 빈칸(U+3000), 폭 없는 빈칸(U+200B) 등.
+fn is_hidden_space(ch: char) -> bool {
+    (ch.is_whitespace() && !ch.is_ascii()) || matches!(ch, '\u{200b}' | '\u{2060}' | '\u{feff}')
+}
+
 #[expect(clippy::too_many_arguments)]
 fn paint(
     ui: &egui::Ui,
@@ -1175,8 +1181,9 @@ fn paint(
         if opts.show_whitespace {
             for (col, ch) in text.chars().enumerate() {
                 let mark = match ch {
-                    ' ' => &dot,
-                    '\t' => &arrow,
+                    ' ' => Some(&dot),
+                    '\t' => Some(&arrow),
+                    _ if is_hidden_space(ch) => None,
                     _ => continue,
                 };
                 // 조합 중인 글자는 커서 자리의 글자 앞에 끼어든다.
@@ -1185,6 +1192,26 @@ fn paint(
                     _ => shown(col),
                 };
                 let x = galley.pos_from_cursor(CCursor::new(col)).min.x;
+                let Some(mark) = mark else {
+                    // 폭이 없는 글자도 보이게 최소 폭을 둔다.
+                    let width = galley
+                        .rows
+                        .first()
+                        .and_then(|row| row.glyphs.get(col))
+                        .map_or(0.0, |glyph| glyph.advance_width)
+                        .max(geom.char_width / 2.0);
+                    let cell = Rect::from_min_size(
+                        Pos2::new(geom.text_x() + x, y),
+                        Vec2::new(width, geom.row_height),
+                    );
+                    text_painter.rect_stroke(
+                        cell.shrink2(Vec2::new(0.0, 2.0)),
+                        0.0,
+                        Stroke::new(1.0, visuals.warn_fg_color),
+                        egui::StrokeKind::Inside,
+                    );
+                    continue;
+                };
                 // 글꼴에 따라 기호의 폭이 달라 한 칸의 가운데에 둔다.
                 let left = geom.text_x() + x + (geom.char_width - mark.size().x) / 2.0;
                 if left > screen_view.max.x {
