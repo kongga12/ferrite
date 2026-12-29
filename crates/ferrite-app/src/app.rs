@@ -214,6 +214,10 @@ fn templates_root() -> PathBuf {
 }
 
 fn settings_path() -> Option<PathBuf> {
+    // 시험은 사용자 설정(직접 정한 단축키 등)에 흔들리지 않는다.
+    if cfg!(test) {
+        return None;
+    }
     Some(dirs::config_dir()?.join("ferrite").join("settings.toml"))
 }
 
