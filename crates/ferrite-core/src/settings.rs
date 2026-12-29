@@ -32,6 +32,9 @@ inlay_hints = true
 # 커서 줄 끝에 그 줄을 마지막으로 바꾼 커밋(작성자, 언제 · 제목)을 흐리게 보인다.
 git_blame = true
 
+# 빈칸을 ·, 탭을 →로 흐리게 보인다. [보기 > 공백 문자 보이기]로도 켜고 끈다.
+show_whitespace = false
+
 # 시작할 때 새 판이 있는지 확인한다. 망이 막혀 있으면 조용히 넘어간다.
 update_check = true
 
@@ -123,6 +126,8 @@ pub struct Settings {
     pub inlay_hints: bool,
     /// 커서 줄의 git blame을 줄 끝에 보인다.
     pub git_blame: bool,
+    /// 빈칸과 탭을 기호로 보인다.
+    pub show_whitespace: bool,
     pub update_check: bool,
     pub update_url: String,
     pub mcp_server: bool,
@@ -174,6 +179,7 @@ impl Default for Settings {
             auto_save: false,
             inlay_hints: true,
             git_blame: true,
+            show_whitespace: false,
             update_check: true,
             update_url: String::new(),
             mcp_server: false,
