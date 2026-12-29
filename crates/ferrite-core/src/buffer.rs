@@ -1226,9 +1226,23 @@ impl Buffer {
         );
     }
 
-    /// 줄 끝의 공백·탭을 지운다(EditorConfig `trim_trailing_whitespace`, 저장할 때).
+    /// 고른 줄(없으면 모든 줄)의 끝 공백·탭을 지우고, 지운 줄 수를 돌려준다.
+    pub fn trim_picked_lines(&mut self, now: Instant) -> usize {
+        let lines = if self.selection.is_empty() {
+            0..self.line_count()
+        } else {
+            self.selected_lines()
+        };
+        self.trim_lines(lines, now)
+    }
+
+    /// 모든 줄 끝의 공백·탭을 지운다(EditorConfig `trim_trailing_whitespace`, 저장할 때).
     pub fn trim_trailing_whitespace(&mut self, now: Instant) {
-        let edits: Vec<(Range<usize>, String)> = (0..self.line_count())
+        self.trim_lines(0..self.line_count(), now);
+    }
+
+    fn trim_lines(&mut self, lines: Range<usize>, now: Instant) -> usize {
+        let edits: Vec<(Range<usize>, String)> = lines
             .filter_map(|l| {
                 let start = self.line_start(l);
                 let len = self.line_len(l);
@@ -1239,9 +1253,9 @@ impl Buffer {
                 (blank > 0).then(|| (start + len - blank..start + len, String::new()))
             })
             .collect();
-        if !edits.is_empty() {
-            self.replace_ranges(edits, now);
-        }
+        let trimmed = edits.len();
+        self.replace_ranges(edits, now);
+        trimmed
     }
 
     /// 끝의 줄바꿈을 맞춘다(EditorConfig `insert_final_newline`): `wanted`면 없을 때 하나 붙이고, 아니면
@@ -2171,6 +2185,27 @@ mod tests {
         let mut b = buf("clean\n", 0, 0);
         b.trim_trailing_whitespace(t0);
         assert!(!b.undo(), "고칠 것이 없으면 실행 취소 단위도 없다");
+    }
+
+    #[test]
+    fn 고른_줄의_끝_공백만_지운다() {
+        let t0 = Instant::now();
+        let text = "a  \n\tb\t\nc\nd ";
+        // 고른 줄이 없으면 모든 줄. 지운 자리에 있던 커서는 줄 끝으로 온다.
+        let mut b = buf(text, 3, 3);
+        assert_eq!(b.trim_picked_lines(t0), 3);
+        assert_eq!(b.text(), "a\n\tb\nc\nd");
+        assert_eq!(b.selection(), Selection { anchor: 1, head: 1 });
+        assert_eq!(b.trim_picked_lines(t0), 0);
+        assert!(b.undo());
+        assert_eq!(b.text(), text, "한 번에 되돌린다");
+        // 줄의 일부만 골라도 그 줄의 끝을 지운다.
+        let mut b = buf(text, 5, 9);
+        assert_eq!(b.trim_picked_lines(t0), 1);
+        assert_eq!(b.text(), "a  \n\tb\nc\nd ");
+        // 저장할 때는 고른 것과 상관없이 모두 지운다.
+        b.trim_trailing_whitespace(t0);
+        assert_eq!(b.text(), "a\n\tb\nc\nd");
     }
 
     #[test]
