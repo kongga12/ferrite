@@ -617,8 +617,7 @@ pub fn parse(text: &str) -> Result<KeyboardShortcut, String> {
     Ok(KeyboardShortcut::new(modifiers, key))
 }
 
-/// 조합 키 수. 많은 것부터 맞춘다(egui는 덧붙은 Shift·Alt를 무시하고 맞추므로 `Shift+F5`를 `F5`보다
-/// 먼저 본다).
+/// 조합 키 수. 많은 것부터 맞춘다(기호 키는 덧붙은 Shift를 봐주므로 `Ctrl+Shift+[`를 `Ctrl+[`보다 먼저 본다).
 fn weight(shortcut: &KeyboardShortcut) -> usize {
     let m = shortcut.modifiers;
     [m.alt, m.shift, m.ctrl || m.command, m.mac_cmd]
@@ -738,7 +737,19 @@ impl Keymap {
 
 /// 단축키를 입력에서 꺼낸다. Ctrl이 없는 단축키(`Alt+Shift+H`, macOS의 `Option+Shift+F` 등)는 키 이벤트 바로 뒤에 글자
 /// 이벤트도 오므로(egui-winit) 함께 꺼낸다. 남겨 두면 그 글자가 에디터나 터미널에 들어간다.
+///
+/// egui의 `consume_shortcut`은 덧붙은 Alt·Shift를 무시한다. 그러면 에디터 밖에서 거른 `Ctrl+Alt+S`가 `Ctrl+S`(저장)로
+/// 새므로 조합 키를 그대로 견준다. 기호와 숫자는 Shift로 치는 자판이 있어(`Ctrl++`) 덧붙은 Shift를 봐준다.
 fn take(input: &mut egui::InputState, shortcut: &KeyboardShortcut) -> bool {
+    let wanted = shortcut.modifiers;
+    let hit = |key: Key, held: Modifiers| {
+        let mut name = key.symbol_or_name().chars();
+        let symbol = matches!((name.next(), name.next()), (Some(c), None) if c.is_ascii() && !c.is_ascii_alphabetic());
+        key == shortcut.logical_key
+            && held.matches_logically(wanted)
+            && held.alt == wanted.alt
+            && (held.shift == wanted.shift || symbol)
+    };
     let typed = |events: &[egui::Event]| {
         events.windows(2).position(|pair| {
             matches!(
@@ -746,15 +757,18 @@ fn take(input: &mut egui::InputState, shortcut: &KeyboardShortcut) -> bool {
                 [
                     egui::Event::Key { key, pressed: true, modifiers, .. },
                     egui::Event::Text(_),
-                ] if *key == shortcut.logical_key
-                    && modifiers.matches_logically(shortcut.modifiers)
+                ] if hit(*key, *modifiers)
             )
         })
     };
     while let Some(at) = typed(&input.events) {
         input.events.remove(at + 1);
     }
-    input.consume_shortcut(shortcut)
+    let before = input.events.len();
+    input.events.retain(|event| {
+        !matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. } if hit(*key, *modifiers))
+    });
+    input.events.len() < before
         || shifted(shortcut)
             .is_some_and(|key| take(input, &KeyboardShortcut::new(shortcut.modifiers, key)))
 }
@@ -906,6 +920,50 @@ mod tests {
         let rows = keymap.rows();
         let save = rows.iter().find(|r| r.0 == Command::Save).unwrap();
         assert_eq!(save.2, [Command::SortLines]);
+    }
+
+    #[test]
+    fn 거른_단축키가_조합_키가_적은_다른_명령으로_새지_않는다() {
+        let sort = BTreeMap::from([("edit.sortLines".to_owned(), Keys::One("Ctrl+Alt+S".into()))]);
+        let keymap = Keymap::new(settings::Keymap::Default, &sort);
+        let press = |text: &str, editor: bool| {
+            let shortcut = parse(text).unwrap();
+            let ctx = egui::Context::default();
+            ctx.input_mut(|i| {
+                i.events.push(egui::Event::Key {
+                    key: shortcut.logical_key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: shortcut.modifiers,
+                })
+            });
+            let found = keymap.pressed(&ctx, |c, _| editor || !c.editor_only());
+            assert_eq!(ctx.input(|i| i.events.is_empty()), !found.is_empty());
+            found
+        };
+        assert_eq!(press("Ctrl+Alt+S", true), [Command::SortLines]);
+        assert_eq!(press("Ctrl+Alt+S", false), []);
+        assert_eq!(press("Ctrl+S", false), [Command::Save]);
+        assert_eq!(press("Ctrl+Shift+S", false), [Command::SaveAs]);
+        // 아무 명령에도 없는 조합은 덧붙은 키를 떼고 맞추지 않는다.
+        assert_eq!(press("Ctrl+Alt+O", true), []);
+        assert_eq!(press("Ctrl+Shift+W", true), []);
+        assert_eq!(press("Alt+Shift+Left", false), []);
+        // 기호는 Shift로 치는 자판이 있다.
+        let plus = BTreeMap::from([("edit.find".to_owned(), Keys::One("Ctrl++".into()))]);
+        let keymap = Keymap::new(settings::Keymap::Default, &plus);
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| {
+            i.events.push(egui::Event::Key {
+                key: Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            })
+        });
+        assert_eq!(keymap.pressed(&ctx, |_, _| true), [Command::Find]);
     }
 
     #[test]
