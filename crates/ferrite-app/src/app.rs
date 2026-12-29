@@ -10505,6 +10505,50 @@ mod tests {
     }
 
     #[test]
+    fn 눈에_안_띄는_빈칸은_네모로_보인다() {
+        let text = "a\u{a0}b\u{3000}c\u{200b}d \te\u{feff}";
+        let (mut harness, dir) = open_text("hidden-space", "a.txt", text);
+        // 네모마다 (왼쪽 끝이 놓인 글자 자리, 폭).
+        let boxes = |h: &Harness<'_, FerriteApp>| {
+            let warn = h.ctx.global_style().visuals.warn_fg_color;
+            let (_, at, galley) = painted(h)
+                .into_iter()
+                .find(|(t, ..)| t.starts_with('a') && t.contains('\u{3000}'))
+                .unwrap();
+            let x = |col| galley.pos_from_cursor(egui::text::CCursor::new(col)).min.x + at.x;
+            let mut found = Vec::new();
+            for clipped in &h.output().shapes {
+                if let egui::Shape::Rect(r) = &clipped.shape
+                    && r.stroke.color == warn
+                    && r.rect.min.y >= at.y
+                {
+                    let col = (0..text.chars().count())
+                        .find(|c| (x(*c) - r.rect.min.x).abs() < 0.5)
+                        .unwrap();
+                    found.push((col, r.rect.width(), x(col + 1) - x(col)));
+                }
+            }
+            found
+        };
+        assert_eq!(boxes(&harness), []);
+        harness.state_mut().settings.show_whitespace = true;
+        harness.run_ok();
+        let found = boxes(&harness);
+        let cols: Vec<_> = found.iter().map(|(col, ..)| *col).collect();
+        assert_eq!(cols, [1, 3, 5, 10]);
+        // 네모는 글자 폭과 같고, 폭이 없는 글자도 보일 만큼은 된다.
+        for (col, width, glyph) in found {
+            if glyph > 1.0 {
+                assert!((width - glyph).abs() < 0.5, "{col}: {width} / {glyph}");
+            } else {
+                assert!(width > 2.0, "{col}: {width}");
+            }
+        }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 단축키로_선택을_넓히고_되돌린다() {
         use egui::accesskit::Role;
         let dir = real_path(&search_project("expand-selection"));
