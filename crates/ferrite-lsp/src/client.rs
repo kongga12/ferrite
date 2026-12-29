@@ -357,7 +357,8 @@ impl LanguageServer {
 }
 
 impl Drop for LanguageServer {
-    /// 정상 종료(shutdown → exit)를 요청하고, 시간 안에 끝나지 않으면 강제로 끝낸다.
+    /// 정상 종료(shutdown → exit)를 요청하고, 시간 안에 끝나지 않으면 강제로 끝낸다. 준비되기 전이면
+    /// 요청할 수 없으므로 여기서 바로 끝낸다. 스레드에 맡기면 앱을 끌 때 스레드가 먼저 사라져 서버가 남는다.
     /// 기다리는 동안 UI가 멈추지 않도록 별도 스레드에서 처리한다.
     fn drop(&mut self) {
         if self.is_ready() {
@@ -368,6 +369,8 @@ impl Drop for LanguageServer {
             ] {
                 let _ = write_message(&mut *lock(&self.stdin), &encode(&message));
             }
+        } else if let Some(child) = &mut self.child {
+            let _ = child.kill();
         }
         if let Some(mut child) = self.child.take() {
             thread::spawn(move || {
@@ -652,6 +655,35 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn 준비되기_전에_내린_서버는_기다리지_않고_끝낸다() {
+        // 초기화에 답하지 않고, 입력이 닫혀도 끝나지 않는 프로그램.
+        let (name, args) = if cfg!(windows) {
+            (
+                "powershell",
+                ["-NoProfile", "-Command", "Start-Sleep 30"].as_slice(),
+            )
+        } else {
+            ("sleep", ["30"].as_slice())
+        };
+        let command = ServerCommand {
+            program: find_program(name).unwrap(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            init_options: Value::Null,
+        };
+        // 서버가 끝나 출력이 닫히면 읽기 스레드가 깨운다.
+        let (tx, woken) = channel();
+        let wake = Mutex::new(tx);
+        let lsp = LanguageServer::start(&command, &std::env::temp_dir(), move || {
+            let _ = lock(&wake).send(());
+        })
+        .unwrap();
+        assert!(woken.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(lsp);
+        let limit = SHUTDOWN_GRACE - Duration::from_millis(500);
+        assert!(woken.recv_timeout(limit).is_ok(), "아직 돌고 있다");
     }
 
     #[test]
