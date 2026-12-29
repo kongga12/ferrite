@@ -41,6 +41,7 @@ pub enum Command {
     DuplicateUp,
     JoinLines,
     SortLines,
+    TrimLines,
     FixSpaces,
     FindInFiles,
     Todo,
@@ -321,6 +322,13 @@ const TABLE: &[Row] = &[
     ),
     (Command::SortLines, "edit.sortLines", "줄 정렬", &[], &[]),
     (
+        Command::TrimLines,
+        "edit.trimLines",
+        "줄 끝 빈칸 지우기",
+        &[],
+        &[],
+    ),
+    (
         Command::FixSpaces,
         "edit.fixSpaces",
         "안 띄는 빈칸 고치기",
@@ -595,6 +603,7 @@ impl Command {
                 | Command::DuplicateUp
                 | Command::JoinLines
                 | Command::SortLines
+                | Command::TrimLines
                 | Command::FixSpaces
                 | Command::SendRequest
         )

@@ -110,6 +110,7 @@ const NOTHING_TO_SHRINK: &str = "되돌릴 넓힌 선택이 없습니다";
 const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
 const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
 const NO_HIDDEN_SPACES: &str = "고칠 빈칸이 없습니다";
+const NO_TRAILING_SPACES: &str = "줄 끝에 지울 빈칸이 없습니다";
 const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
@@ -2047,6 +2048,7 @@ impl FerriteApp {
             | Command::DuplicateUp
             | Command::JoinLines
             | Command::SortLines
+            | Command::TrimLines
             | Command::FixSpaces => {
                 let Some(i) = self.active else {
                     return;
@@ -2065,6 +2067,13 @@ impl FerriteApp {
                     Command::JoinLines => done = doc.buffer.join_lines(now),
                     Command::SortLines => {
                         (done, why) = (doc.buffer.sort_lines(now), NO_LINES_TO_SORT)
+                    }
+                    Command::TrimLines => {
+                        let trimmed = doc.buffer.trim_picked_lines(now);
+                        (done, why) = (trimmed > 0, NO_TRAILING_SPACES);
+                        if done {
+                            self.status = format!("{trimmed}줄의 끝 빈칸을 지웠습니다");
+                        }
                     }
                     _ => {
                         let fixed = doc.buffer.fix_hidden_spaces(now);
@@ -4189,6 +4198,7 @@ impl FerriteApp {
                         Command::DuplicateUp,
                         Command::JoinLines,
                         Command::SortLines,
+                        Command::TrimLines,
                         Command::FixSpaces,
                     ] {
                         let item = egui::Button::new(command.label())
@@ -10513,6 +10523,24 @@ mod tests {
         }));
         toggle(&mut harness, "공백 문자 숨기기");
         assert_eq!(marks(&harness), []);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_줄_끝_빈칸을_지운다() {
+        let (mut harness, dir) = open_text("trim-lines", "a.txt", "a  \nb\n\tc\t\n");
+        let trim = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("줄 끝 빈칸 지우기").click();
+            h.run_ok();
+            let app = h.state();
+            (app.docs[0].buffer.text(), app.status.clone())
+        };
+        let (text, trimmed) = ("a\nb\n\tc\n", "2줄의 끝 빈칸을 지웠습니다");
+        assert_eq!(trim(&mut harness), (text.into(), trimmed.into()));
+        assert_eq!(trim(&mut harness), (text.into(), NO_TRAILING_SPACES.into()));
         drop(harness);
         remove_project(&dir);
     }
