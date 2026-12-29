@@ -1301,10 +1301,20 @@ impl Buffer {
             true => self.line_start(lines.start),
             false => content(lines.start).end,
         };
-        // `insert(⏎1,⏎2⏎)`는 `insert(1, 2)`가 된다.
-        let inside = |end: usize, next: usize| {
+        // `insert(⏎1⏎, 2⏎)`는 `insert(1, 2)`가, `list⏎.stream()`은 `list.stream()`이 된다. 점은 메서드를 부를 때만
+        // 붙인다. CSS의 `ul⏎.item`은 붙이면 뜻이 달라진다.
+        let tight = |end: usize, next: &Range<usize>| {
+            let mut text = self.rope.slice(next.clone()).chars();
             matches!(self.rope.char(end - 1), '(' | '[')
-                || matches!(self.rope.char(next), ')' | ']')
+                || match text.next() {
+                    Some(')' | ']' | ',') => true,
+                    Some('.') => {
+                        let mut name =
+                            text.skip_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+                        name.next() == Some('(')
+                    }
+                    _ => false,
+                }
         };
         let mut edits = Vec::new();
         for l in lines.start + 1..=last {
@@ -1312,7 +1322,7 @@ impl Buffer {
             if !text.is_empty() {
                 edits.push(match blank {
                     true => (from..self.line_start(l), String::new()),
-                    false if inside(from, text.start) => (from..text.start, String::new()),
+                    false if tight(from, &text) => (from..text.start, String::new()),
                     false => (from..text.start, " ".to_owned()),
                 });
                 blank = false;
@@ -2017,6 +2027,14 @@ mod tests {
         assert_eq!(join("f(\n  1,\n  2\n)", 0, 15), to("f(1, 2)", 0, 7));
         assert_eq!(join("a[\n 0\n];", 0, 8), to("a[0];", 0, 5));
         assert_eq!(join("{\n a\n}", 0, 6), to("{ a }", 0, 5));
+        // 쉼표와 메서드를 부르는 점 앞에도 두지 않는다. 다른 점(CSS 클래스, 파일 이름) 앞에는 둔다.
+        assert_eq!(join("A\n , B\n , C", 0, 11), to("A, B, C", 0, 7));
+        assert_eq!(
+            join("l\n .stream()\n .to_$1(x)", 0, 23),
+            to("l.stream().to_$1(x)", 0, 19)
+        );
+        assert_eq!(join("ul\n.item {", 0, 0), to("ul .item {", 2, 2));
+        assert_eq!(join("a\n.env", 0, 0), to("a .env", 1, 1));
         // 아래 줄이 없거나 글 끝의 줄바꿈뿐이면 그대로
         assert_eq!(join("a", 0, 0), None);
         assert_eq!(join("a\n", 0, 0), None);
