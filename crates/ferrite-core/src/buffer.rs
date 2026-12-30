@@ -2,6 +2,7 @@
 //!
 //! 모든 위치는 문자(char) 인덱스다. 줄바꿈은 `\n`만 쓴다(`text_file`이 읽을 때 정규화한다).
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -1384,6 +1385,27 @@ impl Buffer {
         true
     }
 
+    /// 고른 줄 가운데 앞 줄과 똑같은 줄을 지우고(처음 것만 남긴다), 지운 줄 수를 돌려준다. 빈 줄은 단락을
+    /// 나누는 것이라 그대로 둔다.
+    pub fn unique_lines(&mut self, now: Instant) -> usize {
+        let mut seen = HashSet::new();
+        let edits: Vec<(Range<usize>, String)> = self
+            .selected_lines()
+            .filter(|&l| {
+                let text = self.line_text(l);
+                !text.trim().is_empty() && !seen.insert(text)
+            })
+            .map(|l| {
+                // 남긴 줄이 앞에 있으므로 앞 줄의 줄바꿈과 함께 지운다. 줄바꿈 없는 마지막 줄도 된다.
+                let start = self.line_start(l);
+                (start - 1..start + self.line_len(l), String::new())
+            })
+            .collect();
+        let removed = edits.len();
+        self.replace_ranges(edits, now);
+        removed
+    }
+
     /// 고른 곳(없으면 글 전체)의 눈에 안 띄는 빈칸([`is_hidden_space`])을 보통 빈칸으로 바꾸고, 폭 없는 것은
     /// 지운다. 고친 수를 돌려준다.
     pub fn fix_hidden_spaces(&mut self, now: Instant) -> usize {
@@ -2125,6 +2147,35 @@ mod tests {
             assert!(!b.sort_lines(t0));
             assert_eq!(b.text(), "b\na\n");
         }
+    }
+
+    #[test]
+    fn 고른_줄에서_같은_줄을_지운다() {
+        let t0 = Instant::now();
+        // (남은 글, 지운 수)
+        let unique = |text: &str, anchor, head| {
+            let mut b = buf(text, anchor, head);
+            let removed = b.unique_lines(t0);
+            let left = b.text();
+            assert_eq!(b.undo(), removed > 0, "지웠을 때만 실행 취소 한 번");
+            assert_eq!(b.text(), text);
+            (left, removed)
+        };
+        // 떨어져 있어도 처음 것만 남기고, 줄바꿈 없는 마지막 줄도 지운다.
+        assert_eq!(unique("b\na\nb\nb\nc\na", 0, 11), ("b\na\nc".into(), 3));
+        // 고른 줄만 본다(다음 줄 처음에서 끝나면 그 줄은 빼고). 줄 일부만 골라도 줄 전체를 본다.
+        assert_eq!(unique("a\naa\naa\na\n", 3, 8), ("a\naa\na\n".into(), 1));
+        // 빈 줄, 들여쓰기나 대소문자가 다른 줄은 그대로
+        let kept = "a\n\n a\n\nA\n  \n  \n";
+        assert_eq!(unique(kept, 0, kept.len()), (kept.into(), 0));
+        // 고른 것이 없으면 그대로
+        assert_eq!(unique("a\na\n", 0, 0), ("a\na\n".into(), 0));
+        // 고른 범위는 남은 줄을 그대로 덮고, 아래 줄의 북마크는 따라 올라온다.
+        let mut b = buf("a\na\nb\nc\n", 0, 6);
+        b.set_marked_lines(&[3]);
+        assert_eq!(b.unique_lines(t0), 1);
+        assert_eq!(b.selection(), Selection { anchor: 0, head: 4 });
+        assert_eq!(b.marked_lines(), [2]);
     }
 
     #[test]

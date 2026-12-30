@@ -41,6 +41,7 @@ pub enum Command {
     DuplicateUp,
     JoinLines,
     SortLines,
+    UniqueLines,
     TrimLines,
     FixSpaces,
     FindInFiles,
@@ -321,6 +322,13 @@ const TABLE: &[Row] = &[
         &["Ctrl+Shift+J"],
     ),
     (Command::SortLines, "edit.sortLines", "줄 정렬", &[], &[]),
+    (
+        Command::UniqueLines,
+        "edit.uniqueLines",
+        "같은 줄 지우기",
+        &[],
+        &[],
+    ),
     (
         Command::TrimLines,
         "edit.trimLines",
@@ -603,6 +611,7 @@ impl Command {
                 | Command::DuplicateUp
                 | Command::JoinLines
                 | Command::SortLines
+                | Command::UniqueLines
                 | Command::TrimLines
                 | Command::FixSpaces
                 | Command::SendRequest

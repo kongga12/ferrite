@@ -111,6 +111,7 @@ const NO_BRACKET: &str = "옮겨 갈 짝 괄호가 없습니다";
 const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
 const NO_HIDDEN_SPACES: &str = "고칠 빈칸이 없습니다";
 const NO_TRAILING_SPACES: &str = "줄 끝에 지울 빈칸이 없습니다";
+const NO_SAME_LINES: &str = "고른 줄에 같은 줄이 없습니다";
 const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
@@ -2052,6 +2053,7 @@ impl FerriteApp {
             | Command::DuplicateUp
             | Command::JoinLines
             | Command::SortLines
+            | Command::UniqueLines
             | Command::TrimLines
             | Command::FixSpaces => {
                 let Some(i) = self.active else {
@@ -2072,6 +2074,13 @@ impl FerriteApp {
                     Command::SortLines => {
                         (done, why) = (doc.buffer.sort_lines(now), NO_LINES_TO_SORT)
                     }
+                    Command::UniqueLines => {
+                        let removed = doc.buffer.unique_lines(now);
+                        (done, why) = (removed > 0, NO_SAME_LINES);
+                        if done {
+                            self.status = format!("같은 줄 {removed}개를 지웠습니다");
+                        }
+                    }
                     Command::TrimLines => {
                         let trimmed = doc.buffer.trim_picked_lines(now);
                         (done, why) = (trimmed > 0, NO_TRAILING_SPACES);
@@ -2091,7 +2100,12 @@ impl FerriteApp {
                 doc.view.reveal_cursor();
                 let (path, version) = (doc.path.clone(), doc.buffer.version());
                 self.notice_unless(done, why);
-                if !done || matches!(command, Command::TrimLines | Command::FixSpaces) {
+                if !done
+                    || matches!(
+                        command,
+                        Command::UniqueLines | Command::TrimLines | Command::FixSpaces
+                    )
+                {
                     self.edit_notice = Some((path, version, self.status.clone()));
                 }
             }
@@ -4206,6 +4220,7 @@ impl FerriteApp {
                         Command::DuplicateUp,
                         Command::JoinLines,
                         Command::SortLines,
+                        Command::UniqueLines,
                         Command::TrimLines,
                         Command::FixSpaces,
                     ] {
@@ -10540,6 +10555,34 @@ mod tests {
         }));
         toggle(&mut harness, "공백 문자 숨기기");
         assert_eq!(marks(&harness), []);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_같은_줄을_지운다() {
+        let (mut harness, dir) = open_text("unique-lines", "a.txt", "b\na\nb\n");
+        let unique = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("같은 줄 지우기").click();
+            h.run_ok();
+            let app = h.state();
+            (app.docs[0].buffer.text(), app.status.clone())
+        };
+        let none = ("b\na\nb\n".into(), NO_SAME_LINES.into());
+        assert_eq!(unique(&mut harness), none, "고른 줄이 없으면 알린다");
+        harness.state_mut().docs[0].buffer.select_all();
+        let removed = "같은 줄 1개를 지웠습니다";
+        assert_eq!(unique(&mut harness), ("b\na\n".into(), removed.into()));
+        // 되돌리면 안내도 지운다.
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run_ok();
+        let app = harness.state();
+        assert_eq!(
+            (app.docs[0].buffer.text(), app.status.clone()),
+            (none.0, String::new())
+        );
         drop(harness);
         remove_project(&dir);
     }
