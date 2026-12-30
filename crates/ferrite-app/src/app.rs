@@ -193,6 +193,26 @@ pub(crate) fn remove_project(dir: &std::path::Path) {
     }
 }
 
+/// 글을 저장하면 인코딩마다 몇 바이트인지(줄바꿈은 빼고). 한글이 DB 컬럼(`VARCHAR2(n BYTE)`)에 들어가는지 볼 때 쓴다.
+// ponytail: 마우스를 올린 동안 그릴 때마다 고른 글을 다시 인코딩한다. 수십 MB를 골라 느리면 결과를 담아 둔다.
+fn byte_lengths(text: &str) -> String {
+    let text = text.replace('\n', "");
+    let lines = [Encoding::Utf8, Encoding::Cp949].map(|encoding| {
+        let content = TextContent {
+            text: text.clone(),
+            encoding,
+            line_ending: LineEnding::Lf,
+        };
+        let size = match text_file::encode(&content) {
+            Ok(bytes) => format!("{}바이트", bytes.len()),
+            Err(TextFileError::Unmappable { ch, .. }) => format!("'{ch}' 글자를 담을 수 없음"),
+            Err(e) => e.to_string(),
+        };
+        format!("{}: {size}", encoding.label())
+    });
+    lines.join("\n")
+}
+
 /// OS별 설정 파일 위치(Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux `~/.config`).
 /// 언어 서버 매니저가 서버를 설치하는 곳. Windows `%LOCALAPPDATA%\ferrite\servers`,
 /// macOS `~/Library/Application Support/ferrite/servers`, Linux `~/.local/share/ferrite/servers`.
@@ -5176,7 +5196,12 @@ impl FerriteApp {
                         (1, lines, chars) => format!(" ({lines}줄, {chars}자 고름)"),
                         (places, _, chars) => format!(" ({places}곳, {chars}자 고름)"),
                     };
-                    ui.label(format!("줄 {}, 열 {}{picked}", line + 1, col + 1));
+                    let place = ui.label(format!("줄 {}, 열 {}{picked}", line + 1, col + 1));
+                    if !picked.is_empty() {
+                        place.on_hover_ui(|ui| {
+                            ui.label(byte_lengths(&doc.buffer.selected_text()));
+                        });
+                    }
                 }
                 self.git.status_bar(ui);
                 // 남은 폭에 상태 메시지를 둔다. 길면 말줄임으로 잘라 오른쪽 항목과 겹치지 않게 한다.
@@ -10561,6 +10586,26 @@ mod tests {
         }));
         toggle(&mut harness, "공백 문자 숨기기");
         assert_eq!(marks(&harness), []);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 고른_글자_수에_마우스를_올리면_바이트_수를_보인다() {
+        assert_eq!(byte_lengths("a가\n나"), "UTF-8: 7바이트\nCP949: 5바이트");
+        assert_eq!(
+            byte_lengths("가😀"),
+            "UTF-8: 7바이트\nCP949: '😀' 글자를 담을 수 없음"
+        );
+        let (mut harness, dir) = open_text("picked-bytes", "a.txt", "홍길동 b\n");
+        harness.get_by_label("줄 1, 열 1").hover();
+        harness.run_ok();
+        assert!(harness.query_by_label_contains("바이트").is_none());
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::D);
+        harness.run_ok();
+        harness.get_by_label("줄 1, 열 4 (3자 고름)").hover();
+        harness.run_ok();
+        harness.get_by_label("UTF-8: 9바이트\nCP949: 6바이트");
         drop(harness);
         remove_project(&dir);
     }
