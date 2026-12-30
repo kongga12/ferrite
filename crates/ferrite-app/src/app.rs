@@ -776,6 +776,9 @@ pub struct FerriteApp {
     /// 사용자가 종료를 확정했으면 true. 이후의 창 닫기 요청은 막지 않는다.
     allow_close: bool,
     status: String,
+    /// 줄 다루기 명령이 `status`에 띄운 안내와 그때의 문서·본문 판. 본문이 또 바뀌면(되돌리기 포함) 맞지 않는
+    /// 말이 되므로 지운다.
+    edit_notice: Option<(PathBuf, u64, String)>,
     find: Option<FindBar>,
     /// 파일로 이동(Ctrl+P).
     quick_open: crate::quick_open::QuickOpen,
@@ -903,6 +906,7 @@ impl FerriteApp {
             show_later: None,
             pending_close: None,
             allow_close: false,
+            edit_notice: None,
             status: settings_error
                 .or_else(|| keys_error(&keys))
                 .unwrap_or(status),
@@ -2085,7 +2089,11 @@ impl FerriteApp {
                     }
                 }
                 doc.view.reveal_cursor();
+                let (path, version) = (doc.path.clone(), doc.buffer.version());
                 self.notice_unless(done, why);
+                if !done || matches!(command, Command::TrimLines | Command::FixSpaces) {
+                    self.edit_notice = Some((path, version, self.status.clone()));
+                }
             }
             Command::FindInFiles => self.open_find_in_files(),
             Command::Todo => {
@@ -5722,6 +5730,15 @@ impl FerriteApp {
                 (None, None) => None,
             };
             let output = editor_view::show(ui, id, &mut doc.buffer, &mut doc.view, &opts, styler);
+            let version = doc.buffer.version();
+            if let Some((.., text)) = self
+                .edit_notice
+                .take_if(|(path, at, _)| *path == doc.path && *at != version)
+                && self.status == text
+            {
+                self.status.clear();
+                ui.ctx().request_repaint();
+            }
             egui::Popup::menu(&output.response)
                 .id(menu)
                 .open_memory(output.menu_click.then_some(egui::SetOpenCommand::Bool(true)))
@@ -10541,6 +10558,39 @@ mod tests {
         let (text, trimmed) = ("a\nb\n\tc\n", "2줄의 끝 빈칸을 지웠습니다");
         assert_eq!(trim(&mut harness), (text.into(), trimmed.into()));
         assert_eq!(trim(&mut harness), (text.into(), NO_TRAILING_SPACES.into()));
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 줄을_고친_안내는_본문이_또_바뀌면_지운다() {
+        let (mut harness, dir) = open_text("edit-notice", "a.txt", "a\u{a0}b  \n");
+        let run = |h: &mut Harness<'_, FerriteApp>, command| {
+            let ctx = h.ctx.clone();
+            h.state_mut().run_command(&ctx, command);
+            h.run_ok();
+            h.state().status.clone()
+        };
+        let press = |h: &mut Harness<'_, FerriteApp>, key| {
+            h.key_press_modifiers(Modifiers::COMMAND, key);
+            h.run_ok();
+            h.state().status.clone()
+        };
+        let trimmed = "1줄의 끝 빈칸을 지웠습니다";
+        assert_eq!(run(&mut harness, Command::TrimLines), trimmed);
+        assert_eq!(press(&mut harness, Key::A), trimmed, "고르기만 하면 둔다");
+        assert_eq!(press(&mut harness, Key::Z), "", "되돌리면 지운다");
+        assert_eq!(
+            run(&mut harness, Command::FixSpaces),
+            "눈에 안 띄는 빈칸 1개를 고쳤습니다"
+        );
+        // 할 것이 없다던 안내도 되돌리면 맞지 않는다.
+        assert_eq!(run(&mut harness, Command::FixSpaces), NO_HIDDEN_SPACES);
+        assert_eq!(press(&mut harness, Key::Z), "");
+        // 그 뒤에 뜬 다른 안내는 지우지 않는다.
+        run(&mut harness, Command::TrimLines);
+        harness.state_mut().status = "저장하지 못했습니다".into();
+        assert_eq!(press(&mut harness, Key::Z), "저장하지 못했습니다");
         drop(harness);
         remove_project(&dir);
     }
