@@ -113,6 +113,7 @@ const NO_HIDDEN_SPACES: &str = "고칠 빈칸이 없습니다";
 const NO_TRAILING_SPACES: &str = "줄 끝에 지울 빈칸이 없습니다";
 const NO_SAME_LINES: &str = "고른 줄에 같은 줄이 없습니다";
 const NO_NAMES: &str = "바꿀 영문 이름이 없습니다";
+const NO_ESCAPES: &str = "바꿀 한글이나 \\uXXXX가 없습니다";
 const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
@@ -2078,6 +2079,7 @@ impl FerriteApp {
             | Command::SortLines
             | Command::UniqueLines
             | Command::ToggleNames
+            | Command::ToggleEscapes
             | Command::TrimLines
             | Command::FixSpaces => {
                 let Some(i) = self.active else {
@@ -2109,6 +2111,16 @@ impl FerriteApp {
                         let toggle = ferrite_codegen::crud::toggle_names;
                         (done, why) = (doc.buffer.change_picked(toggle, now), NO_NAMES)
                     }
+                    Command::ToggleEscapes => {
+                        let (to_text, count) = doc.buffer.toggle_unicode_escapes(now);
+                        (done, why) = (count > 0, NO_ESCAPES);
+                        if done {
+                            self.status = match to_text {
+                                true => format!("\\uXXXX {count}개를 글자로 바꿨습니다"),
+                                false => format!("글자 {count}개를 \\uXXXX로 바꿨습니다"),
+                            };
+                        }
+                    }
                     Command::TrimLines => {
                         let trimmed = doc.buffer.trim_picked_lines(now);
                         (done, why) = (trimmed > 0, NO_TRAILING_SPACES);
@@ -2131,7 +2143,10 @@ impl FerriteApp {
                 if !done
                     || matches!(
                         command,
-                        Command::UniqueLines | Command::TrimLines | Command::FixSpaces
+                        Command::UniqueLines
+                            | Command::ToggleEscapes
+                            | Command::TrimLines
+                            | Command::FixSpaces
                     )
                 {
                     self.edit_notice = Some((path, version, self.status.clone()));
@@ -4252,6 +4267,7 @@ impl FerriteApp {
                         Command::TrimLines,
                         Command::FixSpaces,
                         Command::ToggleNames,
+                        Command::ToggleEscapes,
                     ] {
                         let item = egui::Button::new(command.label())
                             .shortcut_text(self.keys.text(&ctx, command));
@@ -10654,6 +10670,36 @@ mod tests {
         harness.key_press(Key::End);
         harness.run_ok();
         let none = ("USER_NAME = 가\n".into(), NO_NAMES.into());
+        assert_eq!(toggle(&mut harness), none);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_한글과_유니코드_이스케이프를_서로_바꾼다() {
+        let escaped = "# ok\nmsg=\\uC800\\uC7A5\n";
+        let (mut harness, dir) = open_text("toggle-escapes", "a.properties", escaped);
+        let toggle = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("한글, \\uXXXX").click();
+            h.run_ok();
+            let app = h.state();
+            (app.docs[0].buffer.text(), app.status.clone())
+        };
+        let shown = "\\uXXXX 2개를 글자로 바꿨습니다";
+        assert_eq!(
+            toggle(&mut harness),
+            ("# ok\nmsg=저장\n".into(), shown.into())
+        );
+        let back = "글자 2개를 \\uXXXX로 바꿨습니다";
+        assert_eq!(toggle(&mut harness), (escaped.into(), back.into()));
+        // 되돌리면 안내도 지운다.
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run_ok();
+        assert_eq!(harness.state().status, "");
+        harness.state_mut().docs[0].buffer = Buffer::new("a=1\n");
+        let none = ("a=1\n".into(), NO_ESCAPES.into());
         assert_eq!(toggle(&mut harness), none);
         drop(harness);
         remove_project(&dir);

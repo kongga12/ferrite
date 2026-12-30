@@ -131,6 +131,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
 | 줄 정렬 | `편집 > 줄 정렬`. 고른 줄을 글자 순서로. 키는 `[keys]`의 `"edit.sortLines"`로 정한다 |
 | 열 이름과 필드 이름 바꾸기 | `편집 > USER_NAME, userName 서로 바꾸기`. 고른 글(없으면 커서의 단어)에 든 영문 이름을 DB 열 이름과 Java 필드 이름으로 서로 바꾼다. 여러 곳을 골라도 된다. 키는 `[keys]`의 `"edit.toggleNames"`로 정한다 |
 | MyBatis 로그를 SQL로 | 에디터·터미널·디버그 출력에서 `Preparing:`과 `Parameters:` 줄을 골라 오른쪽 클릭 `실행할 SQL로 복사`. `?`에 값을 채워 클립보드에 넣는다. 값을 다 알 수 없으면(CLOB, `--` 주석 등) 까닭만 보이고 만들지 않는다 |
+| 한글과 `\uXXXX` 바꾸기 | `편집 > 한글, \uXXXX 서로 바꾸기`. 고른 곳(없으면 파일 전체)의 `\uC800\uC7A5`를 `저장`으로 바꾸고, 바꿀 것이 없으면 거꾸로 한글을 `\uXXXX`로 바꾼다. 저장할 때 저절로 되돌리지 않으므로, ISO-8859-1로 읽는 properties(Java 8 등)는 저장하기 전에 한 번 더 누른다. 키는 `[keys]`의 `"edit.toggleEscapes"` |
 | 같은 줄 지우기 | `편집 > 같은 줄 지우기`. 고른 줄 가운데 똑같은 줄은 처음 것만 남긴다(빈 줄은 그대로). 키는 `[keys]`의 `"edit.uniqueLines"`로 정한다 |
 | 줄 끝 빈칸 지우기 | `편집 > 줄 끝 빈칸 지우기`. 고른 줄(없으면 파일 전체)의 끝에 남은 빈칸과 탭을 지운다. 저장할 때마다 지우려면 `.editorconfig`의 `trim_trailing_whitespace = true`, 키는 `[keys]`의 `"edit.trimLines"` |
 | 안 띄는 빈칸 고치기 | `편집 > 안 띄는 빈칸 고치기`. 고른 곳(없으면 파일 전체)의 전각·줄바꿈 없는 빈칸을 보통 빈칸으로 바꾸고 폭 없는 빈칸은 지운다. 키는 `[keys]`의 `"edit.fixSpaces"` |
