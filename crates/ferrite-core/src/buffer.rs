@@ -1440,6 +1440,83 @@ impl Buffer {
         fixed
     }
 
+    /// 고른 곳(없으면 글 전체)의 `\uXXXX`를 글자로 바꾼다. 바꿀 `\uXXXX`가 없으면 거꾸로 ASCII가 아닌 글자를
+    /// `\uXXXX`로 바꾼다. (글자로 바꿨는지, 바꾼 글자 수)를 돌려주고, 바꿀 것이 없으면 0이다.
+    ///
+    /// 풀면 뜻이 달라지거나 눈에 안 보이는 것(ASCII, 제어 문자, [`is_hidden_space`])과 짝이 없는 서로게이트는
+    /// `\uXXXX`로 둔다.
+    pub fn toggle_unicode_escapes(&mut self, now: Instant) -> (bool, usize) {
+        type Edits = (Vec<(Range<usize>, String)>, usize);
+        // 이어진 글자는 한 번에 바꾼다.
+        let push = |(edits, count): &mut Edits, range: Range<usize>, text: String| {
+            *count += 1;
+            match edits.last_mut() {
+                Some((last, joined)) if last.end == range.start => {
+                    last.end = range.end;
+                    joined.push_str(&text);
+                }
+                _ => edits.push((range, text)),
+            }
+        };
+        let picked: Vec<Range<usize>> = self
+            .selections()
+            .map(|s| s.range())
+            .filter(|r| !r.is_empty())
+            .collect();
+        let inside = |range: &Range<usize>| {
+            let covers = |p: &Range<usize>| p.start <= range.start && range.end <= p.end;
+            picked.is_empty() || picked.iter().any(covers)
+        };
+        let chars: Vec<char> = self.rope.chars().collect();
+        // `at`에서 시작하는 `\uXXXX`의 값
+        let unit = |at: usize| match chars.get(at..at + 6)? {
+            ['\\', 'u', hex @ ..] => hex
+                .iter()
+                .try_fold(0, |n, c| Some(n * 16 + c.to_digit(16)? as u16)),
+            _ => None,
+        };
+        let (mut decoded, mut encoded) = (Edits::default(), Edits::default());
+        let mut at = 0;
+        // 앞의 `\`가 이 글자를 가리키는지. `\\uAC00`은 `\`와 글 `uAC00`이다.
+        let mut escaped = false;
+        while at < chars.len() {
+            let ch = chars[at];
+            if let Some(first) = unit(at).filter(|_| !escaped) {
+                let units = [Some(first), unit(at + 6)].into_iter().flatten();
+                let mut len = 6;
+                if let Some(Ok(c)) = char::decode_utf16(units).next() {
+                    len *= c.len_utf16();
+                    let shown = !c.is_ascii() && !c.is_control() && !is_hidden_space(c);
+                    if shown && inside(&(at..at + len)) {
+                        push(&mut decoded, at..at + len, c.into());
+                    }
+                }
+                at += len;
+                continue;
+            }
+            // 줄을 나누는 글자는 그대로 둔다. 바꾸면 뒤 코드가 주석에 들어갈 수 있다.
+            let breaks = matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}');
+            if !ch.is_ascii() && !breaks && inside(&(at..at + 1)) {
+                let mut text: String = ch
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .map(|unit| format!("\\u{unit:04X}"))
+                    .collect();
+                if escaped {
+                    // `\가`는 이미 있는 `\`를 쓴다. 하나 더 붙이면 `\\uAC00`이 되어 풀리지 않는다.
+                    text.remove(0);
+                }
+                push(&mut encoded, at..at + 1, text);
+            }
+            escaped = ch == '\\' && !escaped;
+            at += 1;
+        }
+        let to_text = decoded.1 > 0;
+        let (edits, count) = if to_text { decoded } else { encoded };
+        self.replace_ranges(edits, now);
+        (to_text, count)
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(tx) = self.undo.pop() else {
             return false;
@@ -2374,6 +2451,73 @@ mod tests {
         assert_eq!(b.fix_hidden_spaces(t0), 1);
         assert_eq!(b.text(), "\u{3000}a b\u{3000}");
         assert_eq!(b.selection(), Selection { anchor: 1, head: 4 });
+    }
+
+    #[test]
+    fn 유니코드_이스케이프와_글자를_서로_바꾼다() {
+        let t0 = Instant::now();
+        let toggle = |text: &str| {
+            let mut b = buf(text, 0, 0);
+            let (to_text, count) = b.toggle_unicode_escapes(t0);
+            let after = b.text();
+            assert_eq!(b.undo(), count > 0, "바꿨을 때만 실행 취소 한 번");
+            assert_eq!(b.text(), text);
+            (after, to_text, count)
+        };
+        let escaped = "# a\nmsg.ok=\\uC800\\uC7A5 \\uD83D\\uDE00\n";
+        let shown = "# a\nmsg.ok=저장 😀\n";
+        assert_eq!(toggle(escaped), (shown.into(), true, 3));
+        assert_eq!(toggle(shown), (escaped.into(), false, 3));
+        // 소문자도 읽고, 섞여 있으면 먼저 글자로 모은다.
+        assert_eq!(toggle("가\\uac01"), ("가각".into(), true, 1));
+        // 풀면 뜻이 달라지거나 보이지 않는 것, 짝이 없는 서로게이트, 덜 적은 것은 둔다.
+        for kept in [
+            "\\u003D\\u000a\\u0022",
+            "\\u00A0\\u3000\\u200B\\uFEFF\\u0085\\u009F",
+            "\\uD83D \\uDE00\\uD83D\\u0041",
+            "\\uAC0 \\u+C00 \\uAC0",
+            "a\u{2028}b\u{2029}c\u{85}",
+        ] {
+            assert_eq!(toggle(kept), (kept.into(), false, 0));
+        }
+        // 짝이 없는 서로게이트 뒤의 것은 푼다.
+        let after_half = ("\\uD83D가".into(), true, 1);
+        assert_eq!(toggle("\\uD83D\\uAC00"), after_half);
+        // `\\`는 `\` 한 글자라 뒤의 uAC00은 그냥 글이다. `\가`는 있는 `\`를 쓴다.
+        assert_eq!(toggle(r"\\uAC00"), (r"\\uAC00".into(), false, 0));
+        assert_eq!(toggle(r"\\\uAC00"), (r"\\가".into(), true, 1));
+        assert_eq!(toggle(r"\가 \\가"), (r"\uAC00 \\\uAC00".into(), false, 2));
+        assert_eq!(toggle(r"\😀"), (r"\uD83D\uDE00".into(), false, 1));
+    }
+
+    #[test]
+    fn 고른_곳의_유니코드_이스케이프만_바꾼다() {
+        let t0 = Instant::now();
+        // 고른 글이 바뀐 글을 그대로 덮어 한 번 더 누르면 돌아온다.
+        let mut b = buf(r"\uAC00=\uAC01", 7, 13);
+        assert_eq!(b.toggle_unicode_escapes(t0), (true, 1));
+        assert_eq!(b.text(), r"\uAC00=각");
+        assert_eq!(b.selection(), Selection { anchor: 7, head: 8 });
+        assert_eq!(b.toggle_unicode_escapes(t0), (false, 1));
+        assert_eq!(b.text(), r"\uAC00=\uAC01");
+        assert_eq!(
+            b.selection(),
+            Selection {
+                anchor: 7,
+                head: 13
+            }
+        );
+        // 걸쳐 고른 것은 두고, 고르지 않은 앞의 `\`도 본다.
+        for (from, to) in [(1, 6), (0, 5)] {
+            let mut b = buf(r"\uAC00", from, to);
+            assert_eq!(b.toggle_unicode_escapes(t0), (false, 0));
+        }
+        let mut b = buf(r"\\uAC00", 1, 7);
+        assert_eq!(b.toggle_unicode_escapes(t0), (false, 0));
+        // 커서만 있으면 글 전체를 바꾸고, 커서는 있던 줄의 글을 따라간다.
+        let mut b = buf("\\uAC00\nab", 8, 8);
+        assert_eq!(b.toggle_unicode_escapes(t0), (true, 1));
+        assert_eq!((b.text(), b.selection().head), ("가\nab".into(), 3));
     }
 
     #[test]
