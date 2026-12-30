@@ -824,6 +824,11 @@ mod tests {
             for_language("spring-boot-properties-yaml").map(|s| s.name),
             Some("spring-boot")
         );
+        // Spring Boot 설정이 아닌 properties만 egov 서버가 본다(겹친 키).
+        let names = |id| crate::catalog::servers_for(id).map(|s| s.name).collect();
+        let (plain, boot): (Vec<_>, Vec<_>) =
+            (names("properties"), names("spring-boot-properties"));
+        assert_eq!((plain, boot), (vec!["ferrite-egov"], vec!["spring-boot"]));
         assert!(for_language("toml").is_none());
     }
 

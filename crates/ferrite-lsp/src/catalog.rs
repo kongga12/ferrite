@@ -404,11 +404,13 @@ pub const SERVERS: &[Server] = &[
         }]),
     },
     Server {
-        // egov 매퍼 진단(SQL Injection, 참조, 중복 id)과 매퍼 XML ↔ Java 이동, JSP 출력의 XSS 진단.
-        // XML의 주 서버는 lemminx, Java는 jdt.ls이고 이것은 함께 붙는 보조 서버다(JSP는 이것뿐).
+        // egov 매퍼 진단(SQL Injection, 참조, 중복 id)과 매퍼 XML ↔ Java 이동, JSP 출력의 XSS 진단,
+        // properties의 겹친 키.
+        // XML의 주 서버는 lemminx, Java는 jdt.ls이고 이것은 함께 붙는 보조 서버다(JSP와 properties는
+        // 이것뿐). Spring Boot 설정(`application*.properties`)은 `#---`로 나눈 문서마다 같은 키를 쓸 수 있어 붙지 않는다.
         // 다른 에디터는 같은 서버를 단독 실행 파일 `ferrite-egov-ls`로 쓴다.
         name: "ferrite-egov",
-        languages: &["xml", "java", "jsp"],
+        languages: &["xml", "java", "jsp", "properties"],
         version: env!("CARGO_PKG_VERSION"),
         program: "ferrite-egov-ls",
         args: &[],

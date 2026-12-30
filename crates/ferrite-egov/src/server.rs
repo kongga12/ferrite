@@ -264,6 +264,11 @@ fn is_page(path: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("js"))
 }
 
+fn is_properties(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("properties"))
+}
+
 fn is_jsp(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["jsp", "jspf", "tag"]
@@ -524,8 +529,8 @@ impl Server {
 
     /// 파일 하나의 색인을 이 내용으로 바꾼다(None이면 뺀다).
     fn reindex(&mut self, path: &Path, text: Option<&str>) {
-        if is_jsp(path) {
-            // JSP는 색인하지 않는다(열린 내용만 진단한다).
+        if is_jsp(path) || is_properties(path) {
+            // 색인하지 않는다(열린 내용만 진단한다).
         } else if is_java(path) {
             match text.map(java::parse_file).filter(|f| !f.types.is_empty()) {
                 Some(found) => self.java.insert(path.to_path_buf(), found),
@@ -558,6 +563,8 @@ impl Server {
         for (path, rope) in &self.open {
             let findings = if is_jsp(path) {
                 Some(jsp::diagnose(&rope.to_string()))
+            } else if is_properties(path) {
+                Some(duplicate_keys(rope))
             } else if is_java(path) {
                 let mut findings = self
                     .java
@@ -2467,6 +2474,25 @@ fn missing_statements(types: &[TypeDecl], index: &Index) -> Option<Vec<Finding>>
         }
     }
     bound.then_some(findings)
+}
+
+/// `.properties`에서 뒤에 같은 키가 또 있는 키. Java는 마지막 값만 쓰므로 이 줄은 고쳐도 바뀌는 것이 없다.
+fn duplicate_keys(rope: &Rope) -> Vec<Finding> {
+    let keys = spring::property_keys(&rope.to_string());
+    // 뒤의 것이 앞의 것을 덮는다.
+    let last: HashMap<&str, usize> = keys.iter().map(|(k, r)| (k.as_str(), r.start)).collect();
+    keys.iter()
+        .filter(|(key, range)| last[key.as_str()] != range.start)
+        .map(|(key, range)| Finding {
+            range: range.clone(),
+            severity: Severity::Warning,
+            code: "duplicate-key",
+            message: format!(
+                "키 '{key}'이(가) {}번째 줄에 또 있습니다. Java는 마지막 값만 쓰므로 이 값은 쓰이지 않습니다.",
+                rope.byte_to_line(last[key.as_str()]) + 1
+            ),
+        })
+        .collect()
 }
 
 fn lsp_range(rope: &Rope, range: &Range<usize>) -> lsp_types::Range {
