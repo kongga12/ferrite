@@ -1473,6 +1473,42 @@ impl Buffer {
         true
     }
 
+    /// 고른 곳마다(고른 글이 없으면 커서의 단어) 글을 `f`가 준 것으로 바꾼다. 고른 곳은 바뀐 글을 그대로
+    /// 고르고 있어 이어서 또 바꿀 수 있다. 바뀐 것이 없으면 false.
+    pub fn change_picked(&mut self, f: impl Fn(&str) -> String, now: Instant) -> bool {
+        let version = self.version;
+        self.each(|b, _| {
+            let kept = b.selection;
+            if kept.is_empty() {
+                let on_word = |pos: usize| b.rope.get_char(pos).is_some_and(|c| char_class(c) == 1);
+                // 단어 바로 뒤의 커서는 그 앞 단어로 본다.
+                let before = !on_word(kept.head) && kept.head > 0 && on_word(kept.head - 1);
+                b.select_word_at(kept.head - usize::from(before));
+            }
+            let range = b.selection.range();
+            let old = b.rope.slice(range.clone()).to_string();
+            let new = f(&old);
+            if new == old {
+                b.selection = kept;
+                return;
+            }
+            let end = range.start + new.chars().count();
+            let after = match (kept.is_empty(), kept.head < kept.anchor) {
+                (true, _) => Selection::caret(end),
+                (_, true) => Selection {
+                    anchor: end,
+                    head: range.start,
+                },
+                _ => Selection {
+                    anchor: range.start,
+                    head: end,
+                },
+            };
+            b.transact(vec![(range, new)], after, EditKind::Other, now);
+        });
+        self.version != version
+    }
+
     // ---------------------------------------------------------------- 내부
 
     /// 선택 영역이 걸친 줄 범위. 여러 줄 선택이 다음 줄 처음에서 끝나면 그 줄은 빼고 센다.
@@ -2206,6 +2242,35 @@ mod tests {
         assert_eq!(b.unique_lines(t0), 1);
         assert_eq!(b.selection(), Selection { anchor: 0, head: 4 });
         assert_eq!(b.marked_lines(), [2]);
+    }
+
+    #[test]
+    fn 고른_곳마다_글을_바꾸고_그대로_고르고_있다() {
+        let t0 = Instant::now();
+        let twice = |s: &str| s.repeat(2);
+        let mut b = buf("ab c ab", 2, 0);
+        assert!(b.change_picked(twice, t0));
+        assert_eq!(b.text(), "abab c ab");
+        assert_eq!((b.selection().anchor, b.selection().head), (4, 0));
+        // 고른 글이 없으면 커서의 단어. 단어 바로 뒤여도 된다. 커서는 바뀐 단어 뒤에 둔다.
+        for at in [5, 7] {
+            let mut b = buf("ab c ab", at, at);
+            assert!(b.change_picked(twice, t0));
+            assert_eq!((b.text(), spans(&b)), ("ab c abab".into(), vec![(9, 9)]));
+        }
+        // 여러 곳을 한꺼번에 바꾸고 한 번에 되돌린다.
+        let mut b = buf("ab c ab", 0, 2);
+        assert!(b.add_next_occurrence());
+        assert!(b.change_picked(twice, t0));
+        assert_eq!(b.text(), "abab c abab");
+        assert_eq!(b.selected_text(), "abab\nabab");
+        assert!(b.undo());
+        assert_eq!(b.text(), "ab c ab");
+        // 바뀐 것이 없으면 커서와 되돌리기 기록을 그대로 둔다.
+        let mut b = buf("ab c", 1, 1);
+        assert!(!b.change_picked(str::to_owned, t0));
+        assert_eq!(spans(&b), [(1, 1)]);
+        assert!(!b.undo());
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub enum Command {
     JoinLines,
     SortLines,
     UniqueLines,
+    ToggleNames,
     TrimLines,
     FixSpaces,
     FindInFiles,
@@ -330,6 +331,13 @@ const TABLE: &[Row] = &[
         &[],
     ),
     (
+        Command::ToggleNames,
+        "edit.toggleNames",
+        "USER_NAME, userName 서로 바꾸기",
+        &[],
+        &[],
+    ),
+    (
         Command::TrimLines,
         "edit.trimLines",
         "줄 끝 빈칸 지우기",
@@ -612,6 +620,7 @@ impl Command {
                 | Command::JoinLines
                 | Command::SortLines
                 | Command::UniqueLines
+                | Command::ToggleNames
                 | Command::TrimLines
                 | Command::FixSpaces
                 | Command::SendRequest
