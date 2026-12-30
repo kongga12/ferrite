@@ -10941,6 +10941,33 @@ mod tests {
     }
 
     #[test]
+    fn 가로로_밀린_뒤_줄_처음으로_오면_첫_글자가_줄_번호에_가리지_않는다() {
+        let long = "가나다라 ".repeat(100);
+        let (mut harness, dir) = open_text("scroll-home", "a.txt", &long);
+        let start = char_pos(&harness, &long, 0);
+        // 줄 가운데서 왼쪽으로 갈 때도 커서가 줄 번호 뒤로 들어가지 않고, 앞의 몇 글자도 보인다.
+        harness.key_press(Key::End);
+        harness.run_ok();
+        let middle = ferrite_core::buffer::Selection::caret(250);
+        let buffer = &mut harness.state_mut().docs[0].buffer;
+        buffer.set_selection(middle);
+        harness.key_press(Key::ArrowLeft);
+        harness.run_ok();
+        assert!(char_pos(&harness, &long, 0).x < 0.0, "가로로 밀렸다");
+        assert!(char_pos(&harness, &long, 249).x > start.x + 20.0);
+        for key in [Key::Home, Key::Enter] {
+            harness.key_press(Key::End);
+            harness.run_ok();
+            assert!(char_pos(&harness, &long, 0).x < 0.0, "가로로 밀렸다");
+            harness.key_press(key);
+            harness.run_ok();
+            assert_eq!(char_pos(&harness, &long, 0).x, start.x, "{key:?}");
+        }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     fn 에디터를_오른쪽_클릭해_잘라내고_붙여넣고_이름을_바꾼다() {
         use ferrite_core::buffer::Selection;
         let (mut harness, dir) = open_text("editor-menu", "a.txt", "one abc\ntwo word\n");

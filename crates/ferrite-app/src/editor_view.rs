@@ -542,7 +542,10 @@ pub fn show(
                     true => (viewport.height() / 2.0 - row_height).max(row_height),
                     false => row_height,
                 };
-                ui.scroll_to_rect(cursor.expand2(Vec2::new(char_width * 4.0, margin)), None);
+                let mut shown = cursor.expand2(Vec2::new(char_width * 4.0, margin));
+                // 줄 번호 칸은 밀리지 않고 글 위에 겹쳐 그려지므로 그 폭도 비운다.
+                shown.min.x -= geom.gutter;
+                ui.scroll_to_rect(shown, None);
             }
             let cursor = cursor_rect(ui, buffer, state, &geom, opts.inlay_hints);
             if response.has_focus() {
