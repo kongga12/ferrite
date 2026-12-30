@@ -5170,7 +5170,13 @@ impl FerriteApp {
                         (None, _, None) => "일반 텍스트".to_owned(),
                     });
                     let (line, col) = doc.buffer.pos_to_line_col(doc.buffer.selection().head);
-                    ui.label(format!("줄 {}, 열 {}", line + 1, col + 1));
+                    let picked = match doc.buffer.picked() {
+                        (0, ..) => String::new(),
+                        (1, 1, chars) => format!(" ({chars}자 고름)"),
+                        (1, lines, chars) => format!(" ({lines}줄, {chars}자 고름)"),
+                        (places, _, chars) => format!(" ({places}곳, {chars}자 고름)"),
+                    };
+                    ui.label(format!("줄 {}, 열 {}{picked}", line + 1, col + 1));
                 }
                 self.git.status_bar(ui);
                 // 남은 폭에 상태 메시지를 둔다. 길면 말줄임으로 잘라 오른쪽 항목과 겹치지 않게 한다.
@@ -10555,6 +10561,23 @@ mod tests {
         }));
         toggle(&mut harness, "공백 문자 숨기기");
         assert_eq!(marks(&harness), []);
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 고른_줄과_글자_수를_상태_줄에_보인다() {
+        let (mut harness, dir) = open_text("picked", "a.txt", "ab\ncd ab\n");
+        harness.get_by_label("줄 1, 열 1");
+        for (key, shown) in [
+            (Key::D, "줄 1, 열 3 (2자 고름)"),
+            (Key::D, "줄 2, 열 6 (2곳, 4자 고름)"),
+            (Key::A, "줄 3, 열 1 (2줄, 7자 고름)"),
+        ] {
+            harness.key_press_modifiers(Modifiers::COMMAND, key);
+            harness.run_ok();
+            harness.get_by_label(shown);
+        }
         drop(harness);
         remove_project(&dir);
     }

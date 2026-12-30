@@ -448,6 +448,17 @@ impl Buffer {
         std::iter::once(self.selection).chain(self.extra.iter().copied())
     }
 
+    /// 고른 곳의 수, 주 커서가 고른 줄 수(줄 다루기 명령이 보는 줄), 고른 글자 수(줄바꿈은 빼고).
+    pub fn picked(&self) -> (usize, usize, usize) {
+        let picked = self.selections().filter(|s| !s.is_empty());
+        let (places, chars) = picked.fold((0, 0), |(places, chars), s| {
+            let r = s.range();
+            let breaks = self.rope.char_to_line(r.end) - self.rope.char_to_line(r.start);
+            (places + 1, chars + r.len() - breaks)
+        });
+        (places, self.selected_lines().len(), chars)
+    }
+
     /// 주 커서 말고 더 둔 커서들.
     pub fn extra_selections(&self) -> &[Selection] {
         &self.extra
@@ -2147,6 +2158,25 @@ mod tests {
             assert!(!b.sort_lines(t0));
             assert_eq!(b.text(), "b\na\n");
         }
+    }
+
+    #[test]
+    fn 고른_줄과_글자를_센다() {
+        let t0 = Instant::now();
+        let picked = |anchor, head| buf("가나\nab c\n\nd", anchor, head).picked();
+        assert_eq!(picked(1, 1), (0, 1, 0));
+        assert_eq!(picked(1, 2), (1, 1, 1));
+        // 거꾸로 골라도 같고, 줄바꿈은 글자로 세지 않는다.
+        assert_eq!(picked(5, 1), (1, 2, 3));
+        // 다음 줄 처음에서 끝나면 그 줄은 빼고, 빈 줄은 센다.
+        assert_eq!(picked(0, 3), (1, 1, 2));
+        assert_eq!(picked(0, 10), (1, 4, 7));
+        // 여러 곳은 글자를 더한다.
+        let mut b = buf("ab ab ab", 0, 2);
+        assert!(b.add_next_occurrence());
+        assert_eq!(b.picked(), (2, 1, 4));
+        b.insert("x", t0);
+        assert_eq!(b.picked().0, 0);
     }
 
     #[test]
