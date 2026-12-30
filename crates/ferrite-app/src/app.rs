@@ -431,6 +431,8 @@ fn apply_settings(ctx: &egui::Context, settings: &Settings) {
         if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Monospace) {
             font.size = size;
         }
+        // egui 0.37은 미끄러지는 동안 다시 스크롤을 청하면 목적지를 한 프레임 전 자리로 셈해 어긋난다.
+        style.scroll_animation = egui::style::ScrollAnimation::none();
     });
 }
 
@@ -10938,6 +10940,45 @@ mod tests {
         assert!(asked.any(|c| *c == request), "{request:?}");
         harness.event(event);
         harness.run_ok();
+    }
+
+    #[test]
+    fn 화면이_따라오는_동안_다음_키를_눌러도_첫_글자가_가리지_않는다() {
+        let long = "가나다라 ".repeat(100);
+        let dir = real_path(&search_project("scroll-race"));
+        let file = dir.join("a.txt");
+        fs::write(&file, &long).unwrap();
+        let root = dir.clone();
+        let mut harness = harness_builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_eframe(move |cc| FerriteApp::new(cc, Some(root)));
+        // 시험 도구는 앱을 만든 뒤 스크롤 애니메이션을 끈다. egui의 기본값으로 되돌리고 앱의 설정을 다시 입힌다.
+        harness
+            .ctx
+            .all_styles_mut(|s| s.scroll_animation = Default::default());
+        apply_settings(&harness.ctx, &Settings::default());
+        harness.state_mut().open_file(file);
+        harness.run_steps(5);
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.run_steps(5);
+        let start = char_pos(&harness, &long, 0);
+        for key in [Key::Home, Key::Enter] {
+            for frames in [0, 4, 9, 14] {
+                harness.key_press(Key::End);
+                harness.run_steps(frames);
+                harness.key_press(key);
+                harness.run_steps(30);
+                let x = char_pos(&harness, &long, 0).x;
+                assert_eq!(x, start.x, "{key:?}, {frames}프레임 뒤");
+                harness.key_press_modifiers(Modifiers::COMMAND, Key::Home);
+                harness.run_steps(30);
+            }
+        }
+        drop(harness);
+        remove_project(&dir);
     }
 
     #[test]
