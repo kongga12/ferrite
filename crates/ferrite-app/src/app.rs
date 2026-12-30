@@ -5813,6 +5813,8 @@ impl FerriteApp {
                             self.focus_editor = true;
                         }
                     }
+                    self.focus_editor |=
+                        crate::sql_console::log_sql_item(ui, &doc.buffer.selected_text());
                     ui.separator();
                     for (command, enabled) in [
                         (Command::Definition, true),
@@ -14230,6 +14232,11 @@ third"
     /// 터미널에 `at B.java:42 end`를 찍고 그 `B.java:42`의 가운데를 함께 돌려준다.
     /// 한 프레임을 0.05초로 해 여러 번 누르기가 egui의 간격(0.3초) 안에 들어간다.
     fn terminal_with_place() -> (Harness<'static, FerriteApp>, egui::Pos2) {
+        terminal_with_line("at B.java:42 end")
+    }
+
+    /// 터미널에 `line`을 찍고, 그 줄의 여덟째 칸 자리를 준다.
+    fn terminal_with_line(line: &str) -> (Harness<'static, FerriteApp>, egui::Pos2) {
         let mut harness = harness_builder()
             .with_size(egui::vec2(1200.0, 800.0))
             .with_step_dt(0.05)
@@ -14238,12 +14245,9 @@ third"
         harness.key_press_modifiers(Modifiers::CTRL, Key::Backtick);
         wait_for_terminal(&mut harness, |text| !text.trim().is_empty());
         let terminal = harness.query_by_role(egui::accesskit::Role::Terminal);
-        terminal.unwrap().type_text("echo 'at B.java:42 end'");
+        terminal.unwrap().type_text(&format!("echo '{line}'"));
         harness.key_press(Key::Enter);
-        let output = |text: &str| {
-            text.lines()
-                .position(|line| line.trim_end() == "at B.java:42 end")
-        };
+        let output = |text: &str| text.lines().position(|row| row.trim_end() == line);
         // 다음 프롬프트가 뜨며 화면이 밀리면 아래에서 잡은 줄이 어긋나니 프롬프트까지 기다린다.
         wait_for_terminal(&mut harness, |text| {
             output(text).is_some_and(|row| {
@@ -14370,6 +14374,89 @@ third"
         let field = harness.get_by_role(egui::accesskit::Role::TextInput);
         assert_eq!(field.value().as_deref(), Some("B.java:42"));
         assert!(field.is_focused());
+    }
+
+    #[test]
+    fn 고른_mybatis_로그를_오른쪽_클릭해_실행할_sql로_복사한다() {
+        const ITEM: &str = "실행할 SQL로 복사";
+        const LOG: &str = "Preparing: SELECT ?\nParameters: 홍(String)\n";
+        let copied = |h: &mut Harness<'_, FerriteApp>, sql: &str| {
+            h.get_by_label(ITEM).click();
+            h.step();
+            let copied = egui::OutputCommand::CopyText(sql.into());
+            let commands = &h.output().platform_output.commands;
+            assert!(commands.contains(&copied), "{commands:?}");
+            h.run_ok();
+        };
+        let (mut harness, dir) = open_text("log-sql", "a.txt", LOG);
+        let pick = |h: &mut Harness<'_, FerriteApp>, head: usize| {
+            let picked = ferrite_core::buffer::Selection { anchor: 0, head };
+            h.state_mut().docs[0].buffer.set_selection(picked);
+            h.run_ok();
+            right_click_on(h, "Preparing: SELECT ?", 2);
+        };
+
+        // 에디터. 로그가 아니면 항목이 없고, 값이 모자라면 누를 수 없고 까닭을 보인다.
+        pick(&mut harness, 5);
+        assert!(harness.query_by_label(ITEM).is_none());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        pick(&mut harness, 19);
+        let item = harness.get_by_label(ITEM);
+        assert!(item.accesskit_node().is_disabled());
+        item.hover();
+        harness.run_ok();
+        assert!(
+            harness
+                .query_by_label_contains("값이 맞지 않습니다")
+                .is_some()
+        );
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        pick(&mut harness, LOG.chars().count());
+        copied(&mut harness, "SELECT '홍'");
+        let editor = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+        assert!(editor.is_focused());
+        assert_eq!(harness.state().docs[0].buffer.text(), LOG);
+
+        // 디버그 출력.
+        let app = harness.state_mut();
+        let log = LOG.replace('홍', "김");
+        app.debugger.push_console(&log);
+        dock::show(&mut app.layout, Pane::DebugConsole);
+        harness.run_ok();
+        right_click_on(&mut harness, &log, 2);
+        assert!(harness.query_by_label(ITEM).is_none());
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        let pos = char_pos(&harness, &log, 2);
+        for pressed in [true, false] {
+            press(&harness, pos, egui::PointerButton::Primary, pressed);
+        }
+        harness.run_ok();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.run_ok();
+        right_click_on(&mut harness, &log, 2);
+        copied(&mut harness, "SELECT '김'");
+        // 이어서 누르는 키는 디버그 출력으로 온다.
+        harness.event(egui::Event::Copy);
+        harness.step();
+        let whole = egui::OutputCommand::CopyText(log);
+        let commands = &harness.output().platform_output.commands;
+        assert!(commands.contains(&whole), "{commands:?}");
+        drop(harness);
+        remove_project(&dir);
+
+        // 터미널.
+        let (mut harness, pos) = terminal_with_line("Preparing: SELECT 1");
+        for pressed in [true, false, true, false, true, false] {
+            press(&harness, pos, egui::PointerButton::Primary, pressed);
+        }
+        harness.run_ok();
+        right_click(&mut harness, pos);
+        copied(&mut harness, "SELECT 1");
+        let screen = harness.query_by_role(egui::accesskit::Role::Terminal);
+        assert!(screen.unwrap().is_focused());
     }
 
     #[test]
