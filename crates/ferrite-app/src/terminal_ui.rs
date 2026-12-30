@@ -283,6 +283,9 @@ impl TerminalPanel {
                 ui.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             find_picked = item(ui, !tab.terminal.alt_screen(), "찾기", FIND);
+            if let Some(text) = tab.terminal.selection_text() {
+                self.focus |= crate::sql_console::log_sql_item(ui, &text);
+            }
         });
         if menu.is_some() {
             // 메뉴를 닫는 Esc가 셸에도 가면 PowerShell이 치던 명령을 지운다.

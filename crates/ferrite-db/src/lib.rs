@@ -9,6 +9,7 @@ pub mod edit;
 pub mod export;
 pub mod jdbc;
 mod lex;
+pub mod log;
 mod mysql;
 mod origin;
 mod postgres;

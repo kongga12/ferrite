@@ -2465,7 +2465,7 @@ impl Debugger {
 
     /// 출력을 오른쪽 클릭한 메뉴. 항목을 누르거나 `Esc`로 닫아 출력에 포커스를 돌려줘야 하면 true.
     fn menu_ui(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
-        let (mut copy, mut find, mut clear) = (false, false, false);
+        let (mut copy, mut sql, mut find, mut clear) = (false, false, false, false);
         let menu = response.context_menu(|ui| {
             let item = |ui: &mut egui::Ui, enabled, label, key: Option<&egui::KeyboardShortcut>| {
                 let key = key.map_or_else(String::new, |key| ui.ctx().format_shortcut(key));
@@ -2474,6 +2474,7 @@ impl Debugger {
             };
             copy = item(ui, self.selected().is_some(), "복사", Some(&COPY));
             find = item(ui, true, "찾기", Some(&FIND));
+            sql = crate::sql_console::log_sql_item(ui, self.selected().unwrap_or_default());
             ui.separator();
             clear = item(ui, !self.console.is_empty(), "출력 지우기", None);
         });
@@ -2491,7 +2492,7 @@ impl Debugger {
             self.found = None;
         }
         let escape = menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-        copy || find || clear || escape
+        copy || sql || find || clear || escape
     }
 
     /// 디버그 출력에서 고른 글자.

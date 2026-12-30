@@ -916,6 +916,26 @@ impl SqlConsole {
     }
 }
 
+/// 고른 글에 MyBatis 로그가 있을 때만 메뉴에 놓는, 값을 채운 SQL을 복사하는 항목. 눌렀으면 true.
+pub fn log_sql_item(ui: &mut egui::Ui, picked: &str) -> bool {
+    if !ferrite_db::log::has_sql(picked) {
+        return false;
+    }
+    let sql = ferrite_db::log::fill(picked);
+    let item = ui.add_enabled(sql.is_ok(), egui::Button::new("실행할 SQL로 복사"));
+    match sql {
+        Ok(sql) if item.clicked() => {
+            ui.copy_text(sql);
+            true
+        }
+        Ok(_) => false,
+        Err(why) => {
+            item.on_disabled_hover_text(why);
+            false
+        }
+    }
+}
+
 fn first_line(sql: &str) -> String {
     let line = sql.lines().next().unwrap_or_default();
     let mut short: String = line.chars().take(60).collect();
