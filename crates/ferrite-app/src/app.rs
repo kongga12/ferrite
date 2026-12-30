@@ -112,6 +112,7 @@ const NO_LINE_BELOW: &str = "아래에 합칠 줄이 없습니다";
 const NO_HIDDEN_SPACES: &str = "고칠 빈칸이 없습니다";
 const NO_TRAILING_SPACES: &str = "줄 끝에 지울 빈칸이 없습니다";
 const NO_SAME_LINES: &str = "고른 줄에 같은 줄이 없습니다";
+const NO_NAMES: &str = "바꿀 영문 이름이 없습니다";
 const NO_LINES_TO_SORT: &str = "정렬할 줄을 두 줄 이상 고르세요";
 
 /// 그 언어의 괄호 짝(언어 확장이 적지 않았으면 기본).
@@ -2074,6 +2075,7 @@ impl FerriteApp {
             | Command::JoinLines
             | Command::SortLines
             | Command::UniqueLines
+            | Command::ToggleNames
             | Command::TrimLines
             | Command::FixSpaces => {
                 let Some(i) = self.active else {
@@ -2100,6 +2102,10 @@ impl FerriteApp {
                         if done {
                             self.status = format!("같은 줄 {removed}개를 지웠습니다");
                         }
+                    }
+                    Command::ToggleNames => {
+                        let toggle = ferrite_codegen::crud::toggle_names;
+                        (done, why) = (doc.buffer.change_picked(toggle, now), NO_NAMES)
                     }
                     Command::TrimLines => {
                         let trimmed = doc.buffer.trim_picked_lines(now);
@@ -4243,6 +4249,7 @@ impl FerriteApp {
                         Command::UniqueLines,
                         Command::TrimLines,
                         Command::FixSpaces,
+                        Command::ToggleNames,
                     ] {
                         let item = egui::Button::new(command.label())
                             .shortcut_text(self.keys.text(&ctx, command));
@@ -10623,6 +10630,27 @@ mod tests {
             harness.run_ok();
             harness.get_by_label(shown);
         }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
+    fn 메뉴로_열_이름과_필드_이름을_서로_바꾼다() {
+        let (mut harness, dir) = open_text("toggle-names", "a.txt", "USER_NAME = 가\n");
+        let toggle = |h: &mut Harness<'_, FerriteApp>| {
+            h.get_by_label("편집").click();
+            h.run_ok();
+            h.get_by_label_contains("USER_NAME, userName").click();
+            h.run_ok();
+            let app = h.state();
+            (app.docs[0].buffer.text(), app.status.clone())
+        };
+        assert_eq!(toggle(&mut harness).0, "userName = 가\n");
+        assert_eq!(toggle(&mut harness).0, "USER_NAME = 가\n");
+        harness.key_press(Key::End);
+        harness.run_ok();
+        let none = ("USER_NAME = 가\n".into(), NO_NAMES.into());
+        assert_eq!(toggle(&mut harness), none);
         drop(harness);
         remove_project(&dir);
     }

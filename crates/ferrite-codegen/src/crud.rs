@@ -749,6 +749,53 @@ pub fn camel_case(column: &str) -> String {
     out
 }
 
+/// 글에 든 영문 이름을 열 이름(`USER_NAME`)과 필드 이름(`userName`)으로 서로 바꾼다. 방향은 글마다 하나다:
+/// `userName` 꼴이 있거나 모두 소문자 한 단어면 열 이름으로, 아니면 필드 이름으로. 한글이 섞인 이름은 둔다.
+pub fn toggle_names(text: &str) -> String {
+    let is_name = |word: &str| word.is_ascii() && word.contains(|c: char| c.is_ascii_alphabetic());
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let names = || text.split(|c| !in_word(c)).filter(|w| is_name(w));
+    let upper = |w: &str| w.contains(|c: char| c.is_ascii_uppercase());
+    let lower = |w: &str| w.contains(|c: char| c.is_ascii_lowercase());
+    let to_column = names().any(|w| !w.contains('_') && upper(w) && lower(w))
+        || !names().any(|w| w.contains('_') || upper(w));
+    // 낱말이 끝나는 자리마다 잘라, 낱말과 그 뒤의 글자 하나를 함께 다룬다.
+    text.split_inclusive(|c| !in_word(c))
+        .map(|part| {
+            let word = part.trim_end_matches(|c| !in_word(c));
+            let rest = &part[word.len()..];
+            match is_name(word) {
+                true if to_column => column_case(word) + rest,
+                true => camel_case(word) + rest,
+                false => part.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// 필드 이름 → 열 이름(`userName` → `USER_NAME`, `fileURLPath` → `FILE_URL_PATH`).
+fn column_case(field: &str) -> String {
+    // 이미 열 이름이다(`A1B`를 `A1_B`로 끊지 않는다).
+    if !field.contains(|c: char| c.is_ascii_lowercase()) {
+        return field.to_owned();
+    }
+    let chars: Vec<char> = field.chars().collect();
+    let mut out = String::with_capacity(field.len() + 4);
+    for (i, c) in chars.iter().enumerate() {
+        let after_word =
+            i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+        // 줄임말(`URL`)은 한 낱말로 두고, 다음 낱말의 첫 글자에서 끊는다.
+        let after_acronym = i > 0
+            && chars[i - 1].is_ascii_uppercase()
+            && chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+        if c.is_ascii_uppercase() && (after_word || after_acronym) {
+            out.push('_');
+        }
+        out.push(c.to_ascii_uppercase());
+    }
+    out
+}
+
 /// 표 이름 → 클래스 이름(`TB_BOARD` → `Board`, `comtn_bbs_master` → `ComtnBbsMaster`).
 pub fn class_name(table: &str) -> String {
     let upper = table.to_ascii_uppercase();
@@ -779,6 +826,37 @@ fn first_lower(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::ddl;
+
+    #[test]
+    fn 열_이름과_필드_이름을_서로_바꾼다() {
+        for (column, field) in [
+            ("USER_NAME", "userName"),
+            ("FILE_URL_PATH", "fileUrlPath"),
+            ("ADDR1_NAME2", "addr1Name2"),
+            ("ID", "id"),
+            // 여러 이름과 그 밖의 글자, 한글.
+            ("USER_ID, #{USER_NAME}\n가", "userId, #{userName}\n가"),
+        ] {
+            assert_eq!(toggle_names(column), field);
+            assert_eq!(toggle_names(field), column);
+        }
+        assert_eq!(toggle_names("user_name"), "userName");
+        assert_eq!(toggle_names("UserName"), "USER_NAME");
+        assert_eq!(
+            toggle_names("fileURLPath, userID"),
+            "FILE_URL_PATH, USER_ID"
+        );
+        // 한 글 안에서는 한쪽으로만 바꾼다.
+        assert_eq!(toggle_names("userName, id"), "USER_NAME, ID");
+        assert_eq!(toggle_names("user_name, id"), "userName, id");
+        assert_eq!(
+            toggle_names("userName, USER_ID, A1B"),
+            "USER_NAME, USER_ID, A1B"
+        );
+        for kept in ["", "123 _ = ()", "사용자_명", "사용자_NM"] {
+            assert_eq!(toggle_names(kept), kept);
+        }
+    }
 
     #[test]
     fn 이름과_타입을_정한다() {
