@@ -2671,6 +2671,17 @@ impl FerriteApp {
     /// 활성 문서의 `pos` 위치로 언어 서버 요청을 보낸다. 응답은 `on_lsp_response`에서 처리한다.
     fn lsp_request(&mut self, kind: LspRequest, pos: usize) {
         self.beside = false;
+        // 이 요청들은 잘되면 말없이 옮기거나 목록을 연다. 앞의 "찾지 못했습니다"가 남으면 실패한 것처럼 보인다.
+        if matches!(
+            kind,
+            LspRequest::Definition
+                | LspRequest::Implementation
+                | LspRequest::References
+                | LspRequest::CallHierarchy
+                | LspRequest::CodeActions
+        ) {
+            self.status.clear();
+        }
         if matches!(kind, LspRequest::Definition) && self.ask_handlers(pos) {
             return;
         }
@@ -12111,6 +12122,41 @@ third"
     }
 
     #[test]
+    fn 이동을_다시_청하면_앞의_알림을_지우고_호버와_자동완성은_그대로_둔다() {
+        let dir = real_path(&search_project("stale-notice"));
+        let file = dir.join("a.txt");
+        fs::write(&file, "글\n").unwrap();
+        let mut harness =
+            harness_builder().build_eframe(|cc| FerriteApp::new(cc, Some(dir.clone())));
+        let app = harness.state_mut();
+        // 언어 서버가 없는 문서라 답이 오지 않는다. 남는 것은 청할 때 한 일뿐이다.
+        app.open_file(file);
+        let mut after = |kind: LspRequest| {
+            app.status = "정의를 찾지 못했습니다".into();
+            app.request_at_cursor(kind);
+            app.status.clone()
+        };
+        for kind in [
+            LspRequest::Definition,
+            LspRequest::Implementation,
+            LspRequest::References,
+            LspRequest::CallHierarchy,
+            LspRequest::CodeActions,
+        ] {
+            assert_eq!(after(kind), "");
+        }
+        for kind in [LspRequest::Hover, LspRequest::Completion(Some('.'))] {
+            assert_eq!(
+                after(kind),
+                "정의를 찾지 못했습니다",
+                "사용자가 청한 것이 아니다"
+            );
+        }
+        drop(harness);
+        remove_project(&dir);
+    }
+
+    #[test]
     #[ignore = "`cargo build -p ferrite-egov`로 만든 ferrite-egov-ls가 PATH에 있어야 한다"]
     fn 내장_egov_서버로_매퍼_조각의_참조를_보이고_이름을_바꾼다() {
         assert!(ferrite_lsp::client::find_program("ferrite-egov-ls").is_some());
@@ -12149,6 +12195,24 @@ third"
         assert_eq!(&*harness.state().docs[0].buffer.text(), renamed);
         let status = &harness.state().status;
         assert!(status.contains("파일 1개, 2곳"), "{status}");
+        // 정의를 찾지 못한 뒤 다시 가면 그 알림이 남지 않는다.
+        let mut definition = |line: usize, column: usize, done: &dyn Fn(&FerriteApp) -> bool| {
+            let app = harness.state_mut();
+            let buffer = &mut app.docs[0].buffer;
+            buffer.move_to(buffer.line_start(line) + column, false);
+            app.request_at_cursor(LspRequest::Definition);
+            assert!(
+                run_until_slow(&mut harness, done),
+                "{}",
+                harness.state().status
+            );
+        };
+        definition(3, 6, &|app| app.status == "정의를 찾지 못했습니다");
+        definition(3, 28, &|app| {
+            let buffer = &app.docs[0].buffer;
+            buffer.pos_to_line_col(buffer.selection().head).0 == 1
+        });
+        assert_eq!(harness.state().status, "");
         // 이름 밖에서는 "참조가 없다"고 하지 않는다.
         ask(&mut harness, 3, 6);
         assert!(run_until_slow(&mut harness, |app| app
