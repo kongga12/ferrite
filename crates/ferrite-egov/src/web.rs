@@ -15,6 +15,9 @@ const INCLUDE_TAGS: [(&str, &str); 3] = [
     ("c:import", "url"),
 ];
 
+/// 메시지 키를 받는 (태그, 속성).
+const MESSAGE_TAGS: [(&str, &str); 2] = [("<spring:message", "code"), ("<fmt:message", "key")];
+
 /// 이 파일을 담은 웹 루트. 없으면 첫 번째(웹 루트가 하나뿐인 보통 프로젝트).
 pub fn web_root_for<'a>(roots: &'a [PathBuf], file: &Path) -> Option<&'a PathBuf> {
     roots
@@ -81,6 +84,20 @@ pub fn include_at(text: &str, offset: usize) -> Option<&str> {
     let value = attribute_range(&text[tag.start..end], name)?;
     let value = tag.start + value.start..tag.start + value.end;
     within(&value).then(|| &text[value])
+}
+
+/// 커서가 메시지 태그의 키 값 안이면 그 키(`<spring:message code>`, `<fmt:message key>`).
+/// 이 태그는 다른 태그의 속성값(`title="<spring:message …/>"`)이나 스크립트 안에도 두므로, 문서를 훑지 않고
+/// 커서 앞의 가장 가까운 `<`만 본다.
+pub fn message_key_at(text: &str, offset: usize) -> Option<&str> {
+    let tag = &text[text[..offset].rfind('<')?..];
+    let at = offset - (text.len() - tag.len());
+    let (name, attribute) = MESSAGE_TAGS
+        .iter()
+        .find(|(name, _)| tag.starts_with(name))?;
+    let value = attribute_range(&tag[name.len()..], attribute)?;
+    let value = name.len() + value.start..name.len() + value.end;
+    (value.start <= at && at <= value.end).then(|| &tag[value])
 }
 
 /// 정적 include(`<%@ include file %>`) 경로들. taglib 선언을 공통 파일에 모아 두는 경우를 따라간다.
@@ -454,6 +471,46 @@ mod tests {
                 "../common/top.jsp?menu=1"
             ]
         );
+    }
+
+    #[test]
+    fn 커서_자리의_메시지_키를_안다() {
+        // `|`가 커서다.
+        let key = |marked: &str| {
+            let offset = marked.find('|').unwrap();
+            message_key_at(&marked.replace('|', ""), offset).map(str::to_owned)
+        };
+        for (marked, want) in [
+            (r#"<spring:message code="|a.b" />"#, Some("a.b")),
+            (r#"<spring:message code="a.b|" />"#, Some("a.b")),
+            // 다른 태그의 속성값, 스크립트, 앞에 쓴 다른 속성.
+            (
+                r#"<input value="<spring:message code='btn.|save'/>">"#,
+                Some("btn.save"),
+            ),
+            (
+                r#"<script>alert("<spring:message code='c|d'/>");</script>"#,
+                Some("cd"),
+            ),
+            (
+                "<spring:message arguments='${a > b}'\n  code='e|f'/>",
+                Some("ef"),
+            ),
+            (r#"<fmt:message key="g|h" var="x"/>"#, Some("gh")),
+            // 값 밖, 키가 아닌 속성, 다른 태그.
+            (r#"<spring:message code|="a.b"/>"#, None),
+            (r#"<spring:message code="a.b" text="기|본"/>"#, None),
+            (r#"<spring:message code="a.b"/> 글|자"#, None),
+            (r#"<spring:message text="기|본"/><a code="x"/>"#, None),
+            (r#"<fmt:message code="a|b"/>"#, None),
+            (
+                r#"<c:out value="긴 값을 둔다" code="a|b"/><spring:message code="c"/>"#,
+                None,
+            ),
+            ("글|자", None),
+        ] {
+            assert_eq!(key(marked).as_deref(), want, "{marked}");
+        }
     }
 
     #[test]
