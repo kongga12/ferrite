@@ -72,7 +72,7 @@ Rust로 작성한 크로스플랫폼(Windows / macOS / Linux) 경량 IDE.
     - 자동완성: `#{}`(iBatis `#…#`) 안의 VO 필드·`@Param` 이름, resultType·parameterType 클래스 이름(별칭 포함), resultMap의 property.
     - JSP 자동완성: taglib의 태그 이름(`<c:`), 사용자 정의 태그의 속성(필수 먼저, 이미 쓴 것 제외), EL 함수(`${fn:`). TLD는 프로젝트, `WEB-INF/lib`, 로컬 Maven 저장소(JSTL·Spring·egov `ui:`·Tiles)에서 읽는다.
     - JSP 이동(F12): include 경로(`<%@ include file>`, `<jsp:include page>`, `<c:import url>`) → 그 파일, 컨트롤러의 뷰 이름(`return "sample/list"`, 상수로 쓴 `return Views.LIST`, `void` 처리 메서드는 메서드 이름에서, 요청 경로로 만든 뷰 이름) → 뷰 리졸버 접두사·접미사로 찾은 JSP(Tiles 정의 이름이면 `tiles.xml`의 그 정의가 적은 JSP, `*/*.tiles` 같은 와일드카드와 `extends`로 물려받은 속성, 속성 값으로 넣은 다른 정의 포함). 화면의 요청 주소(`form action`, `<c:url>`, JSP 안 스크립트나 따로 둔 `.js`의 `"/member/list.do"`)와 컨트롤러의 `"redirect:/…"`·`"forward:/…"` → 그 요청을 처리하는 컨트롤러 메서드.
-    - JSP 메시지 키 이동(F12): `<spring:message code>`, `<fmt:message key>` → 그 키를 둔 `.properties`의 줄(언어마다 파일이 있으면 모두).
+    - 메시지 키 이동(F12): JSP의 `<spring:message code>`, `<fmt:message key>`와 Java의 문자열(`getMessage("btn.save")`) → 그 키를 둔 `.properties`의 줄(언어마다 파일이 있으면 모두).
     - JSP: 이스케이프 없이 출력하는 EL(`${…}`)·`<%= %>`를 알린다. 요청 값(`param`·`header`·`cookie`, `request.getParameter`)은 경고, 그 밖의 값은 정보다. `<c:out>`·`fn:escapeXml`로 감싸면 사라진다.
     - Spring XML 설정: 없는 빈 참조·프로젝트 클래스·property를 경고하고, 빈·class·property·`${키}`(→ `.properties`)·import로 이동하며, class·빈 이름·property·프로퍼티 키를 완성한다.
     - properties: 뒤에 같은 키가 또 있어 쓰이지 않는 키를 경고한다(Java는 마지막 값만 쓴다). Spring Boot 설정(`application*`, `bootstrap*`)은 빼고 본다.

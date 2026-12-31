@@ -793,6 +793,95 @@ fn jsp의_메시지_키에서_properties의_그_줄로_이동한다() {
 }
 
 #[test]
+fn java의_메시지_키에서_properties의_그_줄로_이동한다() {
+    use ferrite_lsp::features::{parse_locations, position_params};
+
+    let root = project("java-message-key");
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        fs::write(&file, text).unwrap();
+        file
+    };
+    write(
+        "message_ko.properties",
+        "title=목록\nbtn.save=저장\nsave=따로\nboard.list=게시판\n",
+    );
+    write("message_en.properties", "btn.save=Save\n");
+    write(
+        "Board_SQL.xml",
+        "<mapper namespace=\"board\">\n  <select id=\"list\">SELECT 1</select>\n</mapper>\n",
+    );
+    let text = r#"package demo;
+
+public class BoardController {
+    private static final String LABEL = "title";
+    private static final String PREFIX = "btn.";
+
+    void save() {
+        source.getMessage("btn.save", null, locale);
+        source.getMessage("btn.none");
+        dao.selectList("board.list");
+        model.get(LABEL);
+        source.getMessage(PREFIX + "save");
+    }
+}
+"#;
+    let java = write("BoardController.java", text);
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&java, "java", 1, text);
+    // `call`의 `word` 안에서 이동한 (파일 이름, 줄).
+    let mut go = |call: &str, word: &str| {
+        let at = text.find(call).unwrap() + call.find(word).unwrap() + 2;
+        let rope = Rope::from_str(text);
+        let params = position_params(&java, &rope, rope.byte_to_char(at), encoding).unwrap();
+        let id = lsp.request("textDocument/definition", params);
+        parse_locations(&response(&lsp, id))
+            .into_iter()
+            .map(|t| {
+                let name = t.path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, t.range.start.line)
+            })
+            .collect::<Vec<_>>()
+    };
+    let at = |name: &str, line: u32| (name.to_owned(), line);
+    assert_eq!(
+        go("getMessage(\"btn.save\"", "btn.save"),
+        [
+            at("message_en.properties", 0),
+            at("message_ko.properties", 1)
+        ]
+    );
+    assert!(go("getMessage(\"btn.none\"", "btn.none").is_empty());
+    assert_eq!(
+        go("selectList(\"board.list\"", "board.list"),
+        [at("Board_SQL.xml", 1)],
+        "매퍼 문장이면 이름이 같은 키는 섞지 않는다"
+    );
+    assert!(
+        go("get(LABEL)", "LABEL").is_empty(),
+        "상수 이름에서는 선언으로만 간다(jdt.ls)"
+    );
+    assert!(
+        go("PREFIX + \"save\"", "save").is_empty(),
+        "이은 글의 조각은 키가 아니다"
+    );
+
+    drop(lsp);
+    for _ in 0..50 {
+        if fs::remove_dir_all(&root).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn spring_xml과_jpa를_검증하고_이동하고_완성한다() {
     use ferrite_lsp::features::{
         completion_params, parse_completion, parse_locations, position_params,
