@@ -841,7 +841,7 @@ public class BoardController {
         let rope = Rope::from_str(text);
         let params = position_params(&java, &rope, rope.byte_to_char(at), encoding).unwrap();
         let id = lsp.request("textDocument/definition", params);
-        parse_locations(&response(&mut lsp, id))
+        parse_locations(&response(&lsp, id))
             .into_iter()
             .map(|t| {
                 let name = t.path.file_name().unwrap().to_string_lossy().into_owned();
