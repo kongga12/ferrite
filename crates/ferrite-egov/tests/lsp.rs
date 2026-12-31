@@ -717,6 +717,82 @@ fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
 }
 
 #[test]
+fn jsp의_메시지_키에서_properties의_그_줄로_이동한다() {
+    use ferrite_lsp::features::{parse_locations, position_params};
+
+    let root = project("message-key");
+    let messages = root.join("src/main/resources/message");
+    fs::create_dir_all(&messages).unwrap();
+    let ko = messages.join("message_ko.properties");
+    let ko_text = "title=목록\nbtn.save=저장\nbtn.save=저장하기\n";
+    fs::write(&ko, ko_text).unwrap();
+    fs::write(messages.join("message_en.properties"), "btn.save=Save\n").unwrap();
+    let page = root.join("list.jsp");
+    let text = "<input value=\"<spring:message code='btn.save'/>\">\n<spring:message code=\"btn.new\"/>\n<spring:message code=\"btn.none\"/>\n";
+    fs::write(&page, text).unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let mut lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    let encoding = lsp.encoding();
+    lsp.did_open(&page, "jsp", 1, text);
+    // 키를 둔 (파일 이름, 줄).
+    let go = |lsp: &mut LanguageServer, key: &str| {
+        let rope = Rope::from_str(text);
+        let at = rope.byte_to_char(text.find(key).unwrap() + 2);
+        let id = lsp.request(
+            "textDocument/definition",
+            position_params(&page, &rope, at, encoding).unwrap(),
+        );
+        parse_locations(&response(lsp, id))
+            .into_iter()
+            .map(|t| {
+                let name = t.path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, t.range.start.line)
+            })
+            .collect::<Vec<_>>()
+    };
+    let en = ("message_en.properties".to_owned(), 0);
+    assert_eq!(
+        go(&mut lsp, "btn.save"),
+        [en.clone(), ("message_ko.properties".to_owned(), 2)],
+        "언어마다 하나, 겹친 키는 Java가 쓰는 마지막 것"
+    );
+    assert!(go(&mut lsp, "btn.new").is_empty());
+    assert!(go(&mut lsp, "btn.none").is_empty());
+
+    // 저장하지 않은 편집도 따라간다.
+    let edited = format!("# 줄을 더함\nbtn.new=새로\n{ko_text}");
+    lsp.did_open(&ko, "properties", 1, &edited);
+    assert_eq!(
+        go(&mut lsp, "btn.new"),
+        [("message_ko.properties".to_owned(), 1)]
+    );
+    assert_eq!(
+        go(&mut lsp, "btn.save"),
+        [en.clone(), ("message_ko.properties".to_owned(), 4)]
+    );
+    // 저장하지 않고 닫으면 디스크 내용으로 돌아간다.
+    lsp.did_close(&ko);
+    assert!(go(&mut lsp, "btn.new").is_empty());
+
+    // 앱 밖에서 지운 파일은 빠진다.
+    fs::remove_file(&ko).unwrap();
+    lsp.did_change_watched_files(&[(ko, ferrite_lsp::watch::FileChange::Deleted)]);
+    assert_eq!(go(&mut lsp, "btn.save"), [en]);
+
+    drop(lsp);
+    for _ in 0..50 {
+        if fs::remove_dir_all(&root).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn spring_xml과_jpa를_검증하고_이동하고_완성한다() {
     use ferrite_lsp::features::{
         completion_params, parse_completion, parse_locations, position_params,

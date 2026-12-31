@@ -305,8 +305,8 @@ struct Server {
     taglib_locations: HashMap<String, String>,
     /// Spring XML 설정.
     spring: HashMap<PathBuf, Config>,
-    /// `.properties` 키 → 그 키를 둔 (파일, 범위). 프로필마다 같은 키가 여러 파일에 있다.
-    property_keys: HashMap<String, Vec<(PathBuf, Range<usize>)>>,
+    /// `.properties` 파일의 키와 범위. 프로필·언어마다 같은 키가 여러 파일에 있다(이동 목록은 파일 이름 순서).
+    property_keys: BTreeMap<PathBuf, Vec<(String, Range<usize>)>>,
     /// `classpath:` 경로를 찾는 폴더(`src/main/resources`, `WEB-INF/classes`).
     resource_roots: Vec<PathBuf>,
     /// JPA IDENTITY 진단에 쓰는 DB 단서.
@@ -382,11 +382,11 @@ impl Server {
                 if !self.watch_files {
                     return Vec::new();
                 }
-                // 색인하는 것(Java, 매퍼·Spring XML)이 디스크에서 바뀌면 알려 달라고 한다.
+                // 색인하는 것(Java, 매퍼·Spring XML, properties)이 디스크에서 바뀌면 알려 달라고 한다.
                 vec![
                     json!({ "jsonrpc": "2.0", "id": WATCH_ID, "method": "client/registerCapability",
                     "params": { "registrations": [{ "id": WATCH_ID, "method": "workspace/didChangeWatchedFiles",
-                        "registerOptions": { "watchers": [{ "globPattern": "**/*.java" }, { "globPattern": "**/*.xml" }] } }] } }),
+                        "registerOptions": { "watchers": [{ "globPattern": "**/*.java" }, { "globPattern": "**/*.xml" }, { "globPattern": "**/*.properties" }] } }] } }),
                 ]
             }
             "workspace/didChangeWatchedFiles" => self.files_changed(params),
@@ -424,7 +424,7 @@ impl Server {
 
     /// 디스크에서 바뀐 파일을 다시 색인한다. 열린 문서(편집 중인 내용이 기준)와 빌드 결과물 폴더는
     /// 건너뛴다. 바뀐 것이 있으면 열린 문서를 다시 진단한다(매퍼와 인터페이스가 서로 참조해서).
-    // ponytail: 바뀐 파일만 다시 읽는다. 웹 구조(.properties·.tld·web.xml)와 폴더째 옮기기는 시작할 때만 읽는다.
+    // ponytail: 바뀐 파일만 다시 읽는다. 웹 구조(뷰 리졸버·.tld·web.xml)와 DB 단서, 폴더째 옮기기는 시작할 때만 읽는다.
     fn files_changed(&mut self, params: &Value) -> Vec<Value> {
         let mut touched = false;
         for change in params["changes"].as_array().into_iter().flatten() {
@@ -529,8 +529,13 @@ impl Server {
 
     /// 파일 하나의 색인을 이 내용으로 바꾼다(None이면 뺀다).
     fn reindex(&mut self, path: &Path, text: Option<&str>) {
-        if is_jsp(path) || is_properties(path) {
+        if is_jsp(path) {
             // 색인하지 않는다(열린 내용만 진단한다).
+        } else if is_properties(path) {
+            match text.map(spring::property_keys) {
+                Some(found) => self.property_keys.insert(path.to_path_buf(), found),
+                None => self.property_keys.remove(path),
+            };
         } else if is_java(path) {
             match text.map(java::parse_file).filter(|f| !f.types.is_empty()) {
                 Some(found) => self.java.insert(path.to_path_buf(), found),
@@ -1398,8 +1403,22 @@ impl Server {
         }
     }
 
-    /// JSP: include 경로 → 그 파일.
+    /// `.properties`에서 이 키를 둔 자리. 한 파일에 겹쳐 있으면 Java가 쓰는 마지막 것이다.
+    fn property_targets(&self, name: &str) -> Vec<(PathBuf, Range<usize>)> {
+        self.property_keys
+            .iter()
+            .filter_map(|(file, keys)| {
+                let (_, range) = keys.iter().rev().find(|(key, _)| key == name)?;
+                Some((file.clone(), range.clone()))
+            })
+            .collect()
+    }
+
+    /// JSP: include 경로 → 그 파일, 메시지 키 → `.properties`의 그 줄.
     fn jsp_targets(&self, path: &Path, text: &str, offset: usize) -> Vec<(PathBuf, Range<usize>)> {
+        if let Some(key) = web::message_key_at(text, offset) {
+            return self.property_targets(key);
+        }
         let root = web::web_root_for(&self.web_roots, path).map(PathBuf::as_path);
         web::include_at(text, offset)
             .and_then(|include| web::resolve(include, path, root))
@@ -2076,11 +2095,7 @@ impl Server {
     ) -> Vec<(PathBuf, Range<usize>)> {
         let within = |range: &Range<usize>| range.start <= offset && offset <= range.end;
         if let Some(usage) = config.placeholders.iter().find(|u| within(&u.range)) {
-            return self
-                .property_keys
-                .get(&usage.name)
-                .cloned()
-                .unwrap_or_default();
+            return self.property_targets(&usage.name);
         }
         if let Some(usage) = config.refs.iter().find(|u| within(&u.range)) {
             return self.bean_targets(&usage.name);
@@ -2178,13 +2193,16 @@ impl Server {
                 (items, false)
             }
             spring::Site::Placeholder { replace } => {
-                let mut keys: Vec<_> = self.property_keys.iter().collect();
-                keys.sort_by(|a, b| a.0.cmp(b.0));
+                let mut keys: BTreeMap<&str, &Path> = BTreeMap::new();
+                for (file, found) in &self.property_keys {
+                    for (key, _) in found {
+                        keys.entry(key).or_insert(file);
+                    }
+                }
                 let items = keys
                     .into_iter()
-                    .map(|(key, files)| {
-                        let file = files[0]
-                            .0
+                    .map(|(key, file)| {
+                        let file = file
                             .file_name()
                             .map(|f| f.to_string_lossy())
                             .unwrap_or_default();
@@ -2370,12 +2388,7 @@ impl Server {
                 let Some(text) = text() else {
                     return true;
                 };
-                for (key, range) in spring::property_keys(&text) {
-                    self.property_keys
-                        .entry(key)
-                        .or_default()
-                        .push((path.to_path_buf(), range));
-                }
+                self.reindex(path, Some(&text));
                 jpa::scan_database(&text, &mut self.database);
                 if name.starts_with("application")
                     && let Some(view) = web::view_properties(&text)
