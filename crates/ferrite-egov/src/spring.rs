@@ -226,8 +226,11 @@ fn placeholders(text: &str, span: Range<usize>, found: &mut Vec<Usage>) {
     }
 }
 
-/// `.properties` 파일의 키와 그 바이트 범위. `#`·`!` 주석과 `\`로 이은 줄을 따른다.
+/// `.properties` 파일의 키와 그 바이트 범위. Java `Properties`처럼 `#`·`!` 주석, `\`로 이은 줄, 키 안의
+/// 이스케이프(`a\=b`)를 따른다. 키는 적힌 그대로다(이스케이프를 풀지 않는다). 다음 줄로 이은 키는 뺀다.
 pub fn property_keys(text: &str) -> Vec<(String, Range<usize>)> {
+    // Java가 빈칸으로 보는 것은 이 셋뿐이다. 전각 빈칸 등은 키의 글자다.
+    const BLANK: [char; 3] = [' ', '\t', '\u{c}'];
     let mut found = Vec::new();
     let mut offset = 0;
     let mut continued = false;
@@ -235,17 +238,27 @@ pub fn property_keys(text: &str) -> Vec<(String, Range<usize>)> {
         let start = offset;
         offset += line.len();
         let body = line.trim_end_matches(['\n', '\r']);
+        let trimmed = body.trim_start_matches(BLANK);
+        // 주석은 `\`로 끝나도 이어지지 않는다.
+        if !continued && trimmed.starts_with(['#', '!']) {
+            continue;
+        }
         let was_continued = continued;
-        continued = body.ends_with('\\') && !body.ends_with("\\\\");
-        let trimmed = body.trim_start();
-        if was_continued || trimmed.is_empty() || trimmed.starts_with(['#', '!']) {
+        continued = body.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+        if was_continued {
             continue;
         }
         let key_start = start + (body.len() - trimmed.len());
+        let mut escaped = false;
         let key_len = trimmed
-            .find(|c: char| c == '=' || c == ':' || c.is_whitespace())
+            .find(|c: char| {
+                let ends = !escaped && (c == '=' || c == ':' || BLANK.contains(&c));
+                escaped = c == '\\' && !escaped;
+                ends
+            })
             .unwrap_or(trimmed.len());
-        if key_len > 0 {
+        // 줄 끝의 `\`까지 키면 키가 다음 줄로 이어진다.
+        if key_len > 0 && !escaped {
             found.push((
                 trimmed[..key_len].to_owned(),
                 key_start..key_start + key_len,
@@ -469,6 +482,32 @@ mod tests {
             "이은 줄은 키가 아니다"
         );
         assert!(keys.iter().all(|(k, s)| k == s));
+
+        let keys = |text| {
+            let found = property_keys(text).into_iter();
+            found.map(|(k, _)| k).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys("a\\=b=1\na\\ c 2\na\\\\=3\n"),
+            [r"a\=b", r"a\ c", r"a\\"],
+            "이스케이프한 구분자는 키의 글자다"
+        );
+        assert_eq!(
+            keys("# 경로 C:\\\na=1\nb=C:\\\\\nc=x\\\\\\\n d=2\ne=3\n"),
+            ["a", "b", "c", "e"],
+            "주석과 짝이 맞는 `\\`는 다음 줄로 이어지지 않는다"
+        );
+        assert_eq!(
+            keys("가\u{3000}나=1\r\n\u{c}\tb\r\n"),
+            ["가\u{3000}나", "b"]
+        );
+        assert_eq!(keys("ab\\\n  c=1\n=2\n\n"), [""; 0], "이어진 키와 빈 키");
+        assert_eq!(
+            keys("a=1\\\n#x\nb=2\n"),
+            ["a", "b"],
+            "이은 줄의 `#`은 값이다"
+        );
+        assert_eq!(keys("\u{3000}가=1\n"), ["\u{3000}가"]);
     }
 
     #[test]

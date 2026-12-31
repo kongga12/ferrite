@@ -487,6 +487,63 @@ fn jsp를_열면_이스케이프_없는_출력을_알리고_고치면_지운다(
 }
 
 #[test]
+fn properties를_열면_뒤에서_덮는_키를_알리고_고치면_지운다() {
+    let root = project("properties");
+    let file = root.join("message.properties");
+    let text = "제목=1\nmsg.save=저장\nmsg.del=삭제\nmsg.save : 저장함\n#msg.del=x\n제목=2\nmsg.save=저장됨\n";
+    fs::write(&file, text).unwrap();
+
+    let command = ServerCommand {
+        program: env!("CARGO_BIN_EXE_ferrite-egov-ls").into(),
+        ..Default::default()
+    };
+    let lsp = LanguageServer::start(&command, &root, || {}).unwrap();
+    lsp.did_open(&file, "properties", 1, text);
+    let rope = Rope::from_str(text);
+    let found: Vec<(usize, String, bool)> = diagnostics_for(&lsp, "message.properties")
+        .iter()
+        .map(|d| {
+            let start = from_lsp(&rope, d.range.start, lsp.encoding());
+            let end = from_lsp(&rope, d.range.end, lsp.encoding());
+            let last = match d.range.start.line {
+                0 => "6번째 줄",
+                _ => "7번째 줄",
+            };
+            assert_eq!(d.severity, Some(lsp_types::DiagnosticSeverity::WARNING));
+            (
+                d.range.start.line as usize + 1,
+                rope.slice(start..end).to_string(),
+                d.message.contains(last),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (1, "제목".to_owned(), true),
+            (2, "msg.save".to_owned(), true),
+            (4, "msg.save".to_owned(), true),
+        ],
+        "마지막 것만 빼고 알리고, 어느 줄이 덮는지 적는다"
+    );
+
+    let fixed = "제목=2\nmsg.del=삭제\nmsg.save=저장됨\n";
+    lsp.did_change_full(&file, 2, fixed);
+    assert!(
+        diagnostics_for(&lsp, "message.properties").is_empty(),
+        "고치면 지운다"
+    );
+
+    drop(lsp);
+    for _ in 0..50 {
+        if fs::remove_dir_all(&root).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn jsp에서_taglib을_완성하고_include와_뷰_이름으로_이동한다() {
     use ferrite_lsp::features::{
         completion_params, parse_completion, parse_locations, position_params,

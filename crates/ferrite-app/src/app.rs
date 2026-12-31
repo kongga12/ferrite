@@ -8418,7 +8418,8 @@ mod tests {
         harness.get_by_label("모두 바꾸기").click();
         harness.run();
         harness.get_by_label("바꾸기").click();
-        harness.run();
+        // 바꾼 뒤 뒤에서 다시 찾는다. 기계가 바쁘면 도는 표시가 `run()`의 프레임 수를 넘긴다.
+        harness.run_ok();
         assert_eq!(
             harness.state().status,
             "파일 2개에서 2곳을 바꿨습니다. 저장하지 않은 열린 파일 1개는 건너뛰었습니다"
