@@ -1427,11 +1427,15 @@ impl Server {
     }
 
     /// Java: Mapper 메서드(선언·호출)나 문자열 문장 id → 매퍼 XML 문장, 문자열 뷰 이름 → JSP(Tiles 정의면
-    /// 그 정의가 적은 JSP).
+    /// 그 정의가 적은 JSP), 둘 다 아닌 문자열이 메시지 키면 → `.properties`의 그 줄.
     fn java_targets(&self, text: &str, offset: usize) -> Vec<(PathBuf, Range<usize>)> {
         // 상수로 쓰거나 이은 것(`return VIEW_LIST;`, `list(NS + "selectList")`)은 풀어 본다.
         let constants = java::Constants::collect(self.java.values());
-        let target = match composed_at(text, offset, &constants) {
+        let composed = composed_at(text, offset, &constants);
+        // 메시지 키는 통째로 적은 문자열만 본다. 상수 이름에서도 찾으면 `title` 같은 흔한 값 때문에 선언으로 바로
+        // 가던 것이 목록이 된다.
+        let whole = composed.is_none();
+        let target = match composed {
             Some((value, _)) => Some(Target::StatementId(value)),
             None => java::target_at(text, offset),
         };
@@ -1441,10 +1445,16 @@ impl Server {
             Some(Target::StatementId(name)) => self.view_files(name),
             _ => Vec::new(),
         };
-        self.statements(target)
+        let keys = match &target {
+            Some(Target::StatementId(key)) if whole => self.property_targets(key),
+            _ => Vec::new(),
+        };
+        let found: Vec<_> = self
+            .statements(target)
             .into_iter()
             .chain(views.into_iter().map(|view| (view, 0..0)))
-            .collect()
+            .collect();
+        if found.is_empty() { keys } else { found }
     }
 
     /// 뷰 이름이 가리키는 JSP: Tiles 정의가 적은 것, 그다음 뷰 리졸버의 접두사·접미사로 찾은 것.
